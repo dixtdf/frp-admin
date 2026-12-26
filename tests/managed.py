@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import socketserver
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -104,10 +106,39 @@ def browser_check():
         print("OK: Chrome login, failed credentials, add mapping, desktop/mobile layout, logout")
 
 
+class WSSEdge(socketserver.BaseRequestHandler):
+    """Match upstream's WSS deployment: TLS at the edge, WS on loopback."""
+    def handle(self):
+        def forward(src, dest):
+            try:
+                while payload := src.recv(65536):
+                    dest.sendall(payload)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dest.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        with socket.create_connection(("127.0.0.1",17000)) as backend:
+            worker = threading.Thread(target=forward, args=(self.request, backend), daemon=True)
+            worker.start()
+            forward(backend, self.request)
+
+
 def main():
     subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", "key.pem",
-                    "-out", "cert.pem", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-out", "cert.pem", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:app.test",
                     "-days", "1"], check=True, stderr=subprocess.DEVNULL)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("cert.pem", "key.pem")
+    edge = socketserver.ThreadingTCPServer(("127.0.0.1", 17006), WSSEdge)
+    edge.daemon_threads = True
+    secure_web = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), http.server.SimpleHTTPRequestHandler)
+    for service in (edge, secure_web):
+        service.socket = tls.wrap_socket(service.socket, server_side=True)
+        threading.Thread(target=service.serve_forever, daemon=True).start()
     Path("probe").write_text("ok")
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 18080), http.server.SimpleHTTPRequestHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -189,7 +220,7 @@ transport.wireProtocol = "{wire}"
     print("OK: sessions, v1/v2, isolated forwarding, revisions, rollback, offline edits, restart")
     browser_check()
     for i, proto in enumerate(["kcp", "quic", "websocket", "wss"], start=2):
-        port = {"kcp": 17001, "quic": 17002}.get(proto, 17000)
+        port = {"kcp": 17001, "quic": 17002, "wss": 17006}.get(proto, 17000)
         conf = f"c{i}.toml"
         Path(conf).write_text(Path("c0.toml").read_text().replace("node0", f"node{i}").replace(
             "17000", str(port)) + f'transport.protocol = "{proto}"\n')
@@ -203,23 +234,48 @@ transport.wireProtocol = "{wire}"
     private = dict(type="stcp", name="peer-service", localPort=18080, secretKey="test-only")
     web = dict(type="http", name="http-service", localPort=18080, customDomains=["app.test"])
     udp = dict(type="udp", name="udp-service", localPort=18180, remotePort=18181)
-    call(a, dict(Revision=read()["Revision"], Config={"proxies":[private, web, udp]}), "PUT")
+    https = dict(type="https", name="https-service", localPort=18443, customDomains=["app.test"])
+    mux = dict(type="tcpmux", name="mux-service", localPort=18080, multiplexer="httpconnect", customDomains=["app.test"])
+    sudp = dict(type="sudp", name="private-udp", localPort=18180, secretKey="test-only")
+    xtcp = dict(type="xtcp", name="p2p", localPort=18080, secretKey="test-only")
+    call(a, dict(Revision=read()["Revision"], Config={"proxies":[private, web, udp, https, mux, sudp, xtcp]}), "PUT")
     visitor = dict(name="peer-client", type="stcp", serverName="peer-service", bindPort=18182, secretKey="test-only")
-    call(b, dict(Revision=read(b)["Revision"], Config={"visitors":[visitor]}), "PUT")
+    visitors = [visitor, dict(visitor, name="udp-peer", type="sudp", serverName="private-udp", bindPort=18183),
+                dict(visitor, name="p2p-peer", type="xtcp", serverName="p2p", bindPort=18184)]
+    call(b, dict(Revision=read(b)["Revision"], Config={"visitors":visitors}), "PUT")
     wait(lambda: echo(18182))
     def probe_http():
         req = urllib.request.Request("http://127.0.0.1:17003/probe", headers={"Host":"app.test"})
         return urllib.request.urlopen(req,timeout=2).read()==b"ok"
     wait(probe_http)
+    def probe_https():
+        ctx = ssl.create_default_context(cafile="cert.pem")
+        with socket.create_connection(("127.0.0.1", 17004), timeout=2) as raw:
+            with ctx.wrap_socket(raw, server_hostname="app.test") as sock:
+                sock.sendall(b"GET /probe HTTP/1.0\r\nHost: app.test\r\n\r\n")
+                return b"200 OK" in sock.recv(256)
+    wait(probe_https)
+    def probe_mux():
+        with socket.create_connection(("127.0.0.1", 17005), timeout=2) as sock:
+            sock.sendall(b"CONNECT app.test:80 HTTP/1.1\r\nHost: app.test:80\r\n\r\n")
+            if b"200" not in sock.recv(1024):
+                return False
+            sock.sendall(b"GET /probe HTTP/1.0\r\n\r\n")
+            return b"200 OK" in sock.recv(256)
+    wait(probe_mux)
+    print("OK: STCP visitor, HTTP, HTTPS and TCPMUX")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
         receiver.bind(("127.0.0.1",18180))
         receiver.settimeout(1)
-        def udp_forward():
+        def udp_forward(port):
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                sender.sendto(b"probe",("127.0.0.1",18181))
+                sender.sendto(b"probe",("127.0.0.1",port))
                 return receiver.recv(128)==b"probe"
-        wait(udp_forward)
-    print("OK: STCP visitor, HTTP virtual host and UDP forwarding")
+        wait(lambda: udp_forward(18181))
+        wait(lambda: udp_forward(18183))
+    wait(lambda: len([s for s in read()["States"] if s["Phase"] == "running"]) == 7)
+    wait(lambda: len([s for s in read(b)["States"] if s["Phase"] == "running"]) == 3)
+    print("OK: UDP and SUDP transfers, XTCP registered and visitor listener started")
 
 
 with tempfile.TemporaryDirectory() as root:
