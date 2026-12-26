@@ -39,3 +39,5 @@ jobs:
           make build
           ./bin/frps --version
           ./bin/frpc --version
+      - name: Exercise trusted registration and real forwarding
+        run: python3 tests/managed.py
