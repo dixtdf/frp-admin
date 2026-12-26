@@ -1,4 +1,5 @@
 """Run against the two binaries built by Actions, using temporary loopback fixtures."""
+import http.client
 import http.cookiejar
 import http.server
 import json
@@ -64,10 +65,18 @@ def stop(p):
         p.wait(timeout=10)
 
 
-def echo(addr):
-    with socket.create_connection(("127.0.0.1", addr), timeout=1) as sock:
-        sock.sendall(b"GET /probe HTTP/1.0\r\n\r\n")
-        return b"200 OK" in sock.recv(256)
+def echo(addr, tunnel=False):
+    conn = http.client.HTTPConnection("127.0.0.1", addr, timeout=2)
+    try:
+        if tunnel:
+            conn.set_tunnel("app.test", 80)
+        conn.request("GET", "/probe")
+        response = conn.getresponse()
+        return response.status == 200 and response.read() == b"ok"
+    except http.client.HTTPException:
+        return False
+    finally:
+        conn.close()
 
 
 def browser_check():
@@ -256,16 +265,11 @@ transport.wireProtocol = "{wire}"
         with socket.create_connection(("127.0.0.1", 17004), timeout=2) as raw:
             with ctx.wrap_socket(raw, server_hostname="app.test") as sock:
                 sock.sendall(b"GET /probe HTTP/1.0\r\nHost: app.test\r\n\r\n")
-                return b"200 OK" in sock.recv(256)
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    return response.status == 200 and response.read() == b"ok"
     wait(probe_https)
-    def probe_mux():
-        with socket.create_connection(("127.0.0.1", 17005), timeout=2) as sock:
-            sock.sendall(b"CONNECT app.test:80 HTTP/1.1\r\nHost: app.test:80\r\n\r\n")
-            if b"200" not in sock.recv(1024):
-                return False
-            sock.sendall(b"GET /probe HTTP/1.0\r\n\r\n")
-            return b"200 OK" in sock.recv(256)
-    wait(probe_mux)
+    wait(lambda: echo(17005, tunnel=True))
     print("OK: STCP visitor, HTTP, HTTPS and TCPMUX")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
         receiver.bind(("127.0.0.1",18180))
@@ -291,7 +295,7 @@ with tempfile.TemporaryDirectory() as root:
             print(log.read()[-2500:])
         raise
     finally:
-        for p in procs:
+        for p in reversed(procs):
             stop(p)
         for log in logs:
             log.close()
