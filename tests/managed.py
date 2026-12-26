@@ -207,10 +207,10 @@ transport.wireProtocol = "{wire}"
     visitor = dict(name="peer-client", type="stcp", serverName="peer-service", bindPort=18182, secretKey="test-only")
     call(b, dict(Revision=read(b)["Revision"], Config={"visitors":[visitor]}), "PUT")
     wait(lambda: echo(18182))
-    def http():
+    def probe_http():
         req = urllib.request.Request("http://127.0.0.1:17003/probe", headers={"Host":"app.test"})
         return urllib.request.urlopen(req,timeout=2).read()==b"ok"
-    wait(http)
+    wait(probe_http)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
         receiver.bind(("127.0.0.1",18180))
         receiver.settimeout(1)
