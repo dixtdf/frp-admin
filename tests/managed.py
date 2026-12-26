@@ -111,6 +111,62 @@ def browser_check():
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert page.locator(".theme-switch").evaluate("e => e.getBoundingClientRect().right <= innerWidth")
             page.screenshot(path=str(BIN.parent.parent / f"dashboard-{width}.png"), full_page=True)
+        page.set_viewport_size({"width":1366, "height":900})
+
+        def save():
+            with page.expect_response(lambda r: "/admin/devices?id=" in r.url and r.request.method == "PUT") as resp:
+                form.get_by_role("button", name="确认保存").click()
+            assert resp.value.status == 200, resp.value.text()
+            form.wait_for(state="hidden")
+
+        def row(name):
+            return page.locator("article .line").filter(has=page.locator("b", has_text=name))
+
+        def change(name, action):
+            row(name).get_by_role("button", name=action, exact=True).click()
+
+        def exercise(name):
+            change(name, "停用")
+            save()
+            row(name).get_by_role("button", name="启用").wait_for()
+            change(name, "启用")
+            save()
+            row(name).get_by_role("button", name="停用").wait_for()
+            change(name, "删除")
+            save()
+            row(name).wait_for(state="detached")
+
+        change("from-browser", "编辑")
+        form.get_by_label("远程端口", exact=False).fill("18090")
+        form.get_by_label("高级字段").fill('{"transport":{"useCompression":true}}')
+        save()
+        wait(lambda: echo(18090))
+        row("from-browser").get_by_text("18090", exact=False).wait_for()
+        change("from-browser", "编辑")
+        assert json.loads(form.get_by_label("高级字段").input_value())["transport"]["useCompression"]
+        form.get_by_role("button",name="取消").click()
+        form.wait_for(state="hidden")
+        exercise("from-browser")
+        page.get_by_role("button", name="添加 Visitor").click()
+        form.get_by_label("名称").fill("ui-visitor")
+        form.get_by_label("目标代理名").fill("peer-service")
+        form.get_by_label("共享密钥").fill("fixture")
+        form.get_by_label("监听端口").fill("18197")
+        save()
+        change("ui-visitor", "编辑")
+        form.get_by_label("监听端口").fill("18198")
+        save()
+        row("ui-visitor").get_by_text("18198", exact=False).wait_for()
+        exercise("ui-visitor")
+        page.get_by_role("button", name="配置与备注").click()
+        form.get_by_label("名称").fill("UI node")
+        form.get_by_label("分组").fill("lab")
+        form.get_by_label("状态上报周期", exact=False).fill("10")
+        save()
+        page.get_by_role("heading", name="UI node").wait_for()
+        page.get_by_placeholder("名称、分组、地址或系统").fill("lab")
+        assert page.locator("aside.panel button").count() == 1
+        print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         page.get_by_role("button", name="退出登录").click()
         page.get_by_label("用户名").wait_for()
         assert not issues, issues
