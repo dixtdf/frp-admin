@@ -41,6 +41,7 @@ jobs:
           ./bin/frpc --version
       - name: Exercise trusted registration and real forwarding
         run: |
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei || echo "Preview fonts unavailable"
           python3 -m pip install --quiet playwright==1.56.0
           python3 tests/managed.py
       - uses: actions/upload-artifact@v6

@@ -1,9 +1,9 @@
 diff --git a/client/admin.go b/client/admin.go
 new file mode 100644
-index 0000000..c6bf1d0
+index 0000000..a020a6f
 --- /dev/null
 +++ b/client/admin.go
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,245 @@
 +// frp-admin extensions, Apache-2.0
 +package client
 +
@@ -172,6 +172,7 @@ index 0000000..c6bf1d0
 +	interval := 15 * time.Second
 +	var next, full, resources time.Time
 +	var previous []admin.Status
++	var cpu cpuSample
 +	r := admin.Report{Identity: key}
 +	tick := time.NewTicker(2 * time.Second)
 +	defer tick.Stop()
@@ -198,16 +199,16 @@ index 0000000..c6bf1d0
 +		slices.SortFunc(states, func(a, b admin.Status) int { return strings.Compare(a.Name, b.Name) })
 +		r.States = nil
 +		r.Stats = nil
++		if len(states) > 256 {
++			states = states[:256]
++		}
 +		if !now.Before(full) || !reflect.DeepEqual(states, previous) {
-+			if len(states) > 256 {
-+				states = states[:256]
-+			}
 +			r.States = &states
 +			previous = states
 +			full = now.Add(2 * time.Minute)
 +		}
 +		if !now.Before(resources) {
-+			r.Stats = sampleStats(s.common)
++			r.Stats = cpu.sampleStats(s.common)
 +			resources = now.Add(max(30*time.Second, interval))
 +		}
 +		if r.Stats != nil || r.States != nil || !now.Before(next) {
@@ -250,10 +251,10 @@ index 0000000..c6bf1d0
 +}
 diff --git a/client/admin_stats.go b/client/admin_stats.go
 new file mode 100644
-index 0000000..889d57e
+index 0000000..9e7e6ea
 --- /dev/null
 +++ b/client/admin_stats.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,101 @@
 +// frp-admin extensions, Apache-2.0
 +package client
 +
@@ -270,7 +271,12 @@ index 0000000..889d57e
 +
 +var adminStart = time.Now()
 +
-+func sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
++type cpuSample struct {
++	total, idle uint64
++	model       string
++}
++
++func (cpu *cpuSample) sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
 +	var mem runtime.MemStats
 +	runtime.ReadMemStats(&mem)
 +	s := &admin.Stats{Go: runtime.Version(), CPUs: runtime.NumCPU(), Goroutines: runtime.NumGoroutine(), Heap: mem.HeapAlloc, Sys: mem.Sys, Pool: c.Transport.PoolCount, Transport: c.Transport.Protocol, Verified: true, Mux: c.Transport.TCPMux != nil && *c.Transport.TCPMux, Uptime: int64(time.Since(adminStart).Seconds())}
@@ -287,6 +293,33 @@ index 0000000..889d57e
 +		return s
 +	}
 +	read := func(p string) string { b, _ := os.ReadFile(p); return strings.TrimSpace(string(b)) }
++	if cpu.model == "" {
++		for line := range strings.SplitSeq(read("/proc/cpuinfo"), "\n") {
++			k, v, _ := strings.Cut(line, ":")
++			if strings.TrimSpace(k) == "model name" || strings.TrimSpace(k) == "Hardware" {
++				cpu.model = strings.TrimSpace(v)
++				break
++			}
++		}
++	}
++	s.CPUModel = cpu.model
++	line, _, _ := strings.Cut(read("/proc/stat"), "\n")
++	f := strings.Fields(line)
++	if len(f) >= 5 && f[0] == "cpu" {
++		var total, idle uint64
++		for i, raw := range f[1:min(9, len(f))] {
++			n, _ := strconv.ParseUint(raw, 10, 64)
++			total += n
++			if i == 3 || i == 4 {
++				idle += n
++			}
++		}
++		if cpu.total != 0 && total > cpu.total && idle >= cpu.idle && idle-cpu.idle <= total-cpu.total {
++			pct := 100 * (1 - float64(idle-cpu.idle)/float64(total-cpu.total))
++			s.CPUPercent = &pct
++		}
++		cpu.total, cpu.idle = total, idle
++	}
 +	s.Kernel = read("/proc/sys/kernel/osrelease")
 +	for line := range strings.SplitSeq(read("/etc/os-release"), "\n") {
 +		if strings.HasPrefix(line, "PRETTY_NAME=") {

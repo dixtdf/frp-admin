@@ -1,9 +1,9 @@
 diff --git a/pkg/admin/model.go b/pkg/admin/model.go
 new file mode 100644
-index 0000000..1f3150b
+index 0000000..f940d30
 --- /dev/null
 +++ b/pkg/admin/model.go
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,104 @@
 +// frp-admin extensions, Apache-2.0
 +package admin
 +
@@ -31,6 +31,8 @@ index 0000000..1f3150b
 +	Name, Type, Phase, Error, Remote string
 +}
 +type Stats struct {
++	CPUPercent                                  *float64
++	CPUModel                                    string
 +	Go, Transport, Kernel, Release, MemoryScope string
 +	CPUs, Goroutines, Pool                      int
 +	Heap, Sys, Total, Available                 uint64
@@ -65,7 +67,17 @@ index 0000000..1f3150b
 +		}
 +		p.Complete()
 +		b := p.GetBaseConfig()
-+		if b.Name == "" || names[b.Name] {
++		switch value := p.(type) {
++		case *v1.TCPProxyConfig:
++			if value.RemotePort < 0 || value.RemotePort > 65535 {
++				return nil, nil, errors.New("invalid TCP remotePort")
++			}
++		case *v1.UDPProxyConfig:
++			if value.RemotePort < 0 || value.RemotePort > 65535 {
++				return nil, nil, errors.New("invalid UDP remotePort")
++			}
++		}
++		if b.Name == "" || len(b.Name) > 128 || names[b.Name] {
 +			return nil, nil, fmt.Errorf("proxy %d: missing or duplicate name", i+1)
 +		}
 +		names[b.Name] = true
@@ -82,7 +94,10 @@ index 0000000..1f3150b
 +		}
 +		v.Complete()
 +		b := v.GetBaseConfig()
-+		if b.Name == "" || names[b.Name] {
++		if b.BindPort > 65535 {
++			return nil, nil, errors.New("invalid visitor bindPort")
++		}
++		if b.Name == "" || len(b.Name) > 128 || names[b.Name] {
 +			return nil, nil, fmt.Errorf("visitor %d: missing or duplicate name", i+1)
 +		}
 +		names[b.Name] = true
@@ -92,6 +107,67 @@ index 0000000..1f3150b
 +		vs = append(vs, v)
 +	}
 +	return ps, vs, nil
++}
+diff --git a/pkg/admin/model_test.go b/pkg/admin/model_test.go
+new file mode 100644
+index 0000000..6420df6
+--- /dev/null
++++ b/pkg/admin/model_test.go
+@@ -0,0 +1,55 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++	"encoding/json"
++	"fmt"
++	"testing"
++)
++
++func TestSupportedConfigs(t *testing.T) {
++	for typ, fields := range map[string]string{
++		"tcp": "", "udp": "", "http": `,"customDomains":["app.example"]`, "https": `,"subdomain":"app"`,
++		"tcpmux": `,"customDomains":["db.example"],"multiplexer":"httpconnect"`,
++		"stcp":   `,"secretKey":"test"`, "sudp": `,"secretKey":"test"`, "xtcp": `,"secretKey":"test"`,
++	} {
++		t.Run(typ, func(t *testing.T) {
++			raw := fmt.Sprintf(`{"name":"demo","type":%q,"localPort":8080%s}`, typ, fields)
++			c := Config{Proxies: []json.RawMessage{[]byte(raw)}}
++			if typ == "stcp" || typ == "sudp" || typ == "xtcp" {
++				c.Visitors = []json.RawMessage{[]byte(fmt.Sprintf(`{"name":"peer","type":%q,"serverName":"demo","bindPort":9012,"secretKey":"test"}`, typ))}
++			}
++			ps, vs, err := c.Decode()
++			if err != nil || len(ps) != 1 || len(vs) != len(c.Visitors) {
++				t.Fatalf("decode: %v", err)
++			}
++		})
++	}
++	for typ, fields := range map[string]string{
++		"http_proxy": "", "socks5": "", "static_file": `,"localPath":"/srv/www"`, "unix_domain_socket": `,"unixPath":"/run/demo.sock"`,
++		"https2http": `,"localAddr":"127.0.0.1:8000"`, "https2https": `,"localAddr":"127.0.0.1:8000"`,
++		"http2http": `,"localAddr":"127.0.0.1:8000"`, "http2https": `,"localAddr":"127.0.0.1:8000"`,
++		"tls2raw": `,"localAddr":"127.0.0.1:8000"`, "virtual_net": "",
++	} {
++		t.Run("plugin/"+typ, func(t *testing.T) {
++			raw := fmt.Sprintf(`{"type":"tcp","name":"demo","plugin":{"type":%q%s}}`, typ, fields)
++			c := Config{Proxies: []json.RawMessage{[]byte(raw)}}
++			ps, _, err := c.Decode()
++			if err != nil || len(ps) != 1 || ps[0].GetBaseConfig().Plugin.Type != typ {
++				t.Fatalf("decode: %v", err)
++			}
++		})
++	}
++}
++func TestInvalidConfig(t *testing.T) {
++	good := json.RawMessage(`{"name":"demo","type":"tcp","localPort":80}`)
++	for _, c := range []Config{
++		{Interval: 1}, {Proxies: []json.RawMessage{good, good}},
++		{Proxies: []json.RawMessage{[]byte(`{"name":"a","type":"tcp","localPort":80,"typo":1}`)}},
++		{Visitors: []json.RawMessage{good}},
++	} {
++		if _, _, err := c.Decode(); err == nil {
++			t.Errorf("accepted invalid config %s", c.Proxies)
++		}
++	}
 +}
 diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
 index fcf3511..fb12102 100644
@@ -179,6 +255,52 @@ index 0000000..f96ee82
 +	data := *b
 +	*b = nil
 +	return json.Unmarshal(data, out) == nil
++}
+diff --git a/pkg/msg/admin_test.go b/pkg/msg/admin_test.go
+new file mode 100644
+index 0000000..b4d7f54
+--- /dev/null
++++ b/pkg/msg/admin_test.go
+@@ -0,0 +1,40 @@
++// frp-admin extensions, Apache-2.0
++package msg
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++func TestChunkRoundTrip(t *testing.T) {
++	d := NewDispatcher(nil)
++	text := strings.Repeat("x", 70000)
++	if err := d.SendAdmin(text); err != nil {
++		t.Fatal(err)
++	}
++	var buf AdminBuffer
++	var result string
++	for len(d.sendCh) > 0 {
++		var conn bytes.Buffer
++		if err := WriteMsg(&conn, <-d.sendCh); err != nil {
++			t.Fatal(err)
++		}
++		frame, err := ReadMsg(&conn)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if buf.Push(frame, &result) != (len(d.sendCh) == 0) {
++			t.Fatal("unexpected boundary")
++		}
++	}
++	if result != text || len(buf) != 0 {
++		t.Fatal("damaged payload")
++	}
++	if d.SendAdmin(strings.Repeat("y", AdminLimit)) == nil {
++		t.Fatal("unbounded message")
++	}
++	if buf.Push(&AdminChunk{Offset: 90, Data: []byte("1")}, &result) {
++		t.Fatal("out of order")
++	}
 +}
 diff --git a/pkg/msg/msg.go b/pkg/msg/msg.go
 index 52948bd..1144851 100644

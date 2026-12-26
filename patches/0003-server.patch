@@ -1,9 +1,9 @@
 diff --git a/server/admin.go b/server/admin.go
 new file mode 100644
-index 0000000..c4f9349
+index 0000000..792c049
 --- /dev/null
 +++ b/server/admin.go
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,352 @@
 +// frp-admin extensions, Apache-2.0
 +package server
 +
@@ -24,6 +24,7 @@ index 0000000..c4f9349
 +
 +	"github.com/fatedier/frp/pkg/admin"
 +	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/metrics/mem"
 +	"github.com/fatedier/frp/pkg/msg"
 +)
 +
@@ -162,7 +163,7 @@ index 0000000..c4f9349
 +		return nil, errors.New("cannot persist device")
 +	}
 +	d.disk = v
-+	d.live = runtimeInfo{Online: true}
++	d.live = runtimeInfo{Online: true, Disconnected: d.live.Disconnected}
 +	d.owner = c
 +	d.wake = make(chan struct{}, 1)
 +	h.items[id] = d
@@ -249,6 +250,7 @@ index 0000000..c4f9349
 +}
 +
 +type deviceView struct {
++	Connections, TodayIn, TodayOut int64
 +	deviceInfo
 +	runtimeInfo
 +	Config  *admin.Config `json:",omitempty"`
@@ -282,6 +284,18 @@ index 0000000..c4f9349
 +			items = append(items, view)
 +		}
 +		h.mu.Unlock()
++		if id != "" && len(items) == 1 {
++			v := &items[0]
++			for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
++				for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++					if p.User == v.User && p.ClientID == v.ClientID {
++						v.Connections += p.CurConns
++						v.TodayIn += p.TodayTrafficIn
++						v.TodayOut += p.TodayTrafficOut
++					}
++				}
++			}
++		}
 +		slices.SortFunc(items, func(a, b deviceView) int { return strings.Compare(a.User+"."+a.ClientID, b.User+"."+b.ClientID) })
 +		reply(w, 200, items)
 +		return
@@ -294,7 +308,7 @@ index 0000000..c4f9349
 +	}
 +	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 96<<10))
 +	dec.DisallowUnknownFields()
-+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Label) > 128 || len(req.Group) > 128 || (req.Config == nil) == !req.Undo {
++	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Label) > 128 || len(req.Group) > 128 || (req.Config != nil) == req.Undo {
 +		fail(w, 400, "invalid request or payload over 96 KiB")
 +		return
 +	}

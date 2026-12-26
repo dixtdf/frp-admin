@@ -114,6 +114,11 @@ def main():
     Path("s.toml").write_text("""
 bindAddr = "127.0.0.1"
 bindPort = 17000
+kcpBindPort = 17001
+quicBindPort = 17002
+vhostHTTPPort = 17003
+vhostHTTPSPort = 17004
+tcpmuxHTTPConnectPort = 17005
 webServer.addr = "127.0.0.1"
 webServer.port = 17500
 webServer.user = "demo"
@@ -183,6 +188,38 @@ transport.wireProtocol = "{wire}"
     wait(lambda: read()["Applied"] == 5 and echo(18084))
     print("OK: sessions, v1/v2, isolated forwarding, revisions, rollback, offline edits, restart")
     browser_check()
+    for i, proto in enumerate(["kcp", "quic", "websocket", "wss"], start=2):
+        port = {"kcp": 17001, "quic": 17002}.get(proto, 17000)
+        conf = f"c{i}.toml"
+        Path(conf).write_text(Path("c0.toml").read_text().replace("node0", f"node{i}").replace(
+            "17000", str(port)) + f'transport.protocol = "{proto}"\\n')
+        clients[i] = start("frpc", conf)
+    wait(lambda: len(call("/admin/devices")) == 6)
+    for i, row in enumerate(call("/admin/devices")[2:], start=2):
+        path = "/admin/devices?id=" + row["ID"]
+        put(path, 0, 18100+i)
+        wait(lambda: echo(18100+i))
+        print("OK: managed forwarding over", read(path)["Stats"]["Transport"])
+    private = dict(type="stcp", name="peer-service", localPort=18080, secretKey="test-only")
+    web = dict(type="http", name="http-service", localPort=18080, customDomains=["app.test"])
+    udp = dict(type="udp", name="udp-service", localPort=18180, remotePort=18181)
+    call(a, dict(Revision=read()["Revision"], Config={"proxies":[private, web, udp]}), "PUT")
+    visitor = dict(name="peer-client", type="stcp", serverName="peer-service", bindPort=18182, secretKey="test-only")
+    call(b, dict(Revision=read(b)["Revision"], Config={"visitors":[visitor]}), "PUT")
+    wait(lambda: echo(18182))
+    def http():
+        req = urllib.request.Request("http://127.0.0.1:17003/probe", headers={"Host":"app.test"})
+        return urllib.request.urlopen(req,timeout=2).read()==b"ok"
+    wait(http)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1",18180))
+        receiver.settimeout(1)
+        def udp_forward():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b"probe",("127.0.0.1",18181))
+                return receiver.recv(128)==b"probe"
+        wait(udp_forward)
+    print("OK: STCP visitor, HTTP virtual host and UDP forwarding")
 
 
 with tempfile.TemporaryDirectory() as root:

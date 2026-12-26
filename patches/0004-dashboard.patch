@@ -217,10 +217,10 @@ index 17a5046..56a443e 100644
                  :class="client.online ? 'online' : 'offline'"
 diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
 new file mode 100644
-index 0000000..6604c1f
+index 0000000..f7fec66
 --- /dev/null
 +++ b/web/frps/src/views/Manage.vue
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,292 @@
 +<template>
 +  <section class="manage">
 +    <div class="top">
@@ -257,8 +257,11 @@ index 0000000..6604c1f
 +          <p>{{device.User||'默认用户'}} / {{device.ClientID}} · {{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
 +          <div class="metrics">
 +            <div><small>控制连接</small>{{stats?.Transport||'—'}} {{stats?.Verified?'· TLS 已验证':''}}</div>
++            <div><small>CPU 使用率（/proc）</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
 +            <div><small>CPU 核数 / 1 分钟负载</small>{{stats?.CPUs||'—'}} / {{stats?.HostUptime?stats.Load:'—'}}</div>
 +            <div><small>可用 / 总内存 {{stats?.MemoryScope}}</small>{{bytes(stats?.Available)}} / {{bytes(stats?.Total)}}</div>
++            <div><small>活跃连接</small>{{device.Connections}}</div>
++            <div><small>今日中转流入 / 流出</small>{{(device.TodayIn/1048576).toFixed(2)}} / {{(device.TodayOut/1048576).toFixed(2)}} MiB</div>
 +            <div><small>Go 堆 / Goroutines</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
 +          </div>
 +          <p>上报 {{stamp(device.Last)}} · {{device.Online?'当前':'离线前'}}运行状态 {{device.States?.length||0}} 条 · 已应用 v{{device.Applied}} / 目标 v{{device.Revision}}</p>
@@ -267,6 +270,7 @@ index 0000000..6604c1f
 +            <summary>系统、网络与注册信息</summary>
 +            <dl>
 +              <dt>主机</dt><dd>{{device.Host}} · {{stats?.Release}} {{stats?.Kernel}}</dd>
++              <dt>CPU 型号</dt><dd>{{stats?.CPUModel||'—'}}</dd>
 +              <dt>运行环境</dt><dd>{{stats?.Go||'—'}} · 连接池 {{stats?.Pool??'—'}} · 多路复用 {{stats?(stats.Mux?'开启':'关闭'):'—'}}</dd>
 +              <dt>网络地址</dt><dd>{{stats?.Addresses?.join(' · ')||'—'}}</dd>
 +              <dt>进程 / 系统运行</dt><dd>{{duration(stats?.Uptime)}} / {{duration(stats?.HostUptime)}}</dd>
@@ -360,7 +364,8 @@ index 0000000..6604c1f
 + Version:string; Wire:string; Online:boolean; Registered:number; Connected:number; Last:number; Disconnected:number
 + Applied:number; Revision:number; Error:string; Config?:Config; CanUndo:boolean; Interval:number
 + States?:{Name:string; Type:string; Phase:string; Error:string; Remote:string}[]
-+ Stats?:{CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
++   Connections:number; TodayIn:number; TodayOut:number
++  Stats?:{CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
 +}
 +const route=useRoute()
 +const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
