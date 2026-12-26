@@ -170,16 +170,17 @@ index 0000000..6420df6
 +	}
 +}
 diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
-index fcf3511..fb12102 100644
+index fcf3511..aa93289 100644
 --- a/pkg/config/v1/client.go
 +++ b/pkg/config/v1/client.go
-@@ -30,6 +30,9 @@ type ClientConfig struct {
+@@ -30,6 +30,10 @@ type ClientConfig struct {
  }
  
  type ClientCommonConfig struct {
-+	AdminKeyFile  string   `json:"adminKeyFile,omitempty"`
-+	AdminPlugins  []string `json:"adminPlugins,omitempty"`
-+	AdminDisabled bool     `json:"adminDisabled,omitempty"`
++	AdminPluginPaths []string `json:"adminPluginPaths,omitempty"`
++	AdminKeyFile     string   `json:"adminKeyFile,omitempty"`
++	AdminPlugins     []string `json:"adminPlugins,omitempty"`
++	AdminDisabled    bool     `json:"adminDisabled,omitempty"`
  	APIMetadata
  
  	Auth AuthClientConfig `json:"auth,omitempty"`

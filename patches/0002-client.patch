@@ -1,9 +1,9 @@
 diff --git a/client/admin.go b/client/admin.go
 new file mode 100644
-index 0000000..a020a6f
+index 0000000..54ef299
 --- /dev/null
 +++ b/client/admin.go
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,277 @@
 +// frp-admin extensions, Apache-2.0
 +package client
 +
@@ -83,6 +83,30 @@ index 0000000..a020a6f
 +	}
 +	return ctl.UpdateAllConfigurer(slices.Concat(ps, a.ps), slices.Concat(vs, a.vs))
 +}
++
++// Approving a plugin does not approve every readable file on a client.
++func approvedPaths(allowed []string, options v1.ClientPluginOptions) bool {
++	var paths []string
++	switch p := options.(type) {
++	case *v1.StaticFilePluginOptions:
++		paths = []string{p.LocalPath}
++	case *v1.UnixDomainSocketPluginOptions:
++		paths = []string{p.UnixPath}
++	case *v1.HTTPS2HTTPPluginOptions:
++		paths = []string{p.CrtPath, p.KeyPath}
++	case *v1.HTTPS2HTTPSPluginOptions:
++		paths = []string{p.CrtPath, p.KeyPath}
++	case *v1.TLS2RawPluginOptions:
++		paths = []string{p.CrtPath, p.KeyPath}
++	}
++	for _, path := range paths {
++		if path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || !slices.Contains(allowed, path)) {
++			return false
++		}
++	}
++	return true
++}
++
 +func (ctl *Control) applyAdmin(s *Service, c admin.Config) error {
 +	ps, vs, err := c.Decode()
 +	if err != nil {
@@ -97,6 +121,9 @@ index 0000000..a020a6f
 +		return errors.New("control replaced")
 +	}
 +	for _, p := range ps {
++		if !approvedPaths(s.common.AdminPluginPaths, p.GetBaseConfig().Plugin.ClientPluginOptions) {
++			return errors.New("plugin path requires local adminPluginPaths approval")
++		}
 +		plugin := p.GetBaseConfig().Plugin.Type
 +		if plugin != "" && !slices.Contains(s.common.AdminPlugins, plugin) {
 +			return fmt.Errorf("plugin %s requires local adminPlugins approval", plugin)
@@ -196,7 +223,12 @@ index 0000000..a020a6f
 +			states = append(states, admin.Status{Name: b.Name, Type: "visitor/" + b.Type, Phase: phase})
 +		}
 +		s.reloadMu.Unlock()
-+		slices.SortFunc(states, func(a, b admin.Status) int { return strings.Compare(a.Name, b.Name) })
++		slices.SortFunc(states, func(a, b admin.Status) int {
++			if a.Name == b.Name {
++				return strings.Compare(a.Type, b.Type)
++			}
++			return strings.Compare(a.Name, b.Name)
++		})
 +		r.States = nil
 +		r.Stats = nil
 +		if len(states) > 256 {
@@ -355,6 +387,55 @@ index 0000000..9e7e6ea
 +	s.Load = first("/proc/loadavg")
 +	s.HostUptime = int64(first("/proc/uptime"))
 +	return s
++}
+diff --git a/client/admin_test.go b/client/admin_test.go
+new file mode 100644
+index 0000000..28faceb
+--- /dev/null
++++ b/client/admin_test.go
+@@ -0,0 +1,43 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"path/filepath"
++	"testing"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++func TestAdminTrust(t *testing.T) {
++	c := &v1.ClientCommonConfig{ClientID: "stable"}
++	c.Transport.TLS.Enable = new(true)
++	if managedClient(c) {
++		t.Fatal("unverified TLS")
++	}
++	c.Transport.TLS.UseSystemCa = true
++	if !managedClient(c) {
++		t.Fatal("verified TLS")
++	}
++	c.AdminDisabled = true
++	if managedClient(c) {
++		t.Fatal("disabled management")
++	}
++	folder := t.TempDir()
++	key, err := deviceKey(filepath.Join(folder, "device"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	again, err := deviceKey(filepath.Join(folder, "device"))
++	if err != nil || len(key) != 64 || key != again {
++		t.Fatal("identity did not persist")
++	}
++	safe := filepath.Join(folder, "public")
++	p := &v1.StaticFilePluginOptions{LocalPath: safe}
++	if approvedPaths(nil, p) || !approvedPaths([]string{safe}, p) {
++		t.Fatal("static file grant")
++	}
++	p.LocalPath = folder
++	if approvedPaths([]string{safe}, p) {
++		t.Fatal("parent path not allowed")
++	}
 +}
 diff --git a/client/control.go b/client/control.go
 index 4a354ff..0bf239b 100644

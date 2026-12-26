@@ -61,10 +61,10 @@ index 0000000..f609131
 +.auth-error{position:fixed;top:10px;z-index:999;background:white;padding:10px;cursor:pointer}
 +</style>
 diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
-index 11b2790..8466cad 100644
+index 11b2790..f230955 100644
 --- a/web/frps/src/App.vue
 +++ b/web/frps/src/App.vue
-@@ -16,10 +16,11 @@
+@@ -16,13 +16,14 @@
            </div>
            <span class="divider">/</span>
            <span class="brand-name">frp</span>
@@ -76,7 +76,11 @@ index 11b2790..8466cad 100644
 +          <el-button text @click="logout">退出登录</el-button>
            <a
              class="github-link"
-             href="https://github.com/fatedier/frp"
+-            href="https://github.com/fatedier/frp"
++            href="https://github.com/dixtdf/frp-admin"
+             target="_blank"
+             aria-label="GitHub"
+           >
 @@ -52,13 +53,14 @@
          :class="{ 'mobile-open': isMobile && sidebarOpen }"
        >
@@ -119,6 +123,21 @@ index 11b2790..8466cad 100644
  import { useRoute } from 'vue-router'
  import { useDark } from '@vueuse/core'
  import { Moon, Sunny } from '@element-plus/icons-vue'
+@@ -490,6 +493,14 @@ html.dark .el-switch {
+ }
+ 
+ /* Mobile */
++@media (max-width: 520px) {
++  .header-controls .github-link { display:none }
++  .header-controls, .brand-section { gap:6px }
++  .header-controls .el-button { padding:0 6px }
++}
++@media (max-width: 359px) {
++  .brand-section .badge { display:none }
++}
+ @media (max-width: 767px) {
+   .header-content {
+     padding: 0 16px;
 diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
 new file mode 100644
 index 0000000..4edafb7
@@ -217,10 +236,10 @@ index 17a5046..56a443e 100644
                  :class="client.online ? 'online' : 'offline'"
 diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
 new file mode 100644
-index 0000000..f7fec66
+index 0000000..acce1f5
 --- /dev/null
 +++ b/web/frps/src/views/Manage.vue
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,295 @@
 +<template>
 +  <section class="manage">
 +    <div class="top">
@@ -254,13 +273,13 @@ index 0000000..f7fec66
 +            <el-tag v-if="stale" type="warning">上报延迟</el-tag>
 +            <router-link :to="'/clients/'+encodeURIComponent(clientKey(device))">连接与流量 ↗</router-link>
 +          </div>
-+          <p>{{device.User||'默认用户'}} / {{device.ClientID}} · {{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
++          <p>{{device.User||'默认用户'}} / {{device.ClientID}} · 来源 {{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
 +          <div class="metrics">
-+            <div><small>控制连接</small>{{stats?.Transport||'—'}} {{stats?.Verified?'· TLS 已验证':''}}</div>
++            <div><small>连接（客户端上报）</small>{{stats?.Transport||'—'}} {{stats?.Verified?'· TLS 已验证':''}}</div>
 +            <div><small>CPU 使用率（/proc）</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
 +            <div><small>CPU 核数 / 1 分钟负载</small>{{stats?.CPUs||'—'}} / {{stats?.HostUptime?stats.Load:'—'}}</div>
 +            <div><small>可用 / 总内存 {{stats?.MemoryScope}}</small>{{bytes(stats?.Available)}} / {{bytes(stats?.Total)}}</div>
-+            <div><small>活跃连接</small>{{device.Connections}}</div>
++            <div><small>活跃连接（frps）</small>{{device.Connections}}</div>
 +            <div><small>今日中转流入 / 流出</small>{{(device.TodayIn/1048576).toFixed(2)}} / {{(device.TodayOut/1048576).toFixed(2)}} MiB</div>
 +            <div><small>Go 堆 / Goroutines</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
 +          </div>
@@ -391,7 +410,8 @@ index 0000000..f7fec66
 +  if(d.Revision!==d.Applied)return d.Error?'未应用':'待同步'
 +  if(e.enabled===false)return '已停用'
 +  const state=d.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&s.Name===e.name)
-+  return state?.Error||state?.Phase||'等待上报'
++  const phases:Record<string,string>={new:'启动中',running:'运行中','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败'}
++  return state?.Error||(state&&(phases[state.Phase]||state.Phase))||'等待上报'
 +}
 +let generation=0,timer:number|undefined
 +async function select(key:string){
@@ -503,6 +523,8 @@ index 0000000..f7fec66
 +aside button:hover{background:var(--hover-bg)}aside button.chosen{background:#408eff1a;color:var(--el-color-primary)}
 +i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab3;margin-right:8px}i.online{background:#14ad79}
 +.metrics,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
++.metrics{grid-template-columns:repeat(auto-fit,minmax(158px,1fr))}
++@media(max-width:520px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.metrics div{font-size:12px}.metrics small{font-size:11px}}
 +.metrics div{background:var(--content-bg);font-weight:600;padding:14px;border-radius:10px}
 +.metrics small{font-weight:400;margin-bottom:6px}
 +summary{cursor:pointer;color:var(--el-color-primary);margin-top:16px}

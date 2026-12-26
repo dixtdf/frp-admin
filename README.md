@@ -59,7 +59,7 @@ transport.tls.useSystemCa = true
 - 仅对已指定 clientID、启用 TLS 并配置服务器证书校验的增强版 frpc 开启管理。未满足条件时检查“全部客户端”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
 - 只有可信管理员应能访问面板。管理员可以创建通向客户端可达服务的映射。使用最小权限运行 frpc，限制网络、文件和端口访问。服务端记录含代理密钥等敏感配置，以本地 JSON 存储。保护并备份设备目录及客户端密钥。密钥遗失后先停用旧凭据，核实身份再进行人工恢复。
 - 管理页维护独立的受管代理、Visitor 和上报周期。受管配置由服务端持久化，客户端重连后按版本重新应用。不会覆盖本地 TOML、Store、认证、证书路径或启动参数。本地激活的同名项会导致应用失败，本地 start 列表仍生效。可回退一个配置版本。单次请求上限 96 KiB，单设备上限 256 条受管项。
-- 基础表单覆盖 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP、XTCP 和三类 Visitor。高级字段填写官方结构化 JSON，例如 `{"transport":{"useEncryption":true,"useCompression":true}}`。插件默认关闭，确有需要时在 frpc 顶层逐项允许，例如 `adminPlugins = ["http2http"]`。涉及文件服务、私钥、Socket、虚拟网络的插件需额外限制进程权限，管理员可控制获准插件参数。VirtualNet 仍要求官方运行环境。
+- 基础表单覆盖 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP、XTCP 和三类 Visitor。高级字段填写官方结构化 JSON，例如 `{"transport":{"useEncryption":true,"useCompression":true}}`。插件默认关闭，确有需要时在 frpc 顶层逐项允许，例如 `adminPlugins = ["http2http"]`。文件服务、Socket、插件证书和密钥路径还须在 frpc 顶层 `adminPluginPaths` 列出规范绝对路径，例如 `adminPluginPaths = ["/srv/public"]`。授权目录及其中的符号链接都应可信，限制进程权限。获准插件的其他参数由管理员控制。VirtualNet 仍要求官方运行环境。
 - 基础上报默认 15 秒，资源每 30 秒或更长，浏览设备详情时约 5 秒采样，网页每 4 秒获取可见数据。状态变化定期检测，约 2 分钟校准快照。CPU、内核和主机内存扩展数据主要来自 Linux /proc，容器内数据可能属于宿主机。中转统计依赖 frps 内存计数，不涵盖 XTCP 直连。
 - 与官方部署一致，WSS 由可信反向代理终止 TLS，再经回环 WebSocket 接入 frps。客户端信任的是该边缘代理，代理到 frps 的链路必须隔离保护。上面的 `transport.tls.force = true` 适用于端到端 TLS 模式，不能直接用于已在外层解密的 WSS 后端。直接连接可选 websocket 配合内部 TLS。
 - 受管存储默认为工作目录下的 frp-admin-data。备份时保留完整目录。将其与证书、配置文件及密钥放在非公开位置。不要提交实际运行配置。

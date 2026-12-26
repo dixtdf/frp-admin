@@ -534,6 +534,70 @@ index 0000000..d799b0a
 +	http.SetCookie(w, cookie)
 +	reply(w, 200, map[string]string{"user": g.cfg.User})
 +}
+diff --git a/server/admin_auth_test.go b/server/admin_auth_test.go
+new file mode 100644
+index 0000000..66582a3
+--- /dev/null
++++ b/server/admin_auth_test.go
+@@ -0,0 +1,58 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++func TestAdminSessionBoundary(t *testing.T) {
++	gate := newAdminGate(v1.WebServerConfig{User: "alice", Password: "example"})
++	h := gate.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/admin/session" {
++			gate.session(w, r)
++			return
++		}
++		w.WriteHeader(200)
++	}))
++	var cookie *http.Cookie
++	call := func(method, path, body string, want int) *httptest.ResponseRecorder {
++		t.Helper()
++		r := httptest.NewRequest(method, "https://localhost"+path, strings.NewReader(body))
++		if cookie != nil {
++			r.AddCookie(cookie)
++		}
++		if method != "GET" {
++			r.Header.Set("X-Frp-Admin", "1")
++		}
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		if w.Code != want || w.Header().Get("WWW-Authenticate") != "" {
++			t.Fatalf("%s %s: %d", method, path, w.Code)
++		}
++		return w
++	}
++	call("GET", "/healthz", "", 200)
++	call("GET", "/static/", "", 200)
++	for _, p := range []string{"/metrics", "/admin/devices", "/api/v2/clients", "/debug/pprof/"} {
++		call("GET", p, "", 401)
++	}
++	call("PUT", "/admin/devices", "{}", 401)
++	login := call("POST", "/admin/session", `{"user":"alice","password":"example"}`, 200)
++	cookie = login.Result().Cookies()[0]
++	if !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
++		t.Fatal("missing cookie protection")
++	}
++	call("GET", "/admin/devices", "", 200)
++	gate.sessions[cookie.Value] = ticket{Expiry: time.Now().Add(time.Hour), Idle: time.Now().Add(-time.Minute)}
++	call("GET", "/admin/devices", "", 401)
++	for range 6 {
++		call("POST", "/admin/session", "{}", 401)
++	}
++	call("POST", "/admin/session", "{}", 429)
++}
 diff --git a/server/api_router.go b/server/api_router.go
 index 59a5501..be914c7 100644
 --- a/server/api_router.go
