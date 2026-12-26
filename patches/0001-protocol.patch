@@ -1,0 +1,182 @@
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+new file mode 100644
+index 0000000..ac760fd
+--- /dev/null
++++ b/pkg/admin/model.go
+@@ -0,0 +1,72 @@
++// frp-admin extensions, Apache-2.0
++package admin
++import(
++ "encoding/json"
++ "errors"
++ "fmt"
++ v1 "github.com/fatedier/frp/pkg/config/v1"
++ "github.com/fatedier/frp/pkg/config/v1/validation"
++)
++
++type Config struct{
++ Proxies []json.RawMessage `json:"proxies"`
++ Visitors []json.RawMessage `json:"visitors"`
++ Interval int `json:"interval"`
++}
++type Command struct{
++ Version uint64
++ Config *Config
++ Poll bool
++ Hello bool
++ Reason string
++}
++type Status struct{
++ Name,Type,Phase,Error,Remote string
++}
++type Stats struct{
++ Go,Transport,Kernel,Release,MemoryScope string
++ CPUs,Goroutines,Pool int
++ Heap,Sys,Total,Available uint64
++ Load float64
++ Uptime,HostUptime int64
++ Mux,Verified bool
++ Addresses []string
++}
++type Report struct{
++ Identity string `json:",omitempty"`
++ Sequence,Applied,Attempt uint64
++ Error string
++ Stats *Stats `json:",omitempty"`
++ States *[]Status `json:",omitempty"`
++}
++
++func(c Config) Decode()([]v1.ProxyConfigurer,[]v1.VisitorConfigurer,error){
++ if c.Interval!=0&&(c.Interval<5||c.Interval>300){return nil,nil,errors.New("report interval must be 5..300 seconds")}
++ if len(c.Proxies)+len(c.Visitors)>256{return nil,nil,errors.New("max 256 entries per device")}
++ opts:=v1.DecodeOptions{DisallowUnknownFields:true}
++ var ps []v1.ProxyConfigurer
++ var vs []v1.VisitorConfigurer
++ names:=map[string]bool{}
++ for i,raw:=range c.Proxies{
++  p,err:=v1.DecodeProxyConfigurerJSON(raw,opts)
++  if err!=nil{return nil,nil,fmt.Errorf("proxy %d: invalid type or field",i+1)}
++  p.Complete()
++  b:=p.GetBaseConfig()
++  if b.Name==""||names[b.Name]{return nil,nil,fmt.Errorf("proxy %d: missing or duplicate name",i+1)}
++  names[b.Name]=true
++  if err:=validation.ValidateProxyConfigurerForClient(p);err!=nil{return nil,nil,fmt.Errorf("proxy %d: %w",i+1,err)}
++  ps=append(ps,p)
++ }
++ clear(names)
++ for i,raw:=range c.Visitors{
++  v,err:=v1.DecodeVisitorConfigurerJSON(raw,opts)
++  if err!=nil{return nil,nil,fmt.Errorf("visitor %d: invalid type or field",i+1)}
++  v.Complete()
++  b:=v.GetBaseConfig()
++  if b.Name==""||names[b.Name]{return nil,nil,fmt.Errorf("visitor %d: missing or duplicate name",i+1)}
++  names[b.Name]=true
++  if err:=validation.ValidateVisitorConfigurer(v);err!=nil{return nil,nil,fmt.Errorf("visitor %d: %w",i+1,err)}
++  vs=append(vs,v)
++ }
++ return ps,vs,nil
++}
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index fcf3511..7a32f1b 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -30,6 +30,9 @@ type ClientConfig struct {
+ }
+ 
+ type ClientCommonConfig struct {
++ AdminKeyFile string `json:"adminKeyFile,omitempty"`
++ AdminPlugins []string `json:"adminPlugins,omitempty"`
++ AdminDisabled bool `json:"adminDisabled,omitempty"`
+ 	APIMetadata
+ 
+ 	Auth AuthClientConfig `json:"auth,omitempty"`
+diff --git a/pkg/config/v1/server.go b/pkg/config/v1/server.go
+index a729fbd..3137956 100644
+--- a/pkg/config/v1/server.go
++++ b/pkg/config/v1/server.go
+@@ -22,6 +22,7 @@ import (
+ )
+ 
+ type ServerConfig struct {
++ AdminStore string `json:"adminStore,omitempty"`
+ 	APIMetadata
+ 
+ 	Auth AuthServerConfig `json:"auth,omitempty"`
+diff --git a/pkg/msg/admin.go b/pkg/msg/admin.go
+new file mode 100644
+index 0000000..0c31832
+--- /dev/null
++++ b/pkg/msg/admin.go
+@@ -0,0 +1,40 @@
++// frp-admin extensions, Apache-2.0
++package msg
++import (
++ "encoding/json"
++ "errors"
++)
++
++// Leave room for base64 and the envelope under v1's 10 KiB limit.
++// Each direction has a single writer per control and bounded reassembly.
++const AdminLimit = 128 << 10
++const chunkSize = 6 << 10
++type AdminChunk struct{
++ Offset int `json:"offset"`
++ More bool `json:"more"`
++ Data []byte `json:"data"`
++}
++func (d *Dispatcher) SendAdmin(value any) error {
++ data,err:=json.Marshal(value)
++ if err!=nil{return err}
++ if len(data)>AdminLimit{return errors.New("admin message too large")}
++ for start:=0;start<len(data);start+=chunkSize{
++  end:=min(start+chunkSize,len(data))
++  if err:=d.Send(&AdminChunk{Offset:start,More:end<len(data),Data:data[start:end]});err!=nil{return err}
++ }
++ return nil
++}
++type AdminBuffer []byte
++func(b *AdminBuffer) Push(m Message, out any) bool{
++ part:=m.(*AdminChunk)
++ if part.Offset==0{*b=nil}
++ if len(part.Data)==0||len(part.Data)>chunkSize||part.Offset!=len(*b)||len(*b)+len(part.Data)>AdminLimit{
++  *b=nil
++  return false
++ }
++ *b=append(*b,part.Data...)
++ if part.More{return false}
++ data:=*b
++ *b=nil
++ return json.Unmarshal(data,out)==nil
++}
+diff --git a/pkg/msg/msg.go b/pkg/msg/msg.go
+index 52948bd..9ae6158 100644
+--- a/pkg/msg/msg.go
++++ b/pkg/msg/msg.go
+@@ -41,6 +41,7 @@ const (
+ )
+ 
+ var msgTypeMap = map[byte]any{
++	0xe1: AdminChunk{},
+ 	TypeLogin:              Login{},
+ 	TypeLoginResp:          LoginResp{},
+ 	TypeNewProxy:           NewProxy{},
+@@ -74,6 +75,7 @@ type ClientSpec struct {
+ 
+ // When frpc start, client send this message to login to server.
+ type Login struct {
++	AdminVersion int `json:"admin_version,omitempty"`
+ 	Version      string            `json:"version,omitempty"`
+ 	Hostname     string            `json:"hostname,omitempty"`
+ 	Os           string            `json:"os,omitempty"`
+diff --git a/pkg/msg/wire_v2.go b/pkg/msg/wire_v2.go
+index f3da233..f9c6784 100644
+--- a/pkg/msg/wire_v2.go
++++ b/pkg/msg/wire_v2.go
+@@ -47,6 +47,7 @@ const (
+ )
+ 
+ var v2MsgTypeMap = map[uint16]any{
++	0xe101: AdminChunk{},
+ 	V2TypeLogin:              Login{},
+ 	V2TypeLoginResp:          LoginResp{},
+ 	V2TypeNewProxy:           NewProxy{},

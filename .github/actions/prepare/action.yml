@@ -1,0 +1,26 @@
+name: Apply frp-admin patches
+description: Verify the upstream commit and prepare both toolchains
+inputs:
+  tag:
+    description: Stable upstream tag
+    required: false
+  commit:
+    description: Peeled commit
+    required: false
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        SHA: ${{ inputs.commit }}
+      run: bash scripts/prepare.sh "$TAG" "$SHA"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: upstream/go.mod
+        cache-dependency-path: upstream/go.sum
+    - uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: upstream/web/package-lock.json

@@ -1,0 +1,41 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+      commit:
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+        with:
+          tag: ${{ inputs.tag }}
+          commit: ${{ inputs.commit }}
+      - name: Test Go packages
+        working-directory: upstream
+        run: go test -tags noweb ./pkg/... ./client/... ./server/... ./cmd/...
+      - name: Build dashboards and binaries
+        working-directory: upstream
+        run: |
+          cd web
+          npm ci
+          npm run test:unit
+          npm run build --workspace frps
+          npm run build --workspace frpc
+          cd ..
+          make build
+          ./bin/frps --version
+          ./bin/frpc --version
