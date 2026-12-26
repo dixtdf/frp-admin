@@ -1,7 +1,86 @@
 # frp-admin
 
-面向 [fatedier/frp](https://github.com/fatedier/frp) 的独立补丁发行版。目标是在 frps 的 Dashboard 内为多台 frpc 管理代理和 Visitor，保留两个官方程序的部署方式。当前开发进度以 [Actions](https://github.com/dixtdf/frp-admin/actions) 和 [Releases](https://github.com/dixtdf/frp-admin/releases) 为准。
+[![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
+[![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-[需求和验收标准](REQUIREMENTS.md) · [官方上游](https://github.com/fatedier/frp/releases)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载发行包](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
-仓库仅维护补丁、自动化、测试与文档。正式编译、测试、跨平台打包和发布均在 GitHub Actions 完成。上游采用 Apache-2.0，发行包保留其 LICENSE。
+这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“全部客户端”查看。
+
+## 首次部署
+
+准备两端独立的运行目录。使用匹配服务域名的 TLS 证书和私钥，替换下列占位值。设备、面板使用不同的长随机口令。示例用回环地址保护面板，适合服务器本地访问或通过安全隧道连接。
+
+**服务端 frps.toml**
+
+```toml
+bindPort = 7000
+adminStore = "./data/devices"
+auth.token = "REPLACE_WITH_RANDOM_FRP_TOKEN"
+transport.tls.certFile = "./server.crt"
+transport.tls.keyFile = "./server.key"
+transport.tls.force = true
+
+webServer.addr = "127.0.0.1"
+webServer.port = 7500
+webServer.user = "admin"
+webServer.password = "REPLACE_WITH_SEPARATE_RANDOM_PASSWORD"
+
+# 按需启用对应监听端口
+# vhostHTTPPort = 8080
+# vhostHTTPSPort = 8443
+# tcpmuxHTTPConnectPort = 5002
+# kcpBindPort = 7001
+# quicBindPort = 7002
+```
+
+**客户端 frpc.toml**
+
+```toml
+serverAddr = "frps.example.com"
+serverPort = 7000
+clientID = "home-nas"
+adminKeyFile = "./data/home-nas.device"
+auth.token = "REPLACE_WITH_RANDOM_FRP_TOKEN"
+transport.tls.enable = true
+transport.tls.useSystemCa = true
+# 私有 CA 可将 useSystemCa 改为 false，配置下行
+# transport.tls.trustedCaFile = "./ca.crt"
+```
+
+1. 分别运行 `./frps -c frps.toml` 和 `./frpc -c frpc.toml`。Windows 使用对应 exe。
+2. 打开 [本地管理面板](http://127.0.0.1:7500/)，用 webServer 账号登录，进入 **设备管理**。如果经网络访问，请使用独立管理域名、HTTPS 和访问控制。不要在同一主机名的其他端口托管不可信服务，浏览器 Cookie 不按端口隔离。代理终止 TLS 时需设置安全 Cookie 标志并透传正确 Host。
+3. 选择设备，添加映射，填入客户端可达的本地地址和端口。确认保存后分别查看目标版本、已应用版本与映射运行状态。使用官方的全局代理名规则，建议给不同客户端的映射加唯一前缀。
+4. 新设备使用不同的 clientID 和密钥文件，不要复制其他设备的密钥。注册时自动绑定，后续管理无需客户端逐次确认。设置 `adminDisabled = true` 可以在本地关闭管理。
+
+## 运行和安全边界
+
+- frps 需要启用 Dashboard，设置非空用户名、密码及 frp Token 或 OIDC。会话保存在内存中，重启后重新登录。浏览器采用表单登录，6 次失败后该来源暂停 1 分钟。旧 API 与 /metrics 支持主动发送 Basic 凭据，不发浏览器挑战。
+- 仅对已指定 clientID、启用 TLS 并配置服务器证书校验的增强版 frpc 开启管理。未满足条件时检查“全部客户端”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
+- 只有可信管理员应能访问面板。管理员可以创建通向客户端可达服务的映射。使用最小权限运行 frpc，限制网络、文件和端口访问。服务端记录含代理密钥等敏感配置，以本地 JSON 存储。保护并备份设备目录及客户端密钥。密钥遗失后先停用旧凭据，核实身份再进行人工恢复。
+- 管理页维护独立的受管代理、Visitor 和上报周期。受管配置由服务端持久化，客户端重连后按版本重新应用。不会覆盖本地 TOML、Store、认证、证书路径或启动参数。本地激活的同名项会导致应用失败，本地 start 列表仍生效。可回退一个配置版本。单次请求上限 96 KiB，单设备上限 256 条受管项。
+- 基础表单覆盖 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP、XTCP 和三类 Visitor。高级字段填写官方结构化 JSON，例如 `{"transport":{"useEncryption":true,"useCompression":true}}`。插件默认关闭，确有需要时在 frpc 顶层逐项允许，例如 `adminPlugins = ["http2http"]`。涉及文件服务、私钥、Socket、虚拟网络的插件需额外限制进程权限，管理员可控制获准插件参数。VirtualNet 仍要求官方运行环境。
+- 基础上报默认 15 秒，资源每 30 秒或更长，浏览设备详情时约 5 秒采样，网页每 4 秒获取可见数据。状态变化定期检测，约 2 分钟校准快照。CPU、内核和主机内存扩展数据主要来自 Linux /proc，容器内数据可能属于宿主机。中转统计依赖 frps 内存计数，不涵盖 XTCP 直连。
+- 受管存储默认为工作目录下的 frp-admin-data。备份时保留完整目录。将其与证书、配置文件及密钥放在非公开位置。不要提交实际运行配置。
+
+## 容器
+
+镜像使用 `ghcr.io/dixtdf/frps:<上游标签>` 与 `ghcr.io/dixtdf/frpc:<上游标签>`，亦提供 latest。建议生产部署固定版本或摘要。Linux 示例使用 host 网络，运行前把配置内的相对路径改为容器内绝对路径，例如 /etc/frp/server.crt、/var/lib/frp/devices、/var/lib/frp/home-nas.device。每台机器单独准备 config 和 data 目录。
+
+```sh
+docker run -d --name frps --network host --restart unless-stopped \
+  -v "$PWD/config:/etc/frp:ro" -v "$PWD/data:/var/lib/frp" \
+  ghcr.io/dixtdf/frps:v0.72.1 -c /etc/frp/frps.toml
+
+docker run -d --name frpc --network host --restart unless-stopped \
+  -v "$PWD/config:/etc/frp:ro" -v "$PWD/data:/var/lib/frp" \
+  ghcr.io/dixtdf/frpc:v0.72.1 -c /etc/frp/frpc.toml
+```
+
+## 构建和发布
+
+仓库仅维护补丁、自动化、测试和文档。上游采用 Apache-2.0，发行包保留其 LICENSE。所有构建通过 GitHub Actions 完成。
+
+- [Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml) 在主分支和 PR 上按 upstream.json 检验基线与有序补丁，运行 Go、前端、浏览器和转发测试。
+- [Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml) 每天 UTC 03:17 或手动检查官方稳定版。记录 tag 解析的 commit，重新验证并使用官方交叉编译矩阵和打包布局，逐一比对官方归档清单、包内文件与 SHA256。candidate 模式仅构建验证。补丁冲突或缺少目标平台阻止新版发布。
+- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。已有 Release 不会自动覆盖。

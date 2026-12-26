@@ -192,7 +192,7 @@ transport.wireProtocol = "{wire}"
         port = {"kcp": 17001, "quic": 17002}.get(proto, 17000)
         conf = f"c{i}.toml"
         Path(conf).write_text(Path("c0.toml").read_text().replace("node0", f"node{i}").replace(
-            "17000", str(port)) + f'transport.protocol = "{proto}"\\n')
+            "17000", str(port)) + f'transport.protocol = "{proto}"\n')
         clients[i] = start("frpc", conf)
     wait(lambda: len(call("/admin/devices")) == 6)
     for i, row in enumerate(call("/admin/devices")[2:], start=2):
