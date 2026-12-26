@@ -1,0 +1,391 @@
+diff --git a/client/admin.go b/client/admin.go
+new file mode 100644
+index 0000000..c6bf1d0
+--- /dev/null
++++ b/client/admin.go
+@@ -0,0 +1,244 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	"github.com/fatedier/frp/pkg/config"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/config/v1/validation"
++	"github.com/fatedier/frp/pkg/msg"
++)
++
++func managedClient(c *v1.ClientCommonConfig) bool {
++	t := c.Transport.TLS
++	return !c.AdminDisabled && c.ClientID != "" && (t.UseSystemCa || t.TrustedCaFile != "") && ((t.Enable != nil && *t.Enable) || c.Transport.Protocol == "wss")
++}
++
++// Device credentials stay separate from the shared login token. Never send
++// them as login metadata, which may be forwarded to third-party plugins.
++func deviceKey(path string) (string, error) {
++	if b, err := os.ReadFile(path); err == nil {
++		if len(b) != 64 {
++			return "", errors.New("invalid device key file")
++		}
++		_, err = hex.DecodeString(string(b))
++		return string(b), err
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return "", err
++	}
++	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
++		return "", err
++	}
++	key := make([]byte, 32)
++	if _, err := rand.Read(key); err != nil {
++		return "", err
++	}
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++	if err != nil {
++		return "", err
++	}
++	value := hex.EncodeToString(key)
++	_, err = f.WriteString(value)
++	return value, errors.Join(err, f.Close())
++}
++
++// Protected by the service reload lock. Keep remote entries out of the
++// local file and Store, including across local reloads and reconnects.
++type adminOverlay struct {
++	ps []v1.ProxyConfigurer
++	vs []v1.VisitorConfigurer
++}
++
++func (a *adminOverlay) update(ctl *Control, ps []v1.ProxyConfigurer, vs []v1.VisitorConfigurer) error {
++	for _, p := range ps {
++		for _, q := range a.ps {
++			if p.GetBaseConfig().Name == q.GetBaseConfig().Name {
++				return errors.New("name conflicts with local proxy")
++			}
++		}
++	}
++	for _, v := range vs {
++		for _, q := range a.vs {
++			if v.GetBaseConfig().Name == q.GetBaseConfig().Name {
++				return errors.New("name conflicts with local visitor")
++			}
++		}
++	}
++	return ctl.UpdateAllConfigurer(slices.Concat(ps, a.ps), slices.Concat(vs, a.vs))
++}
++func (ctl *Control) applyAdmin(s *Service, c admin.Config) error {
++	ps, vs, err := c.Decode()
++	if err != nil {
++		return err
++	}
++	s.reloadMu.Lock()
++	defer s.reloadMu.Unlock()
++	s.ctlMu.RLock()
++	current := s.ctl == ctl
++	s.ctlMu.RUnlock()
++	if !current {
++		return errors.New("control replaced")
++	}
++	for _, p := range ps {
++		plugin := p.GetBaseConfig().Plugin.Type
++		if plugin != "" && !slices.Contains(s.common.AdminPlugins, plugin) {
++			return fmt.Errorf("plugin %s requires local adminPlugins approval", plugin)
++		}
++	}
++	for _, v := range vs {
++		plugin := v.GetBaseConfig().Plugin.Type
++		if plugin != "" && !slices.Contains(s.common.AdminPlugins, plugin) {
++			return errors.New("visitor plugin requires local approval")
++		}
++	}
++	if s.vnetController == nil && validation.GetClientConfigRequirements(s.reloadCommon, ps, vs).VirtualNet {
++		return errors.New("VirtualNet runtime unavailable")
++	}
++	filteredP, filteredV := config.FilterClientConfigurers(s.reloadCommon, ps, vs)
++	for _, p := range ps {
++		b := p.GetBaseConfig()
++		if (b.Enabled == nil || *b.Enabled) && len(s.reloadCommon.Start) > 0 && !slices.Contains(s.reloadCommon.Start, b.Name) {
++			return errors.New("proxy blocked by local start list")
++		}
++	}
++	for _, v := range vs {
++		b := v.GetBaseConfig()
++		if (b.Enabled == nil || *b.Enabled) && len(s.reloadCommon.Start) > 0 && !slices.Contains(s.reloadCommon.Start, b.Name) {
++			return errors.New("visitor blocked by local start list")
++		}
++	}
++	next := adminOverlay{filteredP, filteredV}
++	if err := next.update(ctl, s.proxyCfgs, s.visitorCfgs); err != nil {
++		return err
++	}
++	*ctl.overlay = next
++	return nil
++}
++func (ctl *Control) installAdmin(s *Service) {
++	if !managedClient(s.common) {
++		return
++	}
++	ctl.overlay = &adminOverlay{}
++	commands := make(chan admin.Command, 4)
++	var buf msg.AdminBuffer
++	ctl.msgDispatcher.RegisterHandler(&msg.AdminChunk{}, func(m msg.Message) {
++		var cmd admin.Command
++		if !buf.Push(m, &cmd) {
++			return
++		}
++		select {
++		case commands <- cmd:
++		default:
++		} // server retries unacknowledged revisions
++	})
++	go ctl.manage(s, commands)
++}
++func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
++	done := ctl.msgDispatcher.Done()
++	select {
++	case <-done:
++		return
++	case cmd := <-in:
++		if !cmd.Hello {
++			return
++		}
++	}
++	path := s.common.AdminKeyFile
++	if path == "" {
++		path = s.configFilePath + ".device"
++	}
++	key, err := deviceKey(path)
++	if err != nil {
++		ctl.xl.Warnf("cannot open admin device key: %v", err)
++		return
++	}
++	interval := 15 * time.Second
++	var next, full, resources time.Time
++	var previous []admin.Status
++	r := admin.Report{Identity: key}
++	tick := time.NewTicker(2 * time.Second)
++	defer tick.Stop()
++	for {
++		now := time.Now()
++		states := []admin.Status{}
++		for _, p := range ctl.pm.GetAllProxyStatus() {
++			reason := p.Err
++			if len(reason) > 200 {
++				reason = reason[:200]
++			}
++			states = append(states, admin.Status{Name: p.Name, Type: p.Type, Phase: p.Phase, Error: reason, Remote: p.RemoteAddr})
++		}
++		s.reloadMu.Lock()
++		for _, v := range ctl.overlay.vs {
++			b := v.GetBaseConfig()
++			phase := "start error"
++			if ctl.vm.Running(b.Name) {
++				phase = "running"
++			}
++			states = append(states, admin.Status{Name: b.Name, Type: "visitor/" + b.Type, Phase: phase})
++		}
++		s.reloadMu.Unlock()
++		slices.SortFunc(states, func(a, b admin.Status) int { return strings.Compare(a.Name, b.Name) })
++		r.States = nil
++		r.Stats = nil
++		if !now.Before(full) || !reflect.DeepEqual(states, previous) {
++			if len(states) > 256 {
++				states = states[:256]
++			}
++			r.States = &states
++			previous = states
++			full = now.Add(2 * time.Minute)
++		}
++		if !now.Before(resources) {
++			r.Stats = sampleStats(s.common)
++			resources = now.Add(max(30*time.Second, interval))
++		}
++		if r.Stats != nil || r.States != nil || !now.Before(next) {
++			r.Sequence++
++			if err := ctl.msgDispatcher.SendAdmin(&r); err != nil {
++				ctl.xl.Warnf("admin report stopped: %v", err)
++				return
++			}
++			r.Identity = ""
++			next = now.Add(interval)
++		}
++		select {
++		case <-done:
++			return
++		case <-tick.C:
++		case cmd := <-in:
++			if cmd.Reason != "" {
++				ctl.xl.Warnf("admin registration failed: %s", cmd.Reason)
++				return
++			}
++			if cmd.Poll {
++				resources = time.Time{}
++			}
++			if cmd.Config != nil && cmd.Version > r.Attempt {
++				r.Attempt = cmd.Version
++				if err := ctl.applyAdmin(s, *cmd.Config); err != nil {
++					r.Error = err.Error()
++				} else {
++					r.Applied = cmd.Version
++					r.Error = ""
++					interval = 15 * time.Second
++					if cmd.Config.Interval > 0 {
++						interval = time.Duration(cmd.Config.Interval) * time.Second
++					}
++				}
++				full = time.Time{}
++			}
++		}
++	}
++}
+diff --git a/client/admin_stats.go b/client/admin_stats.go
+new file mode 100644
+index 0000000..889d57e
+--- /dev/null
++++ b/client/admin_stats.go
+@@ -0,0 +1,69 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"net"
++	"os"
++	"runtime"
++	"strconv"
++	"strings"
++	"time"
++)
++
++var adminStart = time.Now()
++
++func sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
++	var mem runtime.MemStats
++	runtime.ReadMemStats(&mem)
++	s := &admin.Stats{Go: runtime.Version(), CPUs: runtime.NumCPU(), Goroutines: runtime.NumGoroutine(), Heap: mem.HeapAlloc, Sys: mem.Sys, Pool: c.Transport.PoolCount, Transport: c.Transport.Protocol, Verified: true, Mux: c.Transport.TCPMux != nil && *c.Transport.TCPMux, Uptime: int64(time.Since(adminStart).Seconds())}
++	addrs, _ := net.InterfaceAddrs()
++	for _, addr := range addrs {
++		if ip, _, err := net.ParseCIDR(addr.String()); err == nil && ip.IsGlobalUnicast() {
++			s.Addresses = append(s.Addresses, ip.String())
++		}
++		if len(s.Addresses) >= 16 {
++			break
++		}
++	}
++	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
++		return s
++	}
++	read := func(p string) string { b, _ := os.ReadFile(p); return strings.TrimSpace(string(b)) }
++	s.Kernel = read("/proc/sys/kernel/osrelease")
++	for line := range strings.SplitSeq(read("/etc/os-release"), "\n") {
++		if strings.HasPrefix(line, "PRETTY_NAME=") {
++			s.Release = strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), "\"")
++		}
++	}
++	for line := range strings.SplitSeq(read("/proc/meminfo"), "\n") {
++		f := strings.Fields(line)
++		if len(f) < 2 {
++			continue
++		}
++		n, _ := strconv.ParseUint(f[1], 10, 64)
++		switch f[0] {
++		case "MemTotal:":
++			s.Total = n * 1024
++			s.MemoryScope = "/proc"
++		case "MemAvailable:":
++			s.Available = n * 1024
++		}
++	}
++	limit, e := strconv.ParseUint(read("/sys/fs/cgroup/memory.max"), 10, 64)
++	used, e2 := strconv.ParseUint(read("/sys/fs/cgroup/memory.current"), 10, 64)
++	if e == nil && e2 == nil && limit > 0 && limit < s.Total {
++		s.Total = limit
++		s.Available = limit - min(limit, used)
++		s.MemoryScope = "cgroup v2"
++	}
++	first := func(p string) float64 {
++		word, _, _ := strings.Cut(read(p), " ")
++		v, _ := strconv.ParseFloat(word, 64)
++		return v
++	}
++	s.Load = first("/proc/loadavg")
++	s.HostUptime = int64(first("/proc/uptime"))
++	return s
++}
+diff --git a/client/control.go b/client/control.go
+index 4a354ff..0bf239b 100644
+--- a/client/control.go
++++ b/client/control.go
+@@ -52,6 +52,7 @@ type SessionContext struct {
+ }
+ 
+ type Control struct {
++	overlay *adminOverlay
+ 	// service context
+ 	ctx context.Context
+ 	xl  *xlog.Logger
+diff --git a/client/control_session.go b/client/control_session.go
+index e3ed27f..72904ad 100644
+--- a/client/control_session.go
++++ b/client/control_session.go
+@@ -117,6 +117,9 @@ func (d *controlSessionDialer) buildLoginMsg(previousRunID string) (*msg.Login,
+ 		RunID:     previousRunID,
+ 		Metas:     d.common.Metadatas,
+ 	}
++	if managedClient(d.common) {
++		loginMsg.AdminVersion = 1
++	}
+ 	if d.clientSpec != nil {
+ 		loginMsg.ClientSpec = *d.clientSpec
+ 	}
+diff --git a/client/service.go b/client/service.go
+index e7dcd8e..e923a77 100644
+--- a/client/service.go
++++ b/client/service.go
+@@ -406,6 +406,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
+ 		visitorCfgs := svr.visitorCfgs
+ 		svr.cfgMu.RUnlock()
+ 
++		ctl.installAdmin(svr)
+ 		ctl.Run(proxyCfgs, visitorCfgs)
+ 		// close and replace previous control
+ 		svr.ctlMu.Lock()
+@@ -445,6 +446,9 @@ func (svr *Service) updateAllConfigurerLocked(proxyCfgs []v1.ProxyConfigurer, vi
+ 	svr.ctlMu.RUnlock()
+ 
+ 	if ctl != nil {
++		if ctl.overlay != nil {
++			return ctl.overlay.update(ctl, proxyCfgs, visitorCfgs)
++		}
+ 		return ctl.UpdateAllConfigurer(proxyCfgs, visitorCfgs)
+ 	}
+ 	return nil
+diff --git a/client/visitor/visitor_manager.go b/client/visitor/visitor_manager.go
+index 3e614f7..9085443 100644
+--- a/client/visitor/visitor_manager.go
++++ b/client/visitor/visitor_manager.go
+@@ -137,6 +137,13 @@ func (vm *Manager) startVisitor(cfg v1.VisitorConfigurer) (err error) {
+ 	return
+ }
+ 
++// Running reports listener creation, not the reachability of the remote service.
++func (vm *Manager) Running(name string) bool {
++	vm.mu.RLock()
++	defer vm.mu.RUnlock()
++	return vm.visitors[name] != nil
++}
++
+ func (vm *Manager) UpdateAll(cfgs []v1.VisitorConfigurer) {
+ 	if len(cfgs) > 0 {
+ 		// Only start keepVisitorsRunning goroutine once and only when there is at least one visitor.

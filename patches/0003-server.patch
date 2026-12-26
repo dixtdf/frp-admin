@@ -1,0 +1,609 @@
+diff --git a/server/admin.go b/server/admin.go
+new file mode 100644
+index 0000000..c4f9349
+--- /dev/null
++++ b/server/admin.go
+@@ -0,0 +1,338 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/msg"
++)
++
++type adminReport = admin.Report
++type deviceInfo struct {
++	ID, User, ClientID, Host, OS, Arch, IP, Version, Wire, Label, Group string
++	Registered, Connected                                               int64
++	Revision                                                            uint64
++	Interval                                                            int
++}
++type record struct {
++	Info        deviceInfo
++	Fingerprint string
++	Config      admin.Config
++	Previous    *admin.Config
++}
++type runtimeInfo struct {
++	Online             bool
++	Last, Disconnected int64
++	Applied, Attempt   uint64
++	Error              string
++	Stats              *admin.Stats
++	States             []admin.Status
++}
++type device struct {
++	disk   record
++	live   runtimeInfo
++	owner  *Control
++	wake   chan struct{}
++	viewed time.Time
++}
++type adminHub struct {
++	mu      sync.Mutex
++	dir     string
++	enabled bool
++	items   map[string]*device
++}
++
++func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
++	h := &adminHub{dir: cfg.AdminStore, items: make(map[string]*device)}
++	h.enabled = cfg.WebServer.User != "" && cfg.WebServer.Password != "" && (cfg.Auth.Token != "" || cfg.Auth.TokenSource != nil || cfg.Auth.Method == "oidc")
++	if !h.enabled {
++		return h, nil
++	}
++	if h.dir == "" {
++		h.dir = "frp-admin-data"
++	}
++	files, err := os.ReadDir(h.dir)
++	if errors.Is(err, os.ErrNotExist) {
++		return h, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	for _, f := range files {
++		if !strings.HasSuffix(f.Name(), ".device.json") {
++			continue
++		}
++		buf, err := os.ReadFile(filepath.Join(h.dir, f.Name()))
++		if err != nil {
++			return nil, err
++		}
++		var v record
++		if json.Unmarshal(buf, &v) != nil || v.Info.ID+".device.json" != f.Name() || v.Fingerprint == "" {
++			return nil, fmt.Errorf("invalid admin record %s", f.Name())
++		}
++		h.items[v.Info.ID] = &device{disk: v}
++	}
++	return h, nil
++}
++func (h *adminHub) store(v record) error {
++	if err := os.MkdirAll(h.dir, 0700); err != nil {
++		return err
++	}
++	f, err := os.CreateTemp(h.dir, ".pending-")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	err = json.NewEncoder(f).Encode(v)
++	if err == nil {
++		err = f.Sync()
++	}
++	if e := f.Close(); err == nil {
++		err = e
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(f.Name(), filepath.Join(h.dir, v.Info.ID+".device.json"))
++}
++func (ctl *Control) installAdmin() {
++	s := ctl.sessionCtx
++	if s.admin == nil || !s.admin.enabled || s.LoginMsg.AdminVersion != 1 || s.LoginMsg.ClientID == "" {
++		return
++	}
++	ctl.reports = make(chan adminReport, 8)
++	var buf msg.AdminBuffer
++	ctl.msgDispatcher.RegisterHandler(&msg.AdminChunk{}, func(m msg.Message) {
++		var r admin.Report
++		if buf.Push(m, &r) {
++			select {
++			case ctl.reports <- r:
++			default:
++			}
++		}
++	})
++}
++func (h *adminHub) register(c *Control, key string) (*device, error) {
++	if _, err := hex.DecodeString(key); err != nil || len(key) != 64 {
++		return nil, errors.New("invalid device credential")
++	}
++	l := c.sessionCtx.LoginMsg
++	tuple, _ := json.Marshal([2]string{l.User, l.ClientID})
++	id := fmt.Sprintf("%x", sha256.Sum256(tuple))
++	fp := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	now := time.Now().Unix()
++	d := h.items[id]
++	if d == nil {
++		d = &device{disk: record{Fingerprint: fp, Info: deviceInfo{ID: id, Registered: now}}}
++	}
++	if d.disk.Fingerprint != fp {
++		return nil, errors.New("device identity mismatch")
++	}
++	if d.owner != nil && d.owner.controlID >= c.controlID {
++		return nil, errors.New("stale control")
++	}
++	v := d.disk
++	i := &v.Info
++	i.ClientID, i.User, i.Host, i.OS, i.Arch = l.ClientID, l.User, l.Hostname, l.Os, l.Arch
++	i.Wire, i.Version, i.Connected = c.sessionCtx.WireProtocol, l.Version, now
++	i.IP = c.sessionCtx.Conn.RemoteAddr().String()
++	if err := h.store(v); err != nil {
++		return nil, errors.New("cannot persist device")
++	}
++	d.disk = v
++	d.live = runtimeInfo{Online: true}
++	d.owner = c
++	d.wake = make(chan struct{}, 1)
++	h.items[id] = d
++	return d, nil
++}
++func (h *adminHub) serveControl(c *Control) {
++	done := c.msgDispatcher.Done()
++	if c.msgDispatcher.SendAdmin(admin.Command{Hello: true}) != nil {
++		return
++	}
++	var d *device
++	var wake <-chan struct{}
++	var seq uint64
++	var poll time.Time
++	ticker := time.NewTicker(5 * time.Second)
++	defer ticker.Stop()
++	defer func() {
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		if d != nil && d.owner == c {
++			d.live.Online = false
++			d.live.Disconnected = time.Now().Unix()
++			d.owner = nil
++			d.wake = nil
++		}
++	}()
++	for {
++		var r admin.Report
++		select {
++		case <-done:
++			return
++		case <-wake:
++		case <-ticker.C:
++			if d == nil {
++				continue
++			}
++		case r = <-c.reports:
++			if r.Sequence <= seq {
++				continue
++			}
++			seq = r.Sequence
++			if d == nil {
++				var err error
++				d, err = h.register(c, r.Identity)
++				if err != nil {
++					_ = c.msgDispatcher.SendAdmin(admin.Command{Reason: err.Error()})
++					return
++				}
++			}
++		}
++		h.mu.Lock()
++		if d.owner != c {
++			h.mu.Unlock()
++			return
++		}
++		wake = d.wake
++		if r.Sequence > 0 {
++			d.live.Last = time.Now().Unix()
++			d.live.Attempt, d.live.Applied, d.live.Error = r.Attempt, r.Applied, r.Error
++			if r.Stats != nil {
++				d.live.Stats = r.Stats
++			}
++			if r.States != nil {
++				d.live.States = *r.States
++			}
++		}
++		var cmd admin.Command
++		if time.Since(d.viewed) < 12*time.Second && time.Since(poll) >= 5*time.Second {
++			cmd.Poll = true
++			poll = time.Now()
++		}
++		if d.disk.Info.Revision > d.live.Attempt {
++			snapshot := d.disk.Config
++			cmd.Config = &snapshot
++			cmd.Version = d.disk.Info.Revision
++		}
++		h.mu.Unlock()
++		if cmd.Poll || cmd.Config != nil {
++			if c.msgDispatcher.SendAdmin(cmd) != nil {
++				return
++			}
++		}
++	}
++}
++
++type deviceView struct {
++	deviceInfo
++	runtimeInfo
++	Config  *admin.Config `json:",omitempty"`
++	CanUndo bool
++}
++
++func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
++	if !h.enabled {
++		fail(w, 503, "configure dashboard credentials and frp authentication")
++		return
++	}
++	id := r.URL.Query().Get("id")
++	if r.Method == "GET" {
++		h.mu.Lock()
++		items := make([]deviceView, 0, len(h.items))
++		for k, d := range h.items {
++			if id != "" && k != id {
++				continue
++			}
++			view := deviceView{deviceInfo: d.disk.Info, runtimeInfo: d.live, CanUndo: d.disk.Previous != nil}
++			if id != "" {
++				d.viewed = time.Now()
++				if r.URL.Query().Get("config") == "1" {
++					cfg := d.disk.Config
++					view.Config = &cfg
++				}
++			} else {
++				view.States = nil
++				view.Stats = nil
++			}
++			items = append(items, view)
++		}
++		h.mu.Unlock()
++		slices.SortFunc(items, func(a, b deviceView) int { return strings.Compare(a.User+"."+a.ClientID, b.User+"."+b.ClientID) })
++		reply(w, 200, items)
++		return
++	}
++	var req struct {
++		Revision     uint64
++		Label, Group string
++		Config       *admin.Config
++		Undo         bool
++	}
++	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 96<<10))
++	dec.DisallowUnknownFields()
++	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Label) > 128 || len(req.Group) > 128 || (req.Config == nil) == !req.Undo {
++		fail(w, 400, "invalid request or payload over 96 KiB")
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	d := h.items[id]
++	if d == nil {
++		fail(w, 404, "unknown device")
++		return
++	}
++	v := d.disk
++	if req.Revision != v.Info.Revision {
++		fail(w, 409, "configuration changed, reload before saving")
++		return
++	}
++	if req.Undo {
++		req.Config = v.Previous
++	}
++	if req.Config == nil {
++		fail(w, 400, "no previous revision")
++		return
++	}
++	if _, _, err := req.Config.Decode(); err != nil {
++		fail(w, 422, err.Error())
++		return
++	}
++	if buf, err := json.Marshal(req.Config); err != nil || len(buf) > 96<<10 {
++		fail(w, 413, "configuration too large")
++		return
++	}
++	prev := v.Config
++	v.Previous = &prev
++	v.Config = *req.Config
++	v.Info.Revision++
++	v.Info.Interval = v.Config.Interval
++	v.Info.Label, v.Info.Group = req.Label, req.Group
++	if err := h.store(v); err != nil {
++		fail(w, 500, "cannot persist device")
++		return
++	}
++	d.disk = v
++	select {
++	case d.wake <- struct{}{}:
++	default:
++	}
++	reply(w, 200, v.Info)
++}
+diff --git a/server/admin_auth.go b/server/admin_auth.go
+new file mode 100644
+index 0000000..d799b0a
+--- /dev/null
++++ b/server/admin_auth.go
+@@ -0,0 +1,172 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/hex"
++	"encoding/json"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++)
++
++const cookieName = "frp_admin_session"
++
++type ticket struct{ Expiry, Idle time.Time }
++type attempts struct {
++	N   int
++	End time.Time
++}
++type adminGate struct {
++	cfg      v1.WebServerConfig
++	mu       sync.Mutex
++	sessions map[string]ticket
++	failures map[string]attempts
++}
++
++func newAdminGate(cfg v1.WebServerConfig) *adminGate {
++	return &adminGate{cfg: cfg, sessions: map[string]ticket{}, failures: map[string]attempts{}}
++}
++func reply(w http.ResponseWriter, code int, v any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(code)
++	_ = json.NewEncoder(w).Encode(v)
++}
++func fail(w http.ResponseWriter, status int, reason string) {
++	reply(w, status, map[string]string{"error": reason})
++}
++func (g *adminGate) valid(user, pass string) bool {
++	return g.cfg.User != "" && g.cfg.Password != "" && subtle.ConstantTimeCompare([]byte(user), []byte(g.cfg.User))&subtle.ConstantTimeCompare([]byte(pass), []byte(g.cfg.Password)) == 1
++}
++func sessionID(r *http.Request) string {
++	c, err := r.Cookie(cookieName)
++	if err != nil {
++		return ""
++	}
++	return c.Value
++}
++func (g *adminGate) active(r *http.Request) bool {
++	id := sessionID(r)
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := time.Now()
++	s, ok := g.sessions[id]
++	if !ok || now.After(s.Expiry) || now.After(s.Idle) {
++		delete(g.sessions, id)
++		return false
++	}
++	if r.Header.Get("X-Frp-Admin") != "poll" {
++		s.Idle = now.Add(2 * time.Hour)
++		g.sessions[id] = s
++	}
++	return true
++}
++func (g *adminGate) middleware(next http.Handler) http.Handler {
++	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		p := r.URL.Path
++		w.Header().Set("X-Content-Type-Options", "nosniff")
++		w.Header().Set("X-Frame-Options", "DENY")
++		w.Header().Set("Referrer-Policy", "no-referrer")
++		if p == "/" || p == "/healthz" || p == "/favicon.ico" || strings.HasPrefix(p, "/static/") {
++			next.ServeHTTP(w, r)
++			return
++		}
++		w.Header().Set("Cache-Control", "no-store")
++		// Legacy collectors and CLI callers may pre-send credentials. Never issue
++		// a Basic challenge to browsers, and require sessions on the new endpoints.
++		if p == "/metrics" || strings.HasPrefix(p, "/api/") {
++			if u, pw, ok := r.BasicAuth(); ok && g.valid(u, pw) {
++				next.ServeHTTP(w, r)
++				return
++			}
++		}
++		if r.Method != "GET" && r.Method != "HEAD" && r.Header.Get("X-Frp-Admin") != "1" {
++			fail(w, 403, "missing request header")
++			return
++		}
++		if p != "/admin/session" && !g.active(r) {
++			fail(w, 401, "login required")
++			return
++		}
++		next.ServeHTTP(w, r)
++	}))
++}
++func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
++	if r.Method == "GET" {
++		if !g.active(r) {
++			fail(w, 401, "login required")
++			return
++		}
++		reply(w, 200, map[string]string{"user": g.cfg.User})
++		return
++	}
++	cookie := &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode}
++	if r.Method == "DELETE" {
++		g.mu.Lock()
++		delete(g.sessions, sessionID(r))
++		g.mu.Unlock()
++		cookie.MaxAge = -1
++		http.SetCookie(w, cookie)
++		reply(w, 200, true)
++		return
++	}
++	var creds struct {
++		User, Password string
++		Remember       bool
++	}
++	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&creds) != nil {
++		fail(w, 400, "invalid request")
++		return
++	}
++	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := time.Now()
++	for k, a := range g.failures {
++		if now.After(a.End) {
++			delete(g.failures, k)
++		}
++	}
++	for k, s := range g.sessions {
++		if now.After(s.Expiry) || now.After(s.Idle) {
++			delete(g.sessions, k)
++		}
++	}
++	a := g.failures[ip]
++	if a.N >= 6 || len(g.failures) >= 4096 {
++		fail(w, 429, "too many attempts")
++		return
++	}
++	if !g.valid(creds.User, creds.Password) {
++		a.N++
++		a.End = now.Add(time.Minute)
++		g.failures[ip] = a
++		fail(w, 401, "invalid credentials")
++		return
++	}
++	delete(g.failures, ip)
++	delete(g.sessions, sessionID(r))
++	if len(g.sessions) >= 1024 {
++		fail(w, 429, "too many sessions")
++		return
++	}
++	var b [32]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		fail(w, 500, "session unavailable")
++		return
++	}
++	cookie.Value = hex.EncodeToString(b[:])
++	ttl := 24 * time.Hour
++	if creds.Remember {
++		ttl *= 7
++		cookie.MaxAge = int(ttl.Seconds())
++	}
++	g.sessions[cookie.Value] = ticket{now.Add(ttl), now.Add(2 * time.Hour)}
++	http.SetCookie(w, cookie)
++	reply(w, 200, map[string]string{"user": g.cfg.User})
++}
+diff --git a/server/api_router.go b/server/api_router.go
+index 59a5501..be914c7 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -28,7 +28,12 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	helper.Router.HandleFunc("/healthz", healthz)
+ 	subRouter := helper.Router.NewRoute().Subrouter()
+ 
+-	subRouter.Use(helper.AuthMiddleware)
++	gate := newAdminGate(svr.cfg.WebServer)
++	helper.Router.Use(gate.middleware)
++	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
++	if svr.admin != nil {
++		subRouter.HandleFunc("/admin/devices", svr.admin.devices).Methods("GET", "PUT")
++	}
+ 	subRouter.Use(httppkg.NewRequestLogger)
+ 
+ 	// metrics
+diff --git a/server/control.go b/server/control.go
+index 35ded59..c04ff38 100644
+--- a/server/control.go
++++ b/server/control.go
+@@ -355,6 +355,7 @@ func (cm *ControlManager) Close() error {
+ 
+ // SessionContext encapsulates the input parameters for creating a new Control.
+ type SessionContext struct {
++	admin *adminHub
+ 	// all resource managers and controllers
+ 	RC *controller.ResourceController
+ 	// proxy manager
+@@ -390,6 +391,7 @@ const (
+ )
+ 
+ type Control struct {
++	reports chan adminReport
+ 	// session context
+ 	sessionCtx *SessionContext
+ 
+@@ -473,6 +475,7 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
+ 
+ 	ctl.msgDispatcher = msg.NewDispatcher(sessionCtx.Conn)
+ 	ctl.registerMsgHandlers()
++	ctl.installAdmin()
+ 	ctl.msgTransporter = transport.NewMessageTransporter(ctl.msgDispatcher)
+ 	return ctl, nil
+ }
+@@ -694,6 +697,9 @@ func (ctl *Control) worker() {
+ 
+ 	go ctl.heartbeatWorker()
+ 	go ctl.msgDispatcher.Run()
++	if ctl.reports != nil {
++		go ctl.sessionCtx.admin.serveControl(ctl)
++	}
+ 	go func() {
+ 		for i := 0; i < ctl.poolCount; i++ {
+ 			// Ignore the error: it means this control is already closing.
+diff --git a/server/service.go b/server/service.go
+index 9c274c1..20429d3 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -84,6 +84,7 @@ func init() {
+ 
+ // Server service
+ type Service struct {
++	admin *adminHub
+ 	// Dispatch connections to different handlers listen on same port
+ 	muxer *mux.Mux
+ 
+@@ -364,6 +365,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 	// The deferred svr.Close() releases service-owned resources on every initialization error.
+ 	// Create the HTTP servers last so earlier failures avoid the global state change in assets.Load.
+ 	if cfg.WebServer.Port > 0 {
++		svr.admin, err = newAdminHub(cfg)
++		if err != nil {
++			return nil, err
++		}
+ 		ws, err := httppkg.NewServer(cfg.WebServer)
+ 		if err != nil {
+ 			return nil, err
+@@ -938,6 +943,7 @@ func (svr *Service) RegisterControl(
+ 	}
+ 
+ 	ctl, err := NewControl(ctx, &SessionContext{
++		admin:          svr.admin,
+ 		RC:             svr.rc,
+ 		PxyManager:     svr.pxyManager,
+ 		PluginManager:  svr.pluginManager,
