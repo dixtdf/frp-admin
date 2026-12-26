@@ -40,4 +40,19 @@ jobs:
           ./bin/frps --version
           ./bin/frpc --version
       - name: Exercise trusted registration and real forwarding
-        run: python3 tests/managed.py
+        run: |
+          python3 -m pip install --quiet playwright==1.56.0
+          python3 tests/managed.py
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dashboard-preview
+          path: dashboard-*.png
+          retention-days: 3
+      - uses: actions/upload-artifact@v6
+        if: inputs.tag != ''
+        with:
+          name: web
+          path: upstream/web/frp*/dist/
+          if-no-files-found: error
+          retention-days: 1

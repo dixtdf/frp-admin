@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from playwright.sync_api import sync_playwright
 import urllib.request
 from urllib.error import HTTPError, URLError
 
@@ -65,6 +66,42 @@ def echo(addr):
     with socket.create_connection(("127.0.0.1", addr), timeout=1) as sock:
         sock.sendall(b"GET /probe HTTP/1.0\r\n\r\n")
         return b"200 OK" in sock.recv(256)
+
+
+def browser_check():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        page.set_default_timeout(10000)
+        page.on("pageerror", lambda e: print("Dashboard error:", e))
+        issues = []
+        page.on("dialog", lambda d: (issues.append(d.type), d.dismiss()))
+        page.on("response", lambda r: issues.append("Basic challenge") if "www-authenticate" in r.headers else None)
+        page.goto(ROOT + "/static/#/manage")
+        page.get_by_label("用户名").fill("demo")
+        page.get_by_label("密码").fill("incorrect")
+        page.get_by_role("button", name="登录").click()
+        page.get_by_role("alert").wait_for()
+        page.locator("input[type=password]").fill("integration-only")
+        page.get_by_role("button", name="登录").click()
+        page.get_by_role("button", name="添加映射").click()
+        form = page.get_by_role("dialog")
+        form.get_by_label("名称").fill("from-browser")
+        form.get_by_label("本地端口").fill("18080")
+        form.get_by_label("远程端口", exact=False).fill("18089")
+        form.get_by_role("button", name="确认保存").click()
+        wait(lambda: echo(18089))
+        page.get_by_text("from-browser", exact=True).first.wait_for()
+        for width in [1366, 390]:
+            page.set_viewport_size({"width":width, "height":900})
+            page.wait_for_timeout(400)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.screenshot(path=str(BIN.parent.parent / f"dashboard-{width}.png"), full_page=True)
+        page.get_by_role("button", name="退出登录").click()
+        page.get_by_label("用户名").wait_for()
+        assert not issues, issues
+        browser.close()
+        print("OK: Chrome login, failed credentials, add mapping, desktop/mobile layout, logout")
 
 
 def main():
@@ -145,6 +182,7 @@ transport.wireProtocol = "{wire}"
     wait(lambda: call("/admin/session", login))
     wait(lambda: read()["Applied"] == 5 and echo(18084))
     print("OK: sessions, v1/v2, isolated forwarding, revisions, rollback, offline edits, restart")
+    browser_check()
 
 
 with tempfile.TemporaryDirectory() as root:
