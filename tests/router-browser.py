@@ -1,6 +1,6 @@
 """Drive the real LuCI plugin in an isolated guest. No router credentials are required."""
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 import sys
 
 with sync_playwright() as pw:
@@ -26,8 +26,12 @@ with sync_playwright() as pw:
             assert "adminMode" in field.input_value() if role=="frpc" else "bindPort" in field.input_value()
             text=Path("tests/fixture-"+role+".toml").read_text()
             field.fill(text)
-            root.get_by_text("Validate",exact=True).click()
-            page.get_by_text("Valid configuration",exact=True).first.wait_for()
+            validate=root.get_by_text("Validate",exact=True)
+            validate.click()
+            expect(validate).to_be_enabled(timeout=30000)
+            page.get_by_text("Valid configuration",exact=True).last.wait_for()
+            for dismiss in page.get_by_text("Dismiss",exact=True).all()[::-1]:
+                dismiss.click()
             root.get_by_text("Save",exact=True).click()
             page.wait_for_function("(i)=>!document.querySelectorAll('.frp-panel h4 small')[i].textContent",arg=int(role=="frps"))
             root.locator("input[type=checkbox]").first.check()
