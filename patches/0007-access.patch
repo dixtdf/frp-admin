@@ -1,0 +1,653 @@
+diff --git a/pkg/config/v1/server.go b/pkg/config/v1/server.go
+index 6d21401..a76866b 100644
+--- a/pkg/config/v1/server.go
++++ b/pkg/config/v1/server.go
+@@ -22,7 +22,11 @@ import (
+ )
+ 
+ type ServerConfig struct {
+-	AdminStore string `json:"adminStore,omitempty"`
++	AdminOIDCIssuer   string `json:"adminOIDCIssuer,omitempty"`
++	AdminOIDCClient   string `json:"adminOIDCClient,omitempty"`
++	AdminOIDCSecret   string `json:"adminOIDCSecret,omitempty"`
++	AdminOIDCCallback string `json:"adminOIDCCallback,omitempty"`
++	AdminStore        string `json:"adminStore,omitempty"`
+ 	APIMetadata
+ 
+ 	Auth AuthServerConfig `json:"auth,omitempty"`
+diff --git a/server/admin.go b/server/admin.go
+index bbe20de..be861f2 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -56,6 +56,7 @@ type adminHub struct {
+ 	dir     string
+ 	enabled bool
+ 	pending []record
++	gate    *adminGate
+ 	items   map[string]*device
+ }
+ 
+@@ -71,6 +72,10 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	if err := h.recoverBatch(); err != nil {
+ 		return nil, err
+ 	}
++	h.gate = newAdminGate(cfg.WebServer)
++	if err := h.gate.load(h, cfg); err != nil {
++		return nil, err
++	}
+ 	files, err := os.ReadDir(h.dir)
+ 	if errors.Is(err, os.ErrNotExist) {
+ 		return h, nil
+@@ -278,7 +283,7 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 			view := deviceView{deviceInfo: d.disk.Info, runtimeInfo: d.live, CanUndo: d.disk.Previous != nil}
+ 			if id != "" {
+ 				d.viewed = time.Now()
+-				if r.URL.Query().Get("config") == "1" {
++				if r.URL.Query().Get("config") == "1" && actor(r).Role != "viewer" {
+ 					cfg := d.disk.Config
+ 					view.Config = &cfg
+ 				}
+diff --git a/server/admin_access.go b/server/admin_access.go
+new file mode 100644
+index 0000000..f8edfa6
+--- /dev/null
++++ b/server/admin_access.go
+@@ -0,0 +1,272 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha1" // RFC 6238, default authenticator profile
++	"crypto/sha256"
++	"encoding/base32"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"net/http"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"golang.org/x/crypto/bcrypt"
++)
++
++type Principal struct {
++	User string `json:"user"`
++	Role string `json:"role"`
++}
++type principalKey struct{}
++
++func actor(r *http.Request) Principal {
++	p, _ := r.Context().Value(principalKey{}).(Principal)
++	return p
++}
++func (a Principal) allowed(r *http.Request) bool {
++	if a.Role == "admin" {
++		return true
++	}
++	p := r.URL.Path
++	if strings.HasPrefix(p, "/api/") {
++		return r.Method == "GET"
++	}
++	switch p {
++	case "/admin/devices":
++		return r.Method == "GET" || a.Role == "operator"
++	case "/admin/tools":
++		return a.Role == "operator" && r.URL.Query().Get("op") != "backup"
++	case "/admin/observe":
++		return r.Method == "GET"
++	case "/admin/access":
++		return !strings.HasPrefix(a.User, "token/")
++	}
++	return false
++}
++
++type account struct {
++	Role, Hash, Subject string
++	Until               int64
++}
++type directory struct {
++	Users, Tokens map[string]account
++	OTP           map[string]string
++}
++type auditLine struct {
++	At                             int64
++	User, Method, Path, Op, Device string
++	Status                         int
++}
++type statusWriter struct {
++	http.ResponseWriter
++	code int
++}
++
++func (s *statusWriter) WriteHeader(code int) { s.code = code; s.ResponseWriter.WriteHeader(code) }
++func (g *adminGate) load(h *adminHub, cfg *v1.ServerConfig) error {
++	g.hub = h
++	g.idp = idProvider{cfg.AdminOIDCIssuer, cfg.AdminOIDCClient, cfg.AdminOIDCSecret, cfg.AdminOIDCCallback}
++	g.accounts = directory{map[string]account{}, map[string]account{}, map[string]string{}}
++	for name, v := range map[string]any{"accounts.json": &g.accounts, "audit.json": &g.audit} {
++		b, e := os.ReadFile(filepath.Join(h.dir, name))
++		if os.IsNotExist(e) {
++			continue
++		}
++		if e != nil || json.Unmarshal(b, v) != nil {
++			return errors.New("invalid management file: " + name)
++		}
++	}
++	if g.accounts.Users == nil || g.accounts.Tokens == nil || g.accounts.OTP == nil {
++		return errors.New("invalid accounts")
++	}
++	return nil
++}
++func (g *adminGate) log(user string, r *http.Request, status int) {
++	if g.hub == nil {
++		return
++	}
++	g.auditMu.Lock()
++	defer g.auditMu.Unlock()
++	id := r.URL.Query().Get("id")
++	if !validID(id) {
++		id = ""
++	}
++	op := r.URL.Query().Get("op")
++	switch op {
++	case "backup", "apply", "preview", "convert", "user", "token", "otp", "remove", "revoke", "server", "policy", "reset":
++	default:
++		op = ""
++	}
++	path := r.URL.Path
++	if !strings.HasPrefix(path, "/admin/") {
++		path = "/api"
++	}
++	g.audit = append(g.audit, auditLine{time.Now().Unix(), user, r.Method, path, op, id, status})
++	if len(g.audit) > 500 {
++		g.audit = g.audit[len(g.audit)-500:]
++	}
++	_ = g.hub.write("audit.json", g.audit)
++}
++func (g *adminGate) readAudit(w http.ResponseWriter, _ *http.Request) {
++	g.auditMu.Lock()
++	lines := append([]auditLine{}, g.audit...)
++	g.auditMu.Unlock()
++	reply(w, 200, lines)
++}
++func (g *adminGate) basic(u, p string) bool {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.accounts.OTP[u] == "" && g.valid(u, p)
++}
++func totp(secret, code string, step int64) bool {
++	key, err := base32.StdEncoding.DecodeString(secret)
++	if err != nil || len(key) != 20 || len(code) != 6 {
++		return false
++	}
++	mac := hmac.New(sha1.New, key)
++	mac.Write(binary.BigEndian.AppendUint64(nil, uint64(step)))
++	sum := mac.Sum(nil)
++	off := sum[len(sum)-1] & 15
++	value := (binary.BigEndian.Uint32(sum[off:]) & 0x7fffffff) % 1000000
++	return hmac.Equal([]byte(fmt.Sprintf("%06d", value)), []byte(code))
++}
++func (g *adminGate) verify(user, code string, now time.Time) bool {
++	secret := g.accounts.OTP[user]
++	if secret == "" {
++		return true
++	}
++	for step := now.Unix()/30 - 1; step <= now.Unix()/30+1; step++ {
++		if step > g.otpLast[user] && totp(secret, code, step) {
++			g.otpLast[user] = step
++			return true
++		}
++	}
++	return false
++}
++
++var accountName = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
++
++func (g *adminGate) access(w http.ResponseWriter, r *http.Request) {
++	a := actor(r)
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if r.Method == "GET" {
++		users, tokens := map[string]any{}, map[string]any{}
++		if a.Role == "admin" {
++			for k, v := range g.accounts.Users {
++				users[k] = map[string]any{"Role": v.Role, "Subject": v.Subject, "OTP": g.accounts.OTP[k] != ""}
++			}
++			for k, v := range g.accounts.Tokens {
++				tokens[k] = map[string]any{"Role": v.Role, "Until": v.Until}
++			}
++		}
++		reply(w, 200, map[string]any{"Users": users, "Tokens": tokens, "OTP": g.accounts.OTP[a.User] != ""})
++		return
++	}
++	var q struct {
++		Name, Role, Password, Subject, Secret, Code string
++		Days                                        int
++	}
++	if !parseBody(w, r, &q, 4096) {
++		return
++	}
++	op := r.URL.Query().Get("op")
++	if op != "otp" && (a.Role != "admin" || !accountName.MatchString(q.Name) || q.Name == g.cfg.User) {
++		fail(w, 403, "not permitted")
++		return
++	}
++	if op == "user" || op == "token" {
++		if q.Role != "operator" && q.Role != "viewer" {
++			fail(w, 400, "invalid role")
++			return
++		}
++	}
++	d := directory{maps.Clone(g.accounts.Users), maps.Clone(g.accounts.Tokens), maps.Clone(g.accounts.OTP)}
++	result := "ok"
++	switch op {
++	case "user":
++		var hash []byte
++		if q.Password != "" {
++			if len(q.Password) < 12 || len(q.Password) > 72 {
++				fail(w, 400, "password must be 12..72 bytes")
++				return
++			}
++			hash, _ = bcrypt.GenerateFromPassword([]byte(q.Password), bcrypt.DefaultCost)
++		} else if q.Subject == "" {
++			fail(w, 400, "password or OIDC subject required")
++			return
++		}
++		for name, u := range d.Users {
++			if name != q.Name && q.Subject != "" && u.Subject == q.Subject {
++				fail(w, 400, "duplicate subject")
++				return
++			}
++		}
++		d.Users[q.Name] = account{Hash: string(hash), Role: q.Role, Subject: q.Subject}
++	case "remove":
++		delete(d.Users, q.Name)
++		delete(d.OTP, q.Name)
++	case "token":
++		if q.Days < 1 || q.Days > 365 {
++			fail(w, 400, "invalid token lifetime")
++			return
++		}
++		result = rand.Text() + rand.Text()
++		digest := sha256.Sum256([]byte(result))
++		d.Tokens[q.Name] = account{Hash: hex.EncodeToString(digest[:]), Role: q.Role, Until: time.Now().AddDate(0, 0, q.Days).Unix()}
++	case "revoke":
++		delete(d.Tokens, q.Name)
++	case "otp":
++		user := a.User
++		if q.Secret == "new" && d.OTP[user] == "" {
++			var b [20]byte
++			rand.Read(b[:])
++			reply(w, 200, base32.StdEncoding.EncodeToString(b[:]))
++			return
++		}
++		valid := g.valid(user, q.Password) || user != g.cfg.User && bcrypt.CompareHashAndPassword([]byte(d.Users[user].Hash), []byte(q.Password)) == nil
++		if !valid {
++			fail(w, 403, "password required")
++			return
++		}
++		if d.OTP[user] != "" {
++			if !g.verify(user, q.Code, time.Now()) {
++				fail(w, 403, "invalid code")
++				return
++			}
++			delete(d.OTP, user)
++		} else {
++			if !totp(q.Secret, q.Code, time.Now().Unix()/30) {
++				fail(w, 400, "invalid code")
++				return
++			}
++			d.OTP[user] = q.Secret
++			g.otpLast[user] = time.Now().Unix() / 30
++		}
++	default:
++		fail(w, 400, "unknown operation")
++		return
++	}
++	if g.hub.write("accounts.json", d) != nil {
++		fail(w, 500, "cannot save accounts")
++		return
++	}
++	g.accounts = d
++	for k, s := range g.sessions {
++		if ((op == "user" || op == "remove") && s.User == q.Name) || (op == "otp" && s.User == a.User && k != sessionID(r)) {
++			delete(g.sessions, k)
++		}
++	}
++	reply(w, 200, result)
++}
+diff --git a/server/admin_auth.go b/server/admin_auth.go
+index d799b0a..5c076b5 100644
+--- a/server/admin_auth.go
++++ b/server/admin_auth.go
+@@ -2,11 +2,14 @@
+ package server
+ 
+ import (
++	"context"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"crypto/subtle"
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"golang.org/x/crypto/bcrypt"
+ 	"net"
+ 	"net/http"
+ 	"strings"
+@@ -16,20 +19,30 @@ import (
+ 
+ const cookieName = "frp_admin_session"
+ 
+-type ticket struct{ Expiry, Idle time.Time }
++type ticket struct {
++	Principal
++	Expiry, Idle time.Time
++}
+ type attempts struct {
+ 	N   int
+ 	End time.Time
+ }
+ type adminGate struct {
+ 	cfg      v1.WebServerConfig
++	hub      *adminHub
++	accounts directory
++	idp      idProvider
++	flows    map[string]flow
++	otpLast  map[string]int64
++	auditMu  sync.Mutex
++	audit    []auditLine
+ 	mu       sync.Mutex
+ 	sessions map[string]ticket
+ 	failures map[string]attempts
+ }
+ 
+ func newAdminGate(cfg v1.WebServerConfig) *adminGate {
+-	return &adminGate{cfg: cfg, sessions: map[string]ticket{}, failures: map[string]attempts{}}
++	return &adminGate{flows: map[string]flow{}, otpLast: map[string]int64{}, cfg: cfg, sessions: map[string]ticket{}, failures: map[string]attempts{}}
+ }
+ func reply(w http.ResponseWriter, code int, v any) {
+ 	w.Header().Set("Content-Type", "application/json")
+@@ -50,21 +63,30 @@ func sessionID(r *http.Request) string {
+ 	}
+ 	return c.Value
+ }
+-func (g *adminGate) active(r *http.Request) bool {
++func (g *adminGate) current(r *http.Request) Principal {
+ 	id := sessionID(r)
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
+ 	now := time.Now()
++	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
++		sum := sha256.Sum256([]byte(auth[7:]))
++		for name, t := range g.accounts.Tokens {
++			if t.Hash == hex.EncodeToString(sum[:]) && now.Unix() < t.Until {
++				return Principal{"token/" + name, t.Role}
++			}
++		}
++		return Principal{}
++	}
+ 	s, ok := g.sessions[id]
+ 	if !ok || now.After(s.Expiry) || now.After(s.Idle) {
+ 		delete(g.sessions, id)
+-		return false
++		return Principal{}
+ 	}
+ 	if r.Header.Get("X-Frp-Admin") != "poll" {
+ 		s.Idle = now.Add(2 * time.Hour)
+ 		g.sessions[id] = s
+ 	}
+-	return true
++	return s.Principal
+ }
+ func (g *adminGate) middleware(next http.Handler) http.Handler {
+ 	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -80,7 +102,10 @@ func (g *adminGate) middleware(next http.Handler) http.Handler {
+ 		// Legacy collectors and CLI callers may pre-send credentials. Never issue
+ 		// a Basic challenge to browsers, and require sessions on the new endpoints.
+ 		if p == "/metrics" || strings.HasPrefix(p, "/api/") {
+-			if u, pw, ok := r.BasicAuth(); ok && g.valid(u, pw) {
++			if u, pw, ok := r.BasicAuth(); ok && g.basic(u, pw) {
++				if r.Method != "GET" {
++					g.log(u, r, 0)
++				}
+ 				next.ServeHTTP(w, r)
+ 				return
+ 			}
+@@ -89,20 +114,36 @@ func (g *adminGate) middleware(next http.Handler) http.Handler {
+ 			fail(w, 403, "missing request header")
+ 			return
+ 		}
+-		if p != "/admin/session" && !g.active(r) {
++		if p == "/admin/session" || p == "/admin/oidc" || p == "/admin/callback" || p == "/admin/options" {
++			next.ServeHTTP(w, r)
++			return
++		}
++		a := g.current(r)
++		if a.Role == "" {
+ 			fail(w, 401, "login required")
+ 			return
+ 		}
+-		next.ServeHTTP(w, r)
++		if !a.allowed(r) {
++			g.log(a.User, r, 403)
++			fail(w, 403, "insufficient privileges")
++			return
++		}
++		if r.Method != "GET" || p == "/admin/tools" && r.URL.Query().Get("op") == "backup" {
++			out := &statusWriter{w, 200}
++			defer func() { g.log(a.User, r, out.code) }()
++			w = out
++		}
++		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, a)))
+ 	}))
+ }
+ func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == "GET" {
+-		if !g.active(r) {
++		a := g.current(r)
++		if a.Role == "" {
+ 			fail(w, 401, "login required")
+ 			return
+ 		}
+-		reply(w, 200, map[string]string{"user": g.cfg.User})
++		reply(w, 200, a)
+ 		return
+ 	}
+ 	cookie := &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode}
+@@ -116,8 +157,8 @@ func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	var creds struct {
+-		User, Password string
+-		Remember       bool
++		User, Password, Code string
++		Remember             bool
+ 	}
+ 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&creds) != nil {
+ 		fail(w, 400, "invalid request")
+@@ -142,7 +183,14 @@ func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
+ 		fail(w, 429, "too many attempts")
+ 		return
+ 	}
+-	if !g.valid(creds.User, creds.Password) {
++	who := Principal{creds.User, "admin"}
++	ok := g.valid(creds.User, creds.Password)
++	if account, found := g.accounts.Users[creds.User]; found && creds.User != g.cfg.User {
++		who.Role = account.Role
++		ok = account.Hash != "" && bcrypt.CompareHashAndPassword([]byte(account.Hash), []byte(creds.Password)) == nil
++	}
++	if !ok || !g.verify(who.User, creds.Code, now) {
++		g.log("anonymous", r, 401)
+ 		a.N++
+ 		a.End = now.Add(time.Minute)
+ 		g.failures[ip] = a
+@@ -150,6 +198,11 @@ func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	delete(g.failures, ip)
++	g.issue(w, r, who, creds.Remember)
++}
++func (g *adminGate) issue(w http.ResponseWriter, r *http.Request, a Principal, remember bool) {
++	now := time.Now()
++	cookie := &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: r.TLS != nil || r.URL.Path == "/admin/callback", SameSite: http.SameSiteStrictMode}
+ 	delete(g.sessions, sessionID(r))
+ 	if len(g.sessions) >= 1024 {
+ 		fail(w, 429, "too many sessions")
+@@ -162,11 +215,16 @@ func (g *adminGate) session(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	cookie.Value = hex.EncodeToString(b[:])
+ 	ttl := 24 * time.Hour
+-	if creds.Remember {
++	if remember {
+ 		ttl *= 7
+ 		cookie.MaxAge = int(ttl.Seconds())
+ 	}
+-	g.sessions[cookie.Value] = ticket{now.Add(ttl), now.Add(2 * time.Hour)}
++	g.sessions[cookie.Value] = ticket{a, now.Add(ttl), now.Add(2 * time.Hour)}
+ 	http.SetCookie(w, cookie)
+-	reply(w, 200, map[string]string{"user": g.cfg.User})
++	g.log(a.User, r, 200)
++	if r.URL.Path == "/admin/callback" {
++		http.Redirect(w, r, "/static/#/manage", 303)
++		return
++	}
++	reply(w, 200, a)
+ }
+diff --git a/server/admin_oidc.go b/server/admin_oidc.go
+new file mode 100644
+index 0000000..965c18a
+--- /dev/null
++++ b/server/admin_oidc.go
+@@ -0,0 +1,102 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"context"
++	"crypto/rand"
++	"net/http"
++	"net/url"
++	"time"
++
++	"github.com/coreos/go-oidc/v3/oidc"
++	"golang.org/x/oauth2"
++)
++
++type idProvider struct{ issuer, client, secret, callback string }
++type flow struct {
++	nonce, pkce string
++	expiry      time.Time
++}
++
++func (i idProvider) enabled() bool {
++	u, e := url.Parse(i.issuer)
++	c, e2 := url.Parse(i.callback)
++	return e == nil && e2 == nil && u.Scheme == "https" && c.Scheme == "https" && u.Host != "" && c.Host != "" && c.Path == "/admin/callback" && i.client != ""
++}
++func (g *adminGate) options(w http.ResponseWriter, _ *http.Request) {
++	reply(w, 200, map[string]bool{"oidc": g.idp.enabled()})
++}
++func (g *adminGate) signOn(w http.ResponseWriter, r *http.Request) {
++	i := g.idp
++	if !i.enabled() {
++		fail(w, 404, "OIDC disabled")
++		return
++	}
++	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
++	defer cancel()
++	start := r.URL.Path == "/admin/oidc"
++	var f flow
++	cookie := &http.Cookie{Name: "__Host-frp_oidc", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 300}
++	if !start {
++		c, err := r.Cookie(cookie.Name)
++		if err != nil || c.Value == "" || r.URL.Query().Get("state") != c.Value {
++			fail(w, 403, "invalid state")
++			return
++		}
++		g.mu.Lock()
++		f = g.flows[c.Value]
++		delete(g.flows, c.Value)
++		g.mu.Unlock()
++		cookie.MaxAge = -1
++		http.SetCookie(w, cookie)
++		if time.Now().After(f.expiry) {
++			fail(w, 403, "expired state")
++			return
++		}
++	}
++	provider, e := oidc.NewProvider(ctx, i.issuer)
++	if e != nil {
++		fail(w, 502, "OIDC discovery failed")
++		return
++	}
++	cfg := oauth2.Config{ClientID: i.client, ClientSecret: i.secret, RedirectURL: i.callback, Endpoint: provider.Endpoint(), Scopes: []string{oidc.ScopeOpenID}}
++	if start {
++		g.mu.Lock()
++		defer g.mu.Unlock()
++		for k, v := range g.flows {
++			if time.Now().After(v.expiry) {
++				delete(g.flows, k)
++			}
++		}
++		if len(g.flows) >= 512 {
++			fail(w, 429, "too many requests")
++			return
++		}
++		f = flow{rand.Text(), oauth2.GenerateVerifier(), time.Now().Add(5 * time.Minute)}
++		cookie.Value = rand.Text()
++		g.flows[cookie.Value] = f
++		http.SetCookie(w, cookie)
++		http.Redirect(w, r, cfg.AuthCodeURL(cookie.Value, oidc.Nonce(f.nonce), oauth2.S256ChallengeOption(f.pkce)), 302)
++		return
++	}
++	token, e := cfg.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(f.pkce))
++	if e != nil {
++		fail(w, 401, "OIDC exchange failed")
++		return
++	}
++	raw, _ := token.Extra("id_token").(string)
++	id, e := provider.Verifier(&oidc.Config{ClientID: i.client}).Verify(ctx, raw)
++	if e != nil || id.Nonce != f.nonce || id.Subject == "" {
++		fail(w, 401, "OIDC verification failed")
++		return
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	for name, u := range g.accounts.Users {
++		if u.Subject == id.Subject && name != g.cfg.User && g.accounts.OTP[name] == "" {
++			g.issue(w, r, Principal{name, u.Role}, false)
++			return
++		}
++	}
++	fail(w, 403, "subject not authorized or local MFA required")
++}
+diff --git a/server/api_router.go b/server/api_router.go
+index c8a94c8..f93650c 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -29,6 +29,15 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	subRouter := helper.Router.NewRoute().Subrouter()
+ 
+ 	gate := newAdminGate(svr.cfg.WebServer)
++	if svr.admin != nil && svr.admin.gate != nil {
++		gate = svr.admin.gate
++		subRouter.HandleFunc("/admin/access", gate.access).Methods("GET", "POST")
++		subRouter.HandleFunc("/admin/audit", gate.readAudit).Methods("GET")
++		// Keep the authorization response out of the request logger.
++		helper.Router.HandleFunc("/admin/oidc", gate.signOn).Methods("GET")
++		helper.Router.HandleFunc("/admin/callback", gate.signOn).Methods("GET")
++	}
++	subRouter.HandleFunc("/admin/options", gate.options).Methods("GET")
+ 	helper.Router.Use(gate.middleware)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {

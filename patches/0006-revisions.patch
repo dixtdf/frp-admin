@@ -1,0 +1,513 @@
+diff --git a/pkg/config/v1/admin_schema.go b/pkg/config/v1/admin_schema.go
+new file mode 100644
+index 0000000..38cb926
+--- /dev/null
++++ b/pkg/config/v1/admin_schema.go
+@@ -0,0 +1,65 @@
++// frp-admin extensions, Apache-2.0
++package v1
++
++import (
++	"reflect"
++	"strings"
++)
++
++// AdminSchema tracks the actual types registered in this frp build, including embedded structs.
++func AdminSchema() map[string]any {
++	var describe func(reflect.Type) any
++	describe = func(t reflect.Type) any {
++		for t.Kind() == reflect.Pointer {
++			t = t.Elem()
++		}
++		if t.Name() == "BandwidthQuantity" {
++			return "string"
++		}
++		switch t.Kind() {
++		case reflect.Struct:
++			out := map[string]any{}
++			for i := 0; i < t.NumField(); i++ {
++				f := t.Field(i)
++				key, _, _ := strings.Cut(f.Tag.Get("json"), ",")
++				if !f.IsExported() || key == "-" {
++					continue
++				}
++				if key == "" && f.Anonymous {
++					if sub, ok := describe(f.Type).(map[string]any); ok {
++						for k, v := range sub {
++							out[k] = v
++						}
++					}
++				} else if key != "" {
++					out[key] = describe(f.Type)
++				}
++			}
++			return out
++		case reflect.Bool:
++			return "boolean"
++		case reflect.Map:
++			return "map"
++		case reflect.Slice:
++			return []any{describe(t.Elem())}
++		case reflect.String:
++			return "string"
++		default:
++			return "number"
++		}
++	}
++	out := map[string]any{}
++	for k, t := range proxyConfigTypeMap {
++		out["proxies/"+string(k)] = describe(t)
++	}
++	for k, t := range visitorConfigTypeMap {
++		out["visitors/"+string(k)] = describe(t)
++	}
++	for k, t := range clientPluginOptionsTypeMap {
++		out["proxies/plugin/"+k] = describe(t)
++	}
++	for k, t := range visitorPluginOptionsTypeMap {
++		out["visitors/plugin/"+k] = describe(t)
++	}
++	return out
++}
+diff --git a/server/admin.go b/server/admin.go
+index 792c049..bbe20de 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -7,7 +7,6 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+-	"io"
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+@@ -24,12 +23,14 @@ import (
+ 
+ type adminReport = admin.Report
+ type deviceInfo struct {
++	Tags                                                                []string
+ 	ID, User, ClientID, Host, OS, Arch, IP, Version, Wire, Label, Group string
+ 	Registered, Connected                                               int64
+ 	Revision                                                            uint64
+ 	Interval                                                            int
+ }
+ type record struct {
++	History     []revision
+ 	Info        deviceInfo
+ 	Fingerprint string
+ 	Config      admin.Config
+@@ -54,6 +55,7 @@ type adminHub struct {
+ 	mu      sync.Mutex
+ 	dir     string
+ 	enabled bool
++	pending []record
+ 	items   map[string]*device
+ }
+ 
+@@ -66,6 +68,9 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	if h.dir == "" {
+ 		h.dir = "frp-admin-data"
+ 	}
++	if err := h.recoverBatch(); err != nil {
++		return nil, err
++	}
+ 	files, err := os.ReadDir(h.dir)
+ 	if errors.Is(err, os.ErrNotExist) {
+ 		return h, nil
+@@ -90,6 +95,12 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	return h, nil
+ }
+ func (h *adminHub) store(v record) error {
++	if err := h.flush(); err != nil {
++		return err
++	}
++	return h.write(v.Info.ID+".device.json", v)
++}
++func (h *adminHub) write(name string, v any) error {
+ 	if err := os.MkdirAll(h.dir, 0700); err != nil {
+ 		return err
+ 	}
+@@ -108,7 +119,7 @@ func (h *adminHub) store(v record) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	return os.Rename(f.Name(), filepath.Join(h.dir, v.Info.ID+".device.json"))
++	return os.Rename(f.Name(), filepath.Join(h.dir, name))
+ }
+ func (ctl *Control) installAdmin() {
+ 	s := ctl.sessionCtx
+@@ -294,59 +305,10 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 		reply(w, 200, items)
+ 		return
+ 	}
+-	var req struct {
+-		Revision     uint64
+-		Label, Group string
+-		Config       *admin.Config
+-		Undo         bool
+-	}
+-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 96<<10))
+-	dec.DisallowUnknownFields()
+-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Label) > 128 || len(req.Group) > 128 || (req.Config != nil) == req.Undo {
+-		fail(w, 400, "invalid request or payload over 96 KiB")
+-		return
+-	}
+-	h.mu.Lock()
+-	defer h.mu.Unlock()
+-	d := h.items[id]
+-	if d == nil {
+-		fail(w, 404, "unknown device")
++	var change editRequest
++	if !parseBody(w, r, &change, 96<<10) {
+ 		return
+ 	}
+-	v := d.disk
+-	if req.Revision != v.Info.Revision {
+-		fail(w, 409, "configuration changed, reload before saving")
+-		return
+-	}
+-	if req.Undo {
+-		req.Config = v.Previous
+-	}
+-	if req.Config == nil {
+-		fail(w, 400, "no previous revision")
+-		return
+-	}
+-	if _, _, err := req.Config.Decode(); err != nil {
+-		fail(w, 422, err.Error())
+-		return
+-	}
+-	if buf, err := json.Marshal(req.Config); err != nil || len(buf) > 96<<10 {
+-		fail(w, 413, "configuration too large")
+-		return
+-	}
+-	prev := v.Config
+-	v.Previous = &prev
+-	v.Config = *req.Config
+-	v.Info.Revision++
+-	v.Info.Interval = v.Config.Interval
+-	v.Info.Label, v.Info.Group = req.Label, req.Group
+-	if err := h.store(v); err != nil {
+-		fail(w, 500, "cannot persist device")
+-		return
+-	}
+-	d.disk = v
+-	select {
+-	case d.wake <- struct{}{}:
+-	default:
+-	}
+-	reply(w, 200, v.Info)
++	change.ID = id
++	h.applyBatch(w, []editRequest{change}, false, true)
+ }
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+new file mode 100644
+index 0000000..9b6a696
+--- /dev/null
++++ b/server/admin_tools.go
+@@ -0,0 +1,293 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/pelletier/go-toml/v2"
++	"go.yaml.in/yaml/v3"
++)
++
++func strictRead(r io.Reader, v any) bool {
++	d := json.NewDecoder(r)
++	d.DisallowUnknownFields()
++	return d.Decode(v) == nil && d.Decode(new(any)) == io.EOF
++}
++func parseBody(w http.ResponseWriter, r *http.Request, v any, size int64) bool {
++	if !strictRead(http.MaxBytesReader(w, r.Body, size), v) {
++		fail(w, 400, "invalid or oversized request")
++		return false
++	}
++	return true
++}
++
++type revision struct {
++	At           int64
++	Revision     uint64
++	Label, Group string
++	Tags         []string
++	Config       admin.Config
++}
++type editRequest struct {
++	ID           string
++	Revision     uint64
++	Label, Group string
++	Tags         []string
++	Config       *admin.Config
++	Undo         bool
++}
++
++func (h *adminHub) recoverBatch() error {
++	b, e := os.ReadFile(filepath.Join(h.dir, "batch.pending"))
++	if os.IsNotExist(e) {
++		return nil
++	}
++	if e != nil || json.Unmarshal(b, &h.pending) != nil {
++		return errors.New("cannot recover admin batch")
++	}
++	return h.flush()
++}
++
++// The durable journal is the commit point. Replay is idempotent. No later
++// device write can pass a committed batch that is still being materialized.
++func (h *adminHub) flush() error {
++	if len(h.pending) == 0 {
++		return nil
++	}
++	for _, v := range h.pending {
++		if !validID(v.Info.ID) {
++			return errors.New("invalid id")
++		}
++		if err := h.write(v.Info.ID+".device.json", v); err != nil {
++			return err
++		}
++	}
++	if e := os.Remove(filepath.Join(h.dir, "batch.pending")); e != nil {
++		return e
++	}
++	h.pending = nil
++	return nil
++}
++func validID(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
++func (d *device) install(v record) {
++	d.disk = v
++	select {
++	case d.wake <- struct{}{}:
++	default:
++	}
++}
++func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, preview, single bool) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if len(edits) == 0 || len(edits) > 128 {
++		fail(w, 400, "expected 1..128 changes")
++		return
++	}
++	staged := []record{}
++	seen := map[string]bool{}
++	for _, q := range edits {
++		d := h.items[q.ID]
++		if d == nil {
++			fail(w, 404, "unknown device")
++			return
++		}
++		v := d.disk
++		i := &v.Info
++		if q.Revision != i.Revision || seen[q.ID] {
++			fail(w, 409, "configuration changed or duplicate device")
++			return
++		}
++		seen[q.ID] = true
++		if q.Tags == nil {
++			q.Tags = i.Tags
++		}
++		if len(q.Label) > 128 || len(q.Group) > 128 || len(q.Tags) > 32 || (q.Config != nil) == q.Undo {
++			fail(w, 400, "invalid change")
++			return
++		}
++		for _, tag := range q.Tags {
++			if len(tag) > 64 {
++				fail(w, 400, "tag too long")
++				return
++			}
++		}
++		if q.Undo {
++			q.Config = v.Previous
++		}
++		if q.Config == nil {
++			fail(w, 400, "no previous revision")
++			return
++		}
++		if _, _, e := q.Config.Decode(); e != nil {
++			fail(w, 422, e.Error())
++			return
++		}
++		if b, e := json.Marshal(q.Config); e != nil || len(b) > 96<<10 {
++			fail(w, 413, "configuration too large")
++			return
++		}
++		v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, v.Config}}, v.History[:min(19, len(v.History))]...)
++		prev := v.Config
++		v.Previous = &prev
++		v.Config = *q.Config
++		i.Revision++
++		i.Interval = v.Config.Interval
++		i.Label, i.Group, i.Tags = q.Label, q.Group, q.Tags
++		staged = append(staged, v)
++	}
++	if !preview {
++		if len(staged) == 1 {
++			if h.store(staged[0]) != nil {
++				fail(w, 500, "cannot persist device")
++				return
++			}
++		} else {
++			if h.flush() != nil || h.write("batch.pending", staged) != nil {
++				fail(w, 500, "cannot persist batch")
++				return
++			}
++			h.pending = staged
++			_ = h.flush()
++		}
++		for _, v := range staged {
++			h.items[v.Info.ID].install(v)
++		}
++	}
++	if single {
++		reply(w, 200, staged[0].Info)
++		return
++	}
++	reply(w, 200, edits)
++}
++
++func convert(format, source string, c *admin.Config) (string, error) {
++	bad := errors.New("invalid format or fields")
++	if c == nil {
++		var data any
++		b := []byte(source)
++		switch format {
++		case "toml":
++			if toml.Unmarshal(b, &data) != nil {
++				return "", bad
++			}
++		case "yaml":
++			dec := yaml.NewDecoder(bytes.NewReader(b))
++			if dec.Decode(&data) != nil || dec.Decode(new(any)) != io.EOF {
++				return "", bad
++			}
++		case "json":
++			if json.Unmarshal(b, &data) != nil {
++				return "", bad
++			}
++		default:
++			return "", bad
++		}
++		if _, ok := data.(map[string]any); !ok {
++			return "", bad
++		}
++		b, e := json.Marshal(data)
++		if e != nil || !strictRead(bytes.NewReader(b), &c) || c == nil {
++			return "", bad
++		}
++		if _, _, e = c.Decode(); e != nil {
++			return "", e
++		}
++		format = "json"
++	}
++	b, e := json.MarshalIndent(c, "", "  ")
++	if e != nil || format == "json" {
++		return string(b), e
++	}
++	var obj map[string]any
++	if json.Unmarshal(b, &obj) != nil {
++		return "", bad
++	}
++	for _, key := range []string{"proxies", "visitors"} {
++		if obj[key] == nil {
++			obj[key] = []any{}
++		}
++	}
++	switch format {
++	case "yaml":
++		b, e = yaml.Marshal(obj)
++	case "toml":
++		b, e = toml.Marshal(obj)
++	default:
++		return "", bad
++	}
++	if e != nil {
++		return "", bad
++	}
++	return string(b), nil
++}
++
++func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
++	if !h.enabled {
++		fail(w, 503, "management disabled")
++		return
++	}
++	q := r.URL.Query()
++	switch q.Get("op") {
++	case "schema":
++		reply(w, 200, v1.AdminSchema())
++		return
++	case "history":
++		h.mu.Lock()
++		d := h.items[q.Get("id")]
++		var list []revision
++		if d != nil {
++			list = d.disk.History
++		}
++		h.mu.Unlock()
++		reply(w, 200, list)
++		return
++	case "backup":
++		h.mu.Lock()
++		snapshot := []editRequest{}
++		for id, d := range h.items {
++			i := d.disk.Info
++			c := d.disk.Config
++			snapshot = append(snapshot, editRequest{id, i.Revision, i.Label, i.Group, i.Tags, &c, false})
++		}
++		h.mu.Unlock()
++		reply(w, 200, snapshot)
++		return
++	}
++	if r.Method != "POST" {
++		fail(w, 405, "POST required")
++		return
++	}
++	switch q.Get("op") {
++	case "convert":
++		var req struct {
++			Format, Text string
++			Config       *admin.Config
++		}
++		if !parseBody(w, r, &req, 512<<10) {
++			return
++		}
++		s, e := convert(req.Format, req.Text, req.Config)
++		if e != nil {
++			fail(w, 422, e.Error())
++			return
++		}
++		reply(w, 200, s)
++	case "preview", "apply":
++		var edits []editRequest
++		if parseBody(w, r, &edits, 16<<20) {
++			h.applyBatch(w, edits, q.Get("op") == "preview", false)
++		}
++	default:
++		fail(w, 404, "unknown operation")
++	}
++}
+diff --git a/server/api_router.go b/server/api_router.go
+index be914c7..c8a94c8 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -32,6 +32,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	helper.Router.Use(gate.middleware)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
++		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/devices", svr.admin.devices).Methods("GET", "PUT")
+ 	}
+ 	subRouter.Use(httppkg.NewRequestLogger)
