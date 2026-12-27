@@ -1,12 +1,12 @@
 diff --git a/web/frps/src/AdminRoot.vue b/web/frps/src/AdminRoot.vue
-index 2de912c..ab421a2 100644
+index 2de912c..924ac66 100644
 --- a/web/frps/src/AdminRoot.vue
 +++ b/web/frps/src/AdminRoot.vue
 @@ -1,6 +1,6 @@
  <template>
    <div v-if="authError" class="auth-error" role="alert" @click="authError=''">{{authError}}</div>
 -  <App v-if="signedIn"/>
-+  <ElConfigProvider :locale="english ? en : zhCN"><App v-if="signedIn"/></ElConfigProvider>
++  <ElConfigProvider v-if="signedIn" :locale="english ? en : zhCN"><App/></ElConfigProvider>
    <main v-else class="sign-in">
      <form v-if="ready" @submit.prevent="login">
        <div class="mark"><Logo/>frp <span>Admin</span></div>
