@@ -1,5 +1,7 @@
 # frp-admin
 
+[OpenWrt 双端安装、LuCI 与配置托管](docs/openwrt.md) · [下载发行包](https://github.com/dixtdf/frp-admin/releases)
+
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 

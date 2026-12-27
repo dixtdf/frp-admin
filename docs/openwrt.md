@@ -11,3 +11,33 @@
 | W5 | 版本与本地变更冲突保护、临时文件原子替换、应用前校验、确认和超时回退。失败版本不得循环重启。 |
 | W6 | 系统与软件包信息、脱敏诊断、注册模板和升级提醒。支持签名源及手动下载安装。 |
 | W7 | Actions 验证双端安装、升级、服务控制、转发、配置替换与回滚、LuCI、跨架构运行和原版兼容，记录实测范围。 |
+
+## 选择安装包
+
+在路由器上执行 `grep DISTRIB_ARCH /etc/openwrt_release`，从 [Releases](https://github.com/dixtdf/frp-admin/releases) 下载同名的 `openwrt-架构.tar` 和 `router-sha256.txt`。以包管理器识别的架构为准。建议在电脑校验并解包，仅将目标格式和所需角色复制到设备，避免占满 /tmp。以下以 x86_64 为例。
+
+```sh
+grep '  openwrt-x86_64.tar$' router-sha256.txt | sha256sum -c -
+tar xf openwrt-x86_64.tar
+```
+
+每个归档含独立签名的 APK、IPK 软件源和本次构建公钥。签名密钥按构建生成，升级时重新核对发行包摘要和公钥。可将解包目录发布到自己的 HTTPS 静态站点。不要向系统导入未经核验的公钥。下面从已核验的目录安装双端，单端安装时去掉另一端的文件参数。LuCI 依赖 luci-base 和 rpcd，无界面设备可省略插件。
+
+```sh
+# OpenWrt 24.10
+usign -V -p keys/usign.pub -m ipk/x86_64/Packages
+opkg install ipk/x86_64/frpc-admin*.ipk ipk/x86_64/frps-admin*.ipk ipk/x86_64/luci-app*.ipk
+
+# OpenWrt 25.12
+apk --keys-dir "$PWD/keys" add apk/x86_64/frpc-admin*.apk apk/x86_64/frps-admin*.apk apk/x86_64/luci-app*.apk
+```
+
+Debian 使用 `dpkg --print-architecture` 选包，核对摘要后用 `apt install ./包名.deb` 安装。编辑配置后使用 `systemctl enable --now frpc-admin` 或 `systemctl enable --now frps-admin`。
+
+## 首次连接
+
+在 LuCI 的“服务 → FRP Admin”中先配置 frps，再启用 frpc。两端默认停用。服务端填写独立的面板密码、连接令牌、证书与私钥路径。控制端口默认 121，面板默认仅监听 127.0.0.1:120。客户端填入证书匹配的域名和相同令牌。自签 CA 需在本地指定 trustedCaFile。仅放行实际使用的端口。
+
+配置保存在 `/etc/frp-admin/frpc.toml` 和 `/etc/frp-admin/frps.toml`。迁移时先停止旧服务，通过编辑器载入 `/etc/frp/角色.toml`，核对路径与端口后校验、保存并启用。导出文件含明文凭据，请妥善保管。不要克隆设备的 device.key。
+
+客户端模板采用 `adminMode = "full"`。完整托管使用独立 TOML，远程变更会重写受管字段，原有排版和注释可能变化。凭据、信任和本地路径由设备控制。迁移前在设备端预设 `adminDestinations` 和 `adminTokens.next`，控制台通过别名选择凭据。出现本地冲突时先重新载入快照并比较差异。连接参数变更后等待重新注册确认，确认失败则回退。服务端自身的 TOML 在本机 LuCI 编辑。
