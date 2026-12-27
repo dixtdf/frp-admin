@@ -483,7 +483,7 @@ index 5e2a874..aefd70a 100644
  	c.ServerAddr = util.EmptyOr(c.ServerAddr, "0.0.0.0")
  	c.ServerPort = util.EmptyOr(c.ServerPort, 7000)
 diff --git a/server/admin.go b/server/admin.go
-index f280e44..cae1235 100644
+index f280e44..03ff055 100644
 --- a/server/admin.go
 +++ b/server/admin.go
 @@ -23,6 +23,7 @@ import (
@@ -570,7 +570,7 @@ index f280e44..cae1235 100644
 -						v.Info.Drift = v.BaseDigest != r.Digest
 -					}
 -				}
-+				h.snapshot(&v, r)
++				h.reconcileSnapshot(&v, r)
  				if h.store(v) == nil {
  					d.disk = v
  				}
@@ -599,7 +599,7 @@ index f280e44..cae1235 100644
  }
 diff --git a/server/admin_binding.go b/server/admin_binding.go
 new file mode 100644
-index 0000000..e3911a0
+index 0000000..773120b
 --- /dev/null
 +++ b/server/admin_binding.go
 @@ -0,0 +1,96 @@
@@ -649,7 +649,7 @@ index 0000000..e3911a0
 +	prev := v.Config
 +	v.Previous = &prev
 +}
-+func (h *adminHub) snapshot(v *record, r admin.Report) {
++func (h *adminHub) reconcileSnapshot(v *record, r admin.Report) {
 +	if r.Local == nil || r.Local.Common == nil || !validID(r.Digest) {
 +		return
 +	}
