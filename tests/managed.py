@@ -446,6 +446,12 @@ transport.wireProtocol = "{wire}"
     duplicate=dict(type="tcp",name="duplicate",localPort=18080,remotePort=18081)
     call(b,dict(Revision=1,Config=dict(proxies=[duplicate])),"PUT",409)
     assert echo(18081) and echo(18082)
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1",0))
+        busy.listen()
+        duplicate["remotePort"]=busy.getsockname()[1]
+        call(b,dict(Revision=1,Config=dict(proxies=[duplicate])),"PUT",409)
+        assert echo(18082)
     wait(lambda: read()["Applied"] == 1 and read(b)["Applied"] == 1)
     call(a, dict(Revision=0, Config={}), "PUT", status=409)
     call(a, dict(Revision=1, Config={"proxies": [{"type": "bogus"}]}), "PUT", status=422)

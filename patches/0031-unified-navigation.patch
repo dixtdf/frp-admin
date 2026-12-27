@@ -1,0 +1,223 @@
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+index cfc91cf..81479c2 100644
+--- a/server/admin_policy.go
++++ b/server/admin_policy.go
+@@ -192,6 +192,9 @@ func (h *adminHub) allowedProxy(c *Control, p *msg.NewProxy) bool {
+ 	defer h.mu.Unlock()
+ 	l := c.sessionCtx.LoginMsg
+ 	id := h.resolve(identity(l.User, l.ClientID))
++	if d := h.items[id]; d != nil && d.disk.Info.Paused {
++		return false
++	}
+ 	if d := h.items[id]; d == nil || d.owner != c {
+ 		id = ""
+ 	}
+diff --git a/server/admin_reservations.go b/server/admin_reservations.go
+index 00cf97c..a7b9f38 100644
+--- a/server/admin_reservations.go
++++ b/server/admin_reservations.go
+@@ -4,6 +4,8 @@ package server
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"net"
++	"strconv"
+ 	"strings"
+ )
+ 
+@@ -23,6 +25,17 @@ func (h *adminHub) conflicts(staged []record) bool {
+ 		proposed[v.Info.ID] = v
+ 	}
+ 	claims := map[string]string{}
++	owned := map[string]bool{}
++	for id := range proposed {
++		if d := h.items[id]; d != nil {
++			for _, raw := range d.disk.Config.Proxies {
++				var p mappingClaim
++				if json.Unmarshal(raw, &p) == nil && (p.Enabled == nil || *p.Enabled) && p.RemotePort > 0 {
++					owned[fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort)] = true
++				}
++			}
++		}
++	}
+ 	add := func(v record, changed bool) bool {
+ 		user := v.Info.User
+ 		if c := v.Config.Common; c != nil && c.ClientID != "" {
+@@ -35,7 +48,8 @@ func (h *adminHub) conflicts(staged []record) bool {
+ 			}
+ 			keys := []string{"name/" + user + "/" + p.Name}
+ 			if p.RemotePort > 0 && (p.Type == "tcp" || p.Type == "udp") {
+-				keys = append(keys, fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort))
++				key := fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort)
++				keys = append(keys, key)
+ 				if changed && h.cfg != nil {
+ 					allowed := len(h.cfg.AllowPorts) == 0
+ 					for _, r := range h.cfg.AllowPorts {
+@@ -46,6 +60,22 @@ func (h *adminHub) conflicts(staged []record) bool {
+ 					if !allowed {
+ 						return true
+ 					}
++					if !owned[key] && p.LoadBalancer.Group == "" {
++						addr := net.JoinHostPort(h.cfg.ProxyBindAddr, strconv.Itoa(p.RemotePort))
++						if p.Type == "tcp" {
++							l, e := net.Listen("tcp", addr)
++							if e != nil {
++								return true
++							}
++							_ = l.Close()
++						} else {
++							l, e := net.ListenPacket("udp", addr)
++							if e != nil {
++								return true
++							}
++							_ = l.Close()
++						}
++					}
+ 					if p.Type == "tcp" {
+ 						for _, n := range []int{h.cfg.BindPort, h.cfg.AdminLegacyPort, h.cfg.WebServer.Port, h.cfg.VhostHTTPPort, h.cfg.VhostHTTPSPort, h.cfg.TCPMuxHTTPConnectPort} {
+ 							if n == p.RemotePort {
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 54709da..30999a6 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -143,6 +143,10 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		old := v.History[0]
+ 		v.remember()
+ 		v.Config = old.Config
++		if !h.available(v, h.rules) || h.conflicts([]record{v}) {
++			fail(w, 409, "mapping name, port or domain conflict")
++			return
++		}
+ 		i.Label, i.Group, i.Tags, i.Interval = old.Label, old.Group, old.Tags, old.Config.Interval
+ 		v.BaseDigest = i.Digest
+ 		action = "restore"
+@@ -152,6 +156,10 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		action = v.Tasks[0].Action
++		if !h.available(v, h.rules) || h.conflicts([]record{v}) {
++			fail(w, 409, "mapping name, port or domain conflict")
++			return
++		}
+ 	case "reload":
+ 	case "pause", "resume":
+ 		i.Paused = op == "pause"
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index f9c77ee..445398c 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -54,7 +54,6 @@
+         :class="{ 'mobile-open': isMobile && sidebarOpen }"
+       >
+         <nav class="sidebar-nav">
+-          <router-link to="/manage" class="sidebar-link" :class="{ active: route.path === '/manage' }" @click="closeSidebar">{{t('设备管理','Devices')}}</router-link>
+           <router-link
+             v-if="identity.role!=='viewer'" to="/"
+             class="sidebar-link"
+@@ -64,13 +63,14 @@
+             {{t('服务概览','Overview')}}
+           </router-link>
+           <router-link
+-            v-if="identity.role!=='viewer'" to="/clients"
++            :to="identity.role==='viewer'?'/manage':'/clients'"
+             class="sidebar-link"
+-            :class="{ active: route.path.startsWith('/clients') }"
++            :class="{ active: route.path.startsWith('/clients')||route.path==='/manage' }"
+             @click="closeSidebar"
+           >
+-            {{t('全部客户端','Clients')}}
++            {{t('客户端与设备','Clients and devices')}}
+           </router-link>
++          <router-link v-if="identity.role==='admin'" to="/manage?tab=server" class="sidebar-link" @click="closeSidebar">{{t('管理 frps','Manage frps')}}</router-link>
+           <router-link
+             v-if="identity.role!=='viewer'" to="/proxies"
+             class="sidebar-link"
+@@ -88,7 +88,7 @@
+ 
+       <main id="content">
+         <Manage v-if="identity.role==='viewer'&&route.path!=='/manage'"/>
+-        <router-view v-else></router-view>
++        <router-view v-else :key="route.path==='/manage'?route.fullPath:route.path"></router-view>
+       </main>
+     </div>
+   </div>
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index 5b79c79..f58decf 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -24,7 +24,9 @@
+       </div>
+ 
+       <div class="search-section">
+-        <router-link to="/manage">{{tr('受管设备与离线配置','Managed devices and offline changes')}}</router-link>
++        <router-link to="/manage">{{tr('设备管理','Devices')}} · {{devices.length}}</router-link>
++        <router-link to="/manage?tab=editor">{{tr('配置中心','Configuration')}}</router-link>
++        <router-link to="/manage?tab=monitor">{{tr('监控与诊断','Monitoring')}}</router-link>
+         <el-input
+           v-model="searchText"
+           :placeholder="tr('搜索客户端…', 'Search clients...')"
+@@ -36,6 +38,11 @@
+     </div>
+ 
+     <div v-loading="loading" class="clients-content">
++      <div v-if="savedOnly.length" class="saved-list">
++       <router-link v-for="d in savedOnly" :key="d.ID" :to="{path:'/manage',query:{id:d.ID}}">
++        {{d.Label||d.ClientID}} · {{d.Group}} · {{status(d)}}
++       </router-link>
++      </div>
+       <div v-if="clients.length > 0" class="clients-list">
+         <ClientCard
+           v-for="client in clients"
+@@ -64,7 +71,7 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
+-import {useFleet,devices} from '../api/fleet'
++import {useFleet,devices,managed,status} from '../api/fleet'
+ useFleet()
+ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+ import { ElMessage, ElPagination } from 'element-plus'
+@@ -80,6 +87,12 @@ const statusFilter = ref<'all' | 'online' | 'offline'>('all')
+ const page = ref(1)
+ const pageSize = ref(10)
+ const total = ref(0)
++const savedOnly=computed(()=>devices.value.filter(d=>
++ !clients.value.some(c=>managed(c)?.ID===d.ID)&&
++ (statusFilter.value==='all'||d.Online===(statusFilter.value==='online'))&&
++ [d.ClientID,d.Label,d.Group,...(d.Tags||[])].join(' ').toLowerCase().includes(searchText.value.trim().toLowerCase())&&
++ (!d.Online||searchText.value.trim()!=='')
++))
+ 
+ let refreshTimer: number | null = null
+ let searchDebounceTimer: number | null = null
+@@ -204,6 +217,9 @@ onUnmounted(() => {
+ </script>
+ 
+ <style scoped>
++.saved-list{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0}
++.saved-list a{background:var(--header-bg);padding:10px;border-radius:8px;overflow-wrap:anywhere}
++.search-section{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+ .clients-page {
+   display: flex;
+   flex-direction: column;
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index bdaa9dc..078a9f9 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -3,6 +3,7 @@
+     <div class="top">
+       <div>
+         <h1>{{t('设备管理','Device management')}}</h1>
++        <router-link v-if="canEdit" to="/clients">{{t('全部客户端','All clients')}}</router-link>
+         <small>{{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</small>
+       </div>
+       <el-button :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+@@ -249,6 +250,8 @@ function copyTemplate(){
+  else document.execCommand('copy')
+ }
+ const route=useRoute()
++if(route.query.tab==='server'&&identity.value.role==='admin')tab.value='server'
++if(route.query.tab==='monitor'||(route.query.tab==='editor'&&canEdit.value))tab.value=route.query.tab
+ let deepLink=true
+ const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
+ const list=ref<Device[]>([]),device=ref<Device>()
