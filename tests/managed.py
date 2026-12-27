@@ -572,10 +572,58 @@ localPort = 18080
 
 
 
+def phase3():
+    global ROOT
+    ROOT = "http://127.0.0.1:17620"
+    Path("shared.toml").write_text("""
+bindAddr = "127.0.0.1"
+bindPort = 17620
+webServer.addr = "127.0.0.1"
+webServer.port = 17620
+webServer.user = "demo"
+webServer.password = "integration-only"
+auth.token = "integration"
+adminStore = "shared-data"
+adminPortReuse = true
+adminAutoCert = true
+adminLegacyPort = 17621
+""")
+    def controller():
+        p = start("frps", "shared.toml")
+        wait(lambda: call("/admin/session", {"user":"demo","password":"integration-only"}))
+        pair = call("/admin/tools?op=pair")
+        assert pair["stable"] and len(pair["pin"]) == 64
+        return p, pair["pin"]
+    server, pin = controller()
+    stop(server)
+    server, after = controller()
+    assert pin == after
+    def connect(name, protocol, port, fingerprint):
+        path = name + ".toml"
+        Path(path).write_text(f"""
+serverAddr = "127.0.0.1"
+serverPort = {port}
+adminMode = "full"
+adminServerPin = "{fingerprint}"
+transport.protocol = "{protocol}"
+auth.token = "integration"
+""")
+        return start("frpc", path)
+    wrong = connect("rejected", "tcp", 17620, "0"*64)
+    wait(lambda: wrong.poll() is not None)
+    assert wrong.returncode and not call("/admin/devices")
+    for name in ("tcp","websocket","wss","legacy"):
+        connect(name, "tcp" if name=="legacy" else name, 17621 if name=="legacy" else 17620, pin)
+    wait(lambda: len([d for d in call("/admin/devices") if d["Online"] and d["Digest"]]) == 4)
+    print("OK: persistent control certificate, incorrect pin rejected, HTTP/TCP/WS/WSS share a port, legacy port and automatic IDs")
+
+
 with tempfile.TemporaryDirectory() as root:
     os.chdir(root)
     try:
         main()
+        if os.getenv("PHASE3"):
+            phase3()
     except Exception:
         for log in logs:
             log.seek(0)

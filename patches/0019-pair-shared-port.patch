@@ -1,0 +1,539 @@
+diff --git a/client/admin.go b/client/admin.go
+index dd27613..a6283d9 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -23,7 +23,7 @@ import (
+ 
+ func managedClient(c *v1.ClientCommonConfig) bool {
+ 	t := c.Transport.TLS
+-	return !c.AdminDisabled && c.ClientID != "" && (t.UseSystemCa || t.TrustedCaFile != "") && ((t.Enable != nil && *t.Enable) || c.Transport.Protocol == "wss")
++	return !c.AdminDisabled && c.ClientID != "" && (c.AdminServerPin != "" || t.UseSystemCa || t.TrustedCaFile != "") && ((t.Enable != nil && *t.Enable) || c.Transport.Protocol == "wss")
+ }
+ 
+ // Device credentials stay separate from the shared login token. Never send
+diff --git a/client/admin_file.go b/client/admin_file.go
+index d6f1af7..9d85d05 100644
+--- a/client/admin_file.go
++++ b/client/admin_file.go
+@@ -284,6 +284,9 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 	}
+ 	defer os.Remove(tmp)
+ 	result, e := config.LoadClientConfigResult(tmp, true)
++	if e == nil && result.Common.ClientID == "" {
++		result.Common.ClientID = s.common.ClientID
++	}
+ 	if e != nil || !managedClient(result.Common) || result.Common.AdminMode != "full" {
+ 		return invalidFile
+ 	}
+diff --git a/client/admin_pair.go b/client/admin_pair.go
+new file mode 100644
+index 0000000..f6ff812
+--- /dev/null
++++ b/client/admin_pair.go
+@@ -0,0 +1,68 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++// Pin verification is additive when a CA is configured. Without a CA the
++// operator-supplied pin is the trust anchor, even for an IP-only deployment.
++func bindAdminPin(cfg *tls.Config, pin string) {
++	if pin == "" || cfg == nil {
++		return
++	}
++	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
++		if len(cs.PeerCertificates) == 0 {
++			return errors.New("missing server certificate")
++		}
++		leaf := cs.PeerCertificates[0]
++		now := time.Now()
++		if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
++			return errors.New("server certificate outside validity period")
++		}
++		if !strings.EqualFold(pin, fmt.Sprintf("%x", sha256.Sum256(leaf.RawSubjectPublicKeyInfo))) {
++			return errors.New("server public key fingerprint mismatch")
++		}
++		return nil
++	}
++}
++
++func ensureAdminID(c *v1.ClientCommonConfig, path string) error {
++	if c.AdminMode != "full" || c.ClientID != "" || c.AdminDisabled {
++		return nil
++	}
++	if path == "" && c.AdminKeyFile == "" {
++		return errors.New("automatic client ID requires a persistent configuration or adminKeyFile")
++	}
++	idPath := path + ".id"
++	if c.AdminKeyFile != "" {
++		idPath = c.AdminKeyFile + ".id"
++	}
++	id, err := os.ReadFile(idPath)
++	if errors.Is(err, os.ErrNotExist) {
++		var nonce [12]byte
++		if _, err := rand.Read(nonce[:]); err != nil {
++			return err
++		}
++		id = fmt.Appendf(nil, "frpc-%x", nonce)
++		err = admin.Replace(idPath, id)
++	}
++	if err != nil {
++		return err
++	}
++	if len(id) != 29 || !strings.HasPrefix(string(id), "frpc-") || strings.Trim(string(id[5:]), "0123456789abcdef") != "" {
++		return errors.New("invalid persistent client ID")
++	}
++	c.ClientID = string(id)
++	return nil
++}
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index aab6765..1b42981 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -41,6 +41,10 @@ func (s *Service) localState(online bool, event string) {
+ 	state := admin.LocalStatus{Online: online, Mode: s.common.AdminMode, ClientID: s.common.ClientID, Server: fmt.Sprintf("%s:%d", s.common.ServerAddr, s.common.ServerPort)}
+ 	if !online {
+ 		state.Error = event
++	} else if !managedClient(s.common) && !s.common.AdminDisabled {
++		state.Error = "management requires a client ID and verified TLS (CA or server pin)"
++	} else if event != "connected" {
++		state.Error = event
+ 	}
+ 	admin.StoreStatus(state, event)
+ }
+diff --git a/client/connector.go b/client/connector.go
+index 95138dd..543aff6 100644
+--- a/client/connector.go
++++ b/client/connector.go
+@@ -122,6 +122,7 @@ func (c *defaultConnectorImpl) Open() error {
+ 			xl.Warnf("fail to build tls configuration, err: %v", err)
+ 			return err
+ 		}
++		bindAdminPin(tlsConfig, c.cfg.AdminServerPin)
+ 		tlsConfig.NextProtos = []string{"frp"}
+ 
+ 		conn, err := quic.DialAddr(
+@@ -207,6 +208,7 @@ func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
+ 		}
+ 	}
+ 
++	bindAdminPin(tlsConfig, c.cfg.AdminServerPin)
+ 	proxyType, addr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
+ 	if err != nil {
+ 		xl.Errorf("fail to parse proxy url")
+diff --git a/client/service.go b/client/service.go
+index fb403d0..b2fc85a 100644
+--- a/client/service.go
++++ b/client/service.go
+@@ -170,6 +170,9 @@ func NewService(options ServiceOptions) (*Service, error) {
+ 		return nil, err
+ 	}
+ 
++	if err := ensureAdminID(options.Common, options.ConfigFilePath); err != nil {
++		return nil, err
++	}
+ 	authRuntime, err := auth.BuildClientAuth(&options.Common.Auth)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index 0a72eeb..5e2a874 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -15,6 +15,7 @@
+ package v1
+ 
+ import (
++	"encoding/hex"
+ 	"fmt"
+ 	"os"
+ 
+@@ -31,6 +32,7 @@ type ClientConfig struct {
+ }
+ 
+ type ClientCommonConfig struct {
++	AdminServerPin      string            `json:"adminServerPin,omitempty"`
+ 	AdminPluginPaths    []string          `json:"adminPluginPaths,omitempty"`
+ 	AdminKeyFile        string            `json:"adminKeyFile,omitempty"`
+ 	AdminPlugins        []string          `json:"adminPlugins,omitempty"`
+@@ -123,6 +125,11 @@ func (c *ClientCommonConfig) Complete() error {
+ 	}
+ 	c.Log.Complete()
+ 	c.Transport.Complete()
++	if c.AdminServerPin != "" {
++		if pin, err := hex.DecodeString(c.AdminServerPin); err != nil || len(pin) != 32 || (!*c.Transport.TLS.Enable && c.Transport.Protocol != "wss") {
++			return fmt.Errorf("adminServerPin requires TLS and a SHA-256 public key fingerprint")
++		}
++	}
+ 	c.WebServer.Complete()
+ 	c.MetricsServer.Complete()
+ 
+diff --git a/pkg/config/v1/server.go b/pkg/config/v1/server.go
+index de973f5..17f6a8f 100644
+--- a/pkg/config/v1/server.go
++++ b/pkg/config/v1/server.go
+@@ -22,6 +22,9 @@ import (
+ )
+ 
+ type ServerConfig struct {
++	AdminPortReuse    bool   `json:"adminPortReuse,omitempty"`
++	AdminLegacyPort   int    `json:"adminLegacyPort,omitempty"`
++	AdminAutoCert     bool   `json:"adminAutoCert,omitempty"`
+ 	AdminWebhook      string `json:"adminWebhook,omitempty"`
+ 	AdminOIDCIssuer   string `json:"adminOIDCIssuer,omitempty"`
+ 	AdminOIDCClient   string `json:"adminOIDCClient,omitempty"`
+diff --git a/pkg/config/v1/validation/server.go b/pkg/config/v1/validation/server.go
+index d7cf242..4b7cb4c 100644
+--- a/pkg/config/v1/validation/server.go
++++ b/pkg/config/v1/validation/server.go
+@@ -52,6 +52,13 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
+ 	}
+ 
+ 	errs = AppendError(errs, ValidatePort(c.BindPort, "bindPort"))
++	errs = AppendError(errs, ValidatePort(c.AdminLegacyPort, "adminLegacyPort"))
++	if c.AdminLegacyPort != 0 && c.AdminLegacyPort == c.BindPort {
++		errs = AppendError(errs, fmt.Errorf("adminLegacyPort must differ from bindPort"))
++	}
++	if c.AdminPortReuse && (c.WebServer.Port != c.BindPort || c.BindPort == 0 || c.WebServer.Addr != c.BindAddr || c.WebServer.TLS != nil || c.VhostHTTPPort == c.BindPort || c.VhostHTTPSPort == c.BindPort) {
++		errs = AppendError(errs, fmt.Errorf("adminPortReuse requires matching bind and HTTP dashboard endpoints, separate from vhosts"))
++	}
+ 	errs = AppendError(errs, ValidatePort(c.KCPBindPort, "kcpBindPort"))
+ 	errs = AppendError(errs, ValidatePort(c.QUICBindPort, "quicBindPort"))
+ 	errs = AppendError(errs, ValidatePort(c.VhostHTTPPort, "vhostHTTPPort"))
+diff --git a/pkg/util/http/server.go b/pkg/util/http/server.go
+index 20dc365..a657283 100644
+--- a/pkg/util/http/server.go
++++ b/pkg/util/http/server.go
+@@ -46,9 +46,13 @@ type Server struct {
+ }
+ 
+ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
++	return NewServerOn(cfg, nil)
++}
++
++func NewServerOn(cfg v1.WebServerConfig, shared net.Listener) (*Server, error) {
+ 	assets.Load(cfg.AssetsDir)
+ 
+-	s, err := newServer(cfg.Addr, cfg.Port, cfg.User, cfg.Password, cfg.TLS)
++	s, err := newServer(cfg.Addr, cfg.Port, cfg.User, cfg.Password, cfg.TLS, shared)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -58,7 +62,7 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
+ 	return s, nil
+ }
+ 
+-func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.TLSConfig) (*Server, error) {
++func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.TLSConfig, shared ...net.Listener) (*Server, error) {
+ 	addr := net.JoinHostPort(bindAddr, strconv.Itoa(port))
+ 	if addr == ":" {
+ 		addr = ":http"
+@@ -88,6 +92,10 @@ func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.T
+ 	s.authMiddleware = netpkg.NewHTTPAuthMiddleware(user, password).SetAuthFailDelay(200 * time.Millisecond).Middleware
+ 
+ 	// Bind only after all fallible preparation so an error cannot leak the listener.
++	if len(shared) != 0 && shared[0] != nil {
++		s.ln = shared[0]
++		return s, nil
++	}
+ 	ln, err := net.Listen("tcp", addr)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/server/admin.go b/server/admin.go
+index 221e19f..f280e44 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -64,6 +64,8 @@ type device struct {
+ 	viewed  time.Time
+ }
+ type adminHub struct {
++	serverPin string
++	stablePin bool
+ 	operations
+ 	mu          sync.Mutex
+ 	dir         string
+diff --git a/server/admin_pair.go b/server/admin_pair.go
+new file mode 100644
+index 0000000..2b55bd0
+--- /dev/null
++++ b/server/admin_pair.go
+@@ -0,0 +1,55 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++// Keep the automatically generated key and leaf together so a partial
++// deployment cannot mix keys. Never regenerate silently on a read error.
++func serverIdentity(c *v1.ServerConfig, tc *tls.Config) (string, error) {
++	if c.AdminAutoCert && c.Transport.TLS.CertFile == "" && c.Transport.TLS.KeyFile == "" {
++		dir := c.AdminStore
++		if dir == "" {
++			dir = "frp-admin-data"
++		}
++		if err := os.MkdirAll(dir, 0700); err != nil {
++			return "", err
++		}
++		path := filepath.Join(dir, "control.pem")
++		bundle, err := os.ReadFile(path)
++		if errors.Is(err, os.ErrNotExist) {
++			first := tc.Certificates[0]
++			der, e := x509.MarshalPKCS8PrivateKey(first.PrivateKey)
++			if e != nil {
++				return "", e
++			}
++			bundle = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Certificate[0]})
++			bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})...)
++			err = admin.Replace(path, bundle)
++		}
++		if err != nil {
++			return "", err
++		}
++		pair, err := tls.X509KeyPair(bundle, bundle)
++		if err != nil {
++			return "", err
++		}
++		tc.Certificates = []tls.Certificate{pair}
++	}
++	leaf, err := x509.ParseCertificate(tc.Certificates[0].Certificate[0])
++	if err != nil {
++		return "", err
++	}
++	return fmt.Sprintf("%x", sha256.Sum256(leaf.RawSubjectPublicKeyInfo)), nil
++}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index a7f4965..06a0d12 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -263,6 +263,9 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	q := r.URL.Query()
+ 	switch q.Get("op") {
++	case "pair":
++		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin})
++		return
+ 	case "draft":
+ 		var config admin.Config
+ 		if r.Method == "POST" {
+diff --git a/server/admin_wss.go b/server/admin_wss.go
+new file mode 100644
+index 0000000..684d5c0
+--- /dev/null
++++ b/server/admin_wss.go
+@@ -0,0 +1,36 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"bufio"
++	"net"
++	"time"
++)
++
++type peekedControl struct {
++	net.Conn
++	r *bufio.Reader
++}
++
++func (c *peekedControl) Read(p []byte) (int, error) { return c.r.Read(p) }
++
++// The TLS handshake precedes the HTTP Upgrade for WSS. Only the dedicated
++// WebSocket handler may consume such requests. Preserve every byte for yamux.
++func (svr *Service) routeWSS(c net.Conn) net.Conn {
++	reader := bufio.NewReader(c)
++	_ = c.SetDeadline(time.Now().Add(connReadTimeout))
++	head, err := reader.Peek(1)
++	_ = c.SetDeadline(time.Time{})
++	if err != nil {
++		c.Close()
++		return nil
++	}
++	out := &peekedControl{c, reader}
++	if head[0] == 'G' {
++		if svr.secureHTTP.PutConn(out) != nil {
++			c.Close()
++		}
++		return nil
++	}
++	return out
++}
+diff --git a/server/service.go b/server/service.go
+index dfa489d..b365257 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -84,7 +84,11 @@ func init() {
+ 
+ // Server service
+ type Service struct {
+-	admin *adminHub
++	legacyMux  *mux.Mux
++	legacyWS   net.Listener
++	secureHTTP *netpkg.InternalListener
++	secureWS   net.Listener
++	admin      *adminHub
+ 	// Dispatch connections to different handlers listen on same port
+ 	muxer *mux.Mux
+ 
+@@ -161,6 +165,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 		return nil, err
+ 	}
+ 
++	pin, err := serverIdentity(cfg, tlsConfig)
++	if err != nil {
++		return nil, err
++	}
+ 	authRuntime, err := auth.BuildServerAuth(&cfg.Auth)
+ 	if err != nil {
+ 		return nil, err
+@@ -293,6 +301,20 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 		return bytes.Equal(data, websocketPrefix)
+ 	})
+ 	svr.websocketListener = netpkg.NewWebsocketListener(websocketLn)
++	if cfg.AdminLegacyPort != 0 {
++		legacy, e := net.Listen("tcp", net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.AdminLegacyPort)))
++		if e != nil {
++			return nil, e
++		}
++		svr.legacyMux = mux.NewMux(legacy)
++		svr.legacyWS = netpkg.NewWebsocketListener(svr.legacyMux.Listen(0, uint32(len(websocketPrefix)), func(data []byte) bool {
++			return bytes.Equal(data, websocketPrefix)
++		}))
++	}
++	if cfg.AdminPortReuse {
++		svr.secureHTTP = netpkg.NewInternalListener()
++		svr.secureWS = netpkg.NewWebsocketListener(svr.secureHTTP)
++	}
+ 
+ 	// Create http vhost muxer.
+ 	if cfg.VhostHTTPPort > 0 {
+@@ -372,7 +394,16 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		ws, err := httppkg.NewServer(cfg.WebServer)
++		svr.admin.serverPin = pin
++		svr.admin.stablePin = cfg.AdminAutoCert || cfg.Transport.TLS.CertFile != ""
++		var shared net.Listener
++		if cfg.AdminPortReuse {
++			if cfg.BindAddr != cfg.WebServer.Addr || cfg.WebServer.Port != cfg.BindPort || cfg.WebServer.TLS != nil || httpMuxOn || httpsMuxOn {
++				return nil, errors.New("invalid shared dashboard listener")
++			}
++			shared = svr.muxer.ListenHTTP(1)
++		}
++		ws, err := httppkg.NewServerOn(cfg.WebServer, shared)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -481,6 +512,14 @@ func (svr *Service) Run(ctx context.Context) {
+ 		go svr.HandleQUICListener(svr.quicListener)
+ 	}
+ 	go svr.HandleListener(svr.websocketListener, false)
++	if svr.legacyMux != nil {
++		go svr.HandleListener(svr.legacyMux.DefaultListener(), false)
++		go svr.HandleListener(svr.legacyWS, false)
++		go func() { _ = svr.legacyMux.Serve() }()
++	}
++	if svr.secureWS != nil {
++		go svr.handleTransport(svr.secureWS, false, true)
++	}
+ 	go svr.HandleListener(svr.tlsListener, false)
+ 
+ 	if svr.rc.NatHoleController != nil {
+@@ -509,6 +548,13 @@ func (svr *Service) Close() error {
+ }
+ 
+ func (svr *Service) closeResources() {
++	if svr.legacyMux != nil {
++		svr.legacyWS.Close()
++		svr.legacyMux.Close()
++	}
++	if svr.secureWS != nil {
++		svr.secureWS.Close()
++	}
+ 	if svr.kcpListener != nil {
+ 		svr.kcpListener.Close()
+ 	}
+@@ -805,6 +851,10 @@ func (ac *acceptedConnection) handleClientHello(conn net.Conn, wireConn *wire.Co
+ // If internal is true, it means that this listener is used for internal communication like ssh tunnel gateway.
+ // TODO(fatedier): Pass some parameters of listener/connection through context to avoid passing too many parameters.
+ func (svr *Service) HandleListener(l net.Listener, internal bool) {
++	svr.handleTransport(l, internal, false)
++}
++
++func (svr *Service) handleTransport(l net.Listener, internal, secureWS bool) {
+ 	// Listen for incoming connections from client.
+ 	for {
+ 		c, err := l.Accept()
+@@ -820,7 +870,7 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
+ 
+ 		// Start a new goroutine to handle connection.
+ 		go func(ctx context.Context, frpConn net.Conn) {
+-			if !internal {
++			if !internal && !secureWS {
+ 				log.Tracef("start check TLS connection...")
+ 				originConn := frpConn
+ 				forceTLS := svr.cfg.Transport.TLS.Force
+@@ -833,6 +883,12 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
+ 					return
+ 				}
+ 				log.Tracef("check TLS connection success, isTLS: %v custom: %v internal: %v", isTLS, custom, internal)
++				if isTLS && !custom && svr.secureHTTP != nil {
++					frpConn = svr.routeWSS(frpConn)
++					if frpConn == nil {
++						return
++					}
++				}
+ 			}
+ 
+ 			if lo.FromPtr(svr.cfg.Transport.TCPMux) && !internal {
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 6818d27..c09675c 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -202,13 +202,20 @@ interface Device {
+   Stats?:{DiskTotal:number;DiskFree:number;Temperature:number;LowPower:boolean;CPULimit:string;CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
+ }
+ import { getServerInfo } from '../api/server'
+-const serverVersion=ref(''),port=ref(7000),bootstrap=ref<HTMLTextAreaElement>()
++const serverVersion=ref(''),port=ref(7000),bootstrap=ref<HTMLTextAreaElement>(),pin=ref('')
++onMounted(async()=>{
++ if(!canEdit.value)return
++ try{
++  const pair=await request<{pin:string;stable:boolean}>('tools?op=pair')
++  if(pair.stable)pin.value=pair.pin
++ }catch{ /* CA template for older controllers */ }
++})
+ onMounted(async()=>{if(canEdit.value)try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
+ const example=computed(()=>[
+  'serverAddr = '+JSON.stringify(location.hostname),'serverPort = '+port.value,
+  'clientID = "OpenWrt-'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16)+'"',
+  'loginFailExit = false','adminMode = "full"','adminLowPower = true',
+- 'auth.token = ""','transport.tls.enable = true','transport.tls.useSystemCa = true',
++ 'auth.token = ""','transport.tls.enable = true',pin.value?'adminServerPin = '+JSON.stringify(pin.value):'transport.tls.useSystemCa = true',
+  '# transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"'
+ ].join('\n'))
+ function copyTemplate(){
