@@ -101,7 +101,8 @@ jobs:
         run: |
           test -s web/frps/dist/index.html
           test -s web/frpc/dist/index.html
-          GO386=softfloat make -f Makefile.cross-compiles os-archs="${{ matrix.archs }}"
+          GO386=softfloat make -f Makefile.cross-compiles os-archs="${{ matrix.archs }}" \
+            LDFLAGS="-s -w -X github.com/fatedier/frp/pkg/admin.BuildRevision=${{ needs.resolve.outputs.publish_tag }}"
       - uses: actions/upload-artifact@v6
         with:
           name: bin-${{ matrix.name }}

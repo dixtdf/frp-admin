@@ -293,6 +293,13 @@ def operations(a, b):
     assert "pair-only" not in json.dumps(records)
     call("/admin/observe?op=diagnose&id="+aid+"&kind=proxies&name=unknown", status=404)
     snapshot = call("/admin/tools?op=backup")
+    assert "pair-only" not in json.dumps(snapshot)
+    assert "pair-only" not in json.dumps(call(a+"&config=1"))
+    sample=dict(proxies=[dict(name="demo",type="stcp",secretKey="discard-me",localPort=80)])
+    library="/admin/tools?op=templates"
+    saved=call(library,dict(Name="demo",Config=sample))
+    assert "discard-me" not in json.dumps(saved) and saved==call(library)
+    assert call(library,dict(Name="demo",Remove=True))=={}
     edits = [dict(row, Label="batch") for row in snapshot]
     assert len(call("/admin/tools?op=preview", edits)) == 2
     assert call(a)[0]["Label"] == "UI node"
@@ -692,6 +699,10 @@ auth.token = "integration"
     print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)
+    assert initial["writable"] and initial["build"]
+    for fmt in ("json","yaml","toml"):
+        converted=call(endpoint,dict(Action="convert",Format=initial["format"],Text=initial["text"],Output=fmt,Digest=initial["digest"]))
+        assert "adminPortReuse" in converted and "integration" not in converted
     assert "integration" not in initial["text"] and "integration" not in json.dumps(initial["fields"])
     def update(doc, **change):
         return dict(Action="apply", Digest=doc["digest"], Format="json", Text=json.dumps({**doc["fields"], **change}))

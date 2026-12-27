@@ -1,0 +1,637 @@
+diff --git a/server/admin.go b/server/admin.go
+index 3ba6cba..cb7d671 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -407,7 +407,7 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 			if id != "" {
+ 				d.viewed = time.Now()
+ 				if r.URL.Query().Get("config") == "1" && actor(r).Role != "viewer" {
+-					cfg := d.disk.Config
++					cfg := safeConfig(d.disk.Config)
+ 					view.Config = &cfg
+ 					view.Local = d.disk.Local
+ 				}
+diff --git a/server/admin_secrets.go b/server/admin_secrets.go
+new file mode 100644
+index 0000000..8d2f2e1
+--- /dev/null
++++ b/server/admin_secrets.go
+@@ -0,0 +1,134 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++// Resolve opaque references only against the same device, entry type, name
++// and field. Never use a caller-supplied path or list position as identity.
++func hide(m, old map[string]any, restore, private bool) error {
++	for k, v := range m {
++		key := strings.ToLower(k)
++		sensitive := private || strings.Contains(key, "secret") || strings.Contains(key, "password") || strings.HasSuffix(key, "key") || key == "token" || key == "value" || key == "proxyurl" || key == "authorization" || key == "cookie" || key == "metadatas" || key == "annotations" || key == "set" || key == "additionalendpointparams"
++		switch x := v.(type) {
++		case string:
++			if !sensitive || x == "" {
++				continue
++			}
++			if !restore {
++				if x != "__FRP_LOCAL_SECRET__" {
++					m[k] = keepSecret
++				}
++			} else if x == keepSecret {
++				previous, ok := old[k].(string)
++				if !ok || previous == keepSecret {
++					return errors.New("secret required for new or renamed entry")
++				}
++				m[k] = previous
++			}
++		case map[string]any:
++			prev, _ := old[k].(map[string]any)
++			if e := hide(x, prev, restore, sensitive); e != nil {
++				return e
++			}
++		case []any:
++			before, _ := old[k].([]any)
++			for _, item := range x {
++				row, _ := item.(map[string]any)
++				var prev map[string]any
++				for _, other := range before {
++					o, _ := other.(map[string]any)
++					name, ok := row["name"].(string)
++					typ, _ := row["type"].(string)
++					oldType, _ := o["type"].(string)
++					if ok && name == o["name"] && typ == oldType {
++						prev = o
++						break
++					}
++				}
++				if e := hide(row, prev, restore, sensitive); e != nil {
++					return e
++				}
++			}
++		}
++	}
++	return nil
++}
++func protected(c, old admin.Config, restore bool) (admin.Config, error) {
++	unpack := func(v admin.Config) map[string]any {
++		data, _ := json.Marshal(v)
++		var obj map[string]any
++		_ = json.Unmarshal(data, &obj)
++		return obj
++	}
++	obj := unpack(c)
++	if e := hide(obj, unpack(old), restore, false); e != nil {
++		return admin.Config{}, e
++	}
++	data, _ := json.Marshal(obj)
++	var out admin.Config
++	err := json.Unmarshal(data, &out)
++	return out, err
++}
++func safeConfig(c admin.Config) admin.Config {
++	out, _ := protected(c, admin.Config{}, false)
++	return out
++}
++func (h *adminHub) templates(w http.ResponseWriter, r *http.Request) {
++	if actor(r).Role != "admin" {
++		fail(w, 403, "administrator required")
++		return
++	}
++	var q struct {
++		Name   string
++		Config *admin.Config
++		Remove bool
++	}
++	if r.Method == "POST" && !parseBody(w, r, &q, 96<<10) {
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	list := map[string]admin.Config{}
++	b, e := os.ReadFile(filepath.Join(h.dir, "templates.json"))
++	if !os.IsNotExist(e) && (e != nil || json.Unmarshal(b, &list) != nil || list == nil) {
++		fail(w, 500, "invalid template library")
++		return
++	}
++	if r.Method == "POST" {
++		if strings.TrimSpace(q.Name) == "" || len(q.Name) > 128 {
++			fail(w, 422, "invalid template name")
++			return
++		}
++		if q.Remove {
++			delete(list, q.Name)
++		} else {
++			if q.Config == nil {
++				fail(w, 422, "missing template")
++				return
++			}
++			if _, _, e := q.Config.Decode(); e != nil {
++				fail(w, 422, "invalid template")
++				return
++			}
++			list[q.Name] = safeConfig(*q.Config)
++		}
++		if len(list) > 64 {
++			fail(w, 422, "template limit reached")
++			return
++		}
++		if h.write("templates.json", list) != nil {
++			fail(w, 500, "cannot persist template")
++			return
++		}
++	}
++	reply(w, 200, list)
++}
+diff --git a/server/admin_self.go b/server/admin_self.go
+index 132b8a1..56ca16a 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -284,10 +284,15 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		_ = serverMask(current, nil, false)
+ 		safe, _ := serverEncode(current, format)
+-		reply(w, 200, map[string]any{"digest": digest, "active": f.active, "format": format, "text": string(safe), "fields": current, "history": f.backups(), "deadline": t.Deadline, "schema": v1.AdminSchema()["frps"], "pin": s.admin.serverPin})
++		writable := false
++		if tmp, err := os.CreateTemp(filepath.Dir(f.path), ".write-check-"); err == nil {
++			_ = tmp.Close()
++			writable = os.Remove(tmp.Name()) == nil
++		}
++		reply(w, 200, map[string]any{"digest": digest, "active": f.active, "format": format, "text": string(safe), "fields": current, "history": f.backups(), "deadline": t.Deadline, "schema": v1.AdminSchema()["frps"], "pin": s.admin.serverPin, "writable": writable, "build": admin.BuildRevision, "protocol": 2})
+ 		return
+ 	}
+-	var q struct{ Digest, Action, Format, Text, Backup string }
++	var q struct{ Digest, Action, Format, Text, Backup, Output string }
+ 	if !parseBody(w, r, &q, 1<<20) {
+ 		return
+ 	}
+@@ -338,6 +343,15 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 	} else {
+ 		next, e = serverMap([]byte(q.Text), q.Format)
+ 	}
++	if q.Action == "convert" && e == nil {
++		b, err := serverEncode(next, q.Output)
++		if err != nil {
++			fail(w, 422, "invalid output format")
++			return
++		}
++		reply(w, 200, string(b))
++		return
++	}
+ 	if e != nil || serverMask(next, current, true) != nil {
+ 		fail(w, 422, "invalid document or secret placeholder")
+ 		return
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 52039a6..fa2e6b6 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -135,6 +135,12 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			fail(w, 400, "no previous revision")
+ 			return
+ 		}
++		restored, err := protected(*q.Config, v.Config, true)
++		if err != nil {
++			fail(w, 422, err.Error())
++			return
++		}
++		q.Config = &restored
+ 		if i.Platform != nil && i.Platform.Mode == "full" {
+ 			if !validID(i.Digest) || i.Drift && q.Digest != i.Digest || q.Digest != "" && q.Digest != i.Digest {
+ 				fail(w, 409, "local configuration changed; reload before replacing")
+@@ -289,7 +295,17 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	q := r.URL.Query()
+ 	switch q.Get("op") {
+ 	case "pair":
+-		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin, "protocol": 2})
++		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin, "protocol": 2, "build": admin.BuildRevision})
++		return
++	case "templates":
++		h.templates(w, r)
++		return
++	case "redact":
++		var c admin.Config
++		if !parseBody(w, r, &c, 96<<10) {
++			return
++		}
++		reply(w, 200, safeConfig(c))
+ 		return
+ 	case "draft":
+ 		var config admin.Config
+@@ -311,7 +327,8 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		if r.Method == "POST" {
+ 			v := d.disk
+-			v.Draft = &config
++			safe := safeConfig(config)
++			v.Draft = &safe
+ 			if h.store(v) != nil {
+ 				fail(w, 500, "cannot save draft")
+ 				return
+@@ -331,6 +348,9 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 			list = append(list, d.disk.History...)
+ 		}
+ 		h.mu.Unlock()
++		for i := range list {
++			list[i].Config = safeConfig(list[i].Config)
++		}
+ 		reply(w, 200, list)
+ 		return
+ 	case "backup":
+@@ -338,7 +358,7 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 		snapshot := []editRequest{}
+ 		for id, d := range h.items {
+ 			i := d.disk.Info
+-			c := d.disk.Config
++			c := safeConfig(d.disk.Config)
+ 			snapshot = append(snapshot, editRequest{i.Digest, id, i.Revision, i.Label, i.Group, i.Tags, &c, false})
+ 		}
+ 		h.mu.Unlock()
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index feb5ba8..6167066 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -5,7 +5,20 @@
+   </div>
+   <template v-if="mode==='source'||mode==='template'">
+    <template v-if="mode==='source'">
+-    <p v-if="device.Platform?.Mode==='full'">{{t('完全托管 · common 为运行参数。本地身份、证书、文件路径和密钥受保护。更改连接设置会重启并验证连接。','Full mode · common controls runtime settings. Identity, TLS trust and paths stay local. Connection changes trigger a verified restart.')}}</p>
++    <template v-if="device.Platform?.Mode==='full'">
++     <p>{{t('目标版本','Desired')}} v{{device.Revision}} · {{t('已生效','Applied')}} v{{device.Applied}} · {{t('磁盘','Disk')}} {{device.Digest?.slice(0,12)}} · {{t('运行','Runtime')}} {{device.RunningDigest?.slice(0,12)||'—'}}</p>
++     <p>{{t('common.options 承载原生配置。连接或身份变更需要重新验证。保留凭据占位符，证书文件需预置在 certs 目录。','Native settings live in common.options. Connection and identity changes require reconnection. Keep secret placeholders and provision certificate files in certs.') }}</p>
++     <button v-if="identity.role==='admin'" @click="run(openForm)">{{t('可视化配置','Edit settings')}}</button>
++     <div v-if="visual" class="form">
++      <label>{{t('本地变更冲突策略','Local change policy')}}
++       <select :value="visual.common.adminConflictPolicy||'server'" @change="setCommon({...visual.common,adminConflictPolicy:($event.target as HTMLSelectElement).value})">
++        <option value="server">{{t('服务端优先','Server first')}}</option><option value="manual">{{t('手动确认','Manual')}}</option><option value="local">{{t('本地优先','Local first')}}</option>
++       </select>
++      </label>
++      <OptionFields :fields="commonFields" :schema="{}" kind="frpc" :value="visual.common" @change="setCommon"/>
++      <button @click="visual=undefined">{{t('返回文本','Back to source')}}</button>
++     </div>
++    </template>
+     <div class="bar">
+      <button v-if="device.Local" @click="loadConfig(device.Local)">{{t('载入客户端快照','Load client snapshot')}}</button>
+      <button @click="loadConfig(config)">{{t('载入期望配置','Load desired')}}</button>
+@@ -15,13 +28,26 @@
+     </div>
+     <pre v-if="device.Local&&device.Drift">{{t('本地变更','Local changes')}}{{'\n'+diff(config,device.Local).join('\n')}}</pre>
+    </template>
+-   <p v-if="mode==='template'">{{t('模板将替换勾选设备的受管配置，可使用 {clientID}。','Replace selected configurations. Use {clientID} as a placeholder.')}}</p>
+-   <div class="bar">
++   <template v-if="mode==='template'">
++    <p>{{t('替换选中设备的映射。变量支持 {clientID}、{user}、{group}、{label}。默认沿用各设备连接设置。','Replace mappings on selected devices. Use {clientID}, {user}, {group}, {label}. Keep per-device connection settings by default.')}}</p>
++    <div class="bar">
++     <button v-for="name in ['OpenWrt','Linux','Windows','Docker','TCP','HTTP']" :key="name" @click="preset(name)">{{name}}</button>
++     <button @click="preset('low')">{{t('低资源','Low power')}}</button>
++     <label><input v-model="withCommon" type="checkbox">{{t('同时替换公共配置','Replace common settings')}}</label>
++    </div>
++    <div class="bar" v-if="identity.role==='admin'">
++     <input v-model.trim="templateName" :placeholder="t('模板名称','Template name')">
++     <button @click="run(()=>library('save'))">{{t('保存脱敏模板','Save redacted template')}}</button>
++     <button @click="run(()=>library('remove'))">{{t('删除指定模板','Delete named template')}}</button>
++     <button v-for="(cfg,name) in templates" :key="name" @click="templateName=String(name);loadConfig(cfg)">{{name}}</button>
++    </div>
++   </template>
++   <div class="bar" v-if="!visual">
+     <select :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
+-    <button @click="download(source,'frp-template.'+format)">{{t('导出模板','Save template')}}</button>
++    <button @click="run(exportSafe)">{{t('导出脱敏模板','Export redacted template')}}</button>
+     <input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile">
+    </div>
+-   <textarea v-model="source" rows="13" spellcheck="false" aria-label="Configuration"></textarea>
++   <SourceEditor v-if="!visual" v-model="source" label="Configuration" :error="error" @format="changeFormat(format)"/>
+    <div v-if="mode==='template'" class="bar"><label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.ClientID}}</label></div>
+   </template>
+   <template v-if="mode==='history'">
+@@ -44,7 +70,7 @@
+    </div>
+   </template>
+   <template v-if="mode==='backup'">
+-   <p>{{t('包含设备配置、标签和密钥，请离线妥善保管。仅恢复已绑定的同一设备。','Contains configurations, tags and secrets. Keep offline. Only bound devices can be restored.')}}</p>
++   <p>{{t('备份已脱敏，恢复时沿用同一设备的现有凭据。先校验并预览，确认前不会写入。','Redacted backup. Restore reuses current secrets on the same device. Preview is a dry run until confirmed.')}}</p>
+    <button @click="run(backup)">{{t('下载备份','Download backup')}}</button>
+    <input type="file" accept=".json" @change="loadFile">
+   </template>
+@@ -55,6 +81,7 @@
+   <p v-if="error" role="alert">{{error}}</p>
+   <section v-for="change in changes" :key="change.id">
+    <strong>{{change.name}} · v{{change.rev}} → v{{change.rev+1}}</strong>
++   <p>{{change.restart?t('需要重新连接，失败将按试运行策略回滚','Reconnect required. The trial rolls back on failure.'):t('映射与上报设置可热加载','Live mapping and reporting update')}}</p>
+    <pre>{{change.diff||t('无差异','No changes')}}</pre>
+   </section>
+  </div>
+@@ -62,26 +89,31 @@
+ <script setup lang="ts">
+ import {computed,ref,watch} from 'vue'
+ import {request,identity,t,download,stamp} from '../api/admin'
++import SourceEditor from './SourceEditor.vue'
++import OptionFields from './OptionFields.vue'
+ type Data=Record<string,any>
+ const props=defineProps<{device:Data,config:Data,devices:Data[]}>()
+ const emit=defineEmits(['saved'])
+ const mode=ref('source'),format=ref('json'),error=ref(''),busy=ref(false)
+ const source=ref(''),history=ref<Data[]>([]),selected=ref<string[]>([]),peer=ref('')
+ const link=ref({type:'stcp',name:'',localIP:'127.0.0.1',localPort:80,secretKey:''}),bindAddr=ref('127.0.0.1'),bindPort=ref(6000)
+-const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff:string}[]>([])
++const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff:string,restart:boolean}[]>([])
++const visual=ref<Data>(),commonFields=ref<Data>({}),templates=ref<Record<string,Data>>({}),templateName=ref(''),withCommon=ref(false)
+ const modes=computed<Record<string,string>>(()=>({
+  source:t('配置文件','Editor'),history:t('版本历史','History'),template:t('模板与批量','Templates'),pair:t('双端向导','Visitor wizard'),
+  ...(identity.value.role==='admin'?{backup:t('备份与恢复','Backups')}:{})} as Record<string,string>))
+ function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
+ const base=ref<Data>(baseOf(props.device,props.config))
+ function invalidate(){pending.value=[];changes.value=[]}
+-watch([source,link,selected,peer,bindAddr,bindPort],invalidate,{deep:true})
++watch([source,link,selected,peer,bindAddr,bindPort,withCommon],invalidate,{deep:true})
+ async function run(fn:()=>Promise<void>){
+  if(busy.value)return
+  busy.value=true;error.value=''
+  try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}
+ }
+ function choose(next:string){
++ visual.value=undefined
++ if(next==='template'&&identity.value.role==='admin')run(()=>library('list'))
+  mode.value=next;format.value='json';error.value='';invalidate()
+  base.value=baseOf(props.device,props.config)
+  source.value=next==='backup'?'':JSON.stringify(base.value.Config,null,2)
+@@ -90,6 +122,7 @@ function choose(next:string){
+ choose('source')
+ const notice=ref('')
+ function loadConfig(data:Data){
++ visual.value=undefined
+  format.value='json'
+  source.value=JSON.stringify(data,null,2)
+  notice.value=''
+@@ -136,7 +169,8 @@ async function preview(items:Data[]){
+  const d=await current(edit.ID)
+  const before=baseOf(d,d.Config)
+  const after=baseOf(edit,edit.Config)
+- rows.push({id:d.ID,name:d.ClientID,rev:edit.Revision,diff:diff(before,after).join('\n')})
++ const delta=diff(before,after)
++ rows.push({id:d.ID,name:d.Label||d.ClientID,rev:edit.Revision,diff:delta.join('\n'),restart:delta.some(s=>s.startsWith('/Config/common')&&!s.includes('adminConflictPolicy'))})
+  }
+  changes.value=rows;pending.value=JSON.parse(JSON.stringify(edits))
+ }
+@@ -157,7 +191,13 @@ async function build(){
+  }else{
+  const data=await parse()
+  if(mode.value==='source')edits=[{...base.value,Config:JSON.parse(data)}]
+- else edits=props.devices.filter(d=>selected.value.includes(d.ID)).map(d=>baseOf(d,JSON.parse(data,(_k,v)=>typeof v==='string'?v.split('{clientID}').join(d.ClientID):v)))
++ else for(const row of props.devices.filter(d=>selected.value.includes(d.ID))){
++  const d=await current(row.ID)
++  const cfg=JSON.parse(data,(_k,v)=>typeof v==='string'?v.replace(/\{(clientID|user|group|label)\}/g,(_match:string,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||'')):v)
++  if(!withCommon)cfg.common=d.Config.common
++  else if(cfg.common){cfg.common.clientID=d.ClientID;cfg.common.user=d.User}
++  edits.push(baseOf(d,cfg))
++ }
+  }
+  await preview(edits)
+ }
+@@ -165,4 +205,37 @@ async function apply(){
+  await request('tools?op=apply','POST',pending.value)
+  invalidate();emit('saved')
+ }
++async function openForm(){
++ const cfg=JSON.parse(await parse())
++ const schema=(await request<Data>('tools?op=schema')).frpc
++ const opts:Data={}
++ for(const k of ['auth','log','transport','webServer','metricsServer','featureGates','virtualNet','metadatas','adminServerPin','loginFailExit','adminConfirmSeconds'])opts[k]=schema[k]
++ const fields:Data={}
++ for(const k of ['clientID','user','serverAddr','serverPort','adminLowPower','adminCredential','start','dnsServer','udpPacketSize','natHoleStunServer'])fields[k]=schema[k]
++ fields.logLevel='string';delete opts.log.level
++ fields.transport={}
++ for(const k of Object.keys(cfg.common.transport)){fields.transport[k]=opts.transport[k];delete opts.transport[k]}
++ commonFields.value={...fields,options:opts}
++ visual.value=cfg
++}
++function setCommon(c:Data){
++ if(!visual.value)return
++ visual.value.common=c;format.value='json';source.value=JSON.stringify(visual.value,null,2)
++}
++async function exportSafe(){
++ const Config=await request('tools?op=redact','POST',JSON.parse(await parse()))
++ download(await request('tools?op=convert','POST',{Format:format.value,Config}),'frp-template.'+format.value)
++}
++async function library(action:string){
++ const options=action==='list'?undefined:{Name:templateName.value,Remove:action==='remove',Config:action==='save'?JSON.parse(await parse()):undefined}
++ templates.value=await request('tools?op=templates',options?'POST':'GET',options)
++}
++function preset(name:string){
++ const low=['OpenWrt','low'].includes(name)
++ const cfg:Data={interval:low?60:15,visitors:[],proxies:[]}
++ if(name==='HTTP')cfg.proxies=[{name:'web-{clientID}',type:'http',customDomains:['{clientID}.example.org'],localPort:80}]
++ else if(name!=='low')cfg.proxies=[{name:'service-{clientID}',type:'tcp',localIP:name==='Docker'?'host.docker.internal':'127.0.0.1',localPort:name==='Windows'?3389:name==='Docker'?8080:22,remotePort:0,enabled:false}]
++ if(low&&props.config.common)cfg.common={...props.config.common,adminLowPower:true}
++ loadConfig(cfg)
++}
+ </script>
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index f516190..3580c7f 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -191,6 +191,7 @@ import ServerDesk from './ServerDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+ const tags=ref(''),tab=ref('device')
++if(identity.value.role==='admin'&&sessionStorage.getItem('frp.server.trial'))tab.value='server'
+ const mapping=ref('')
+ const tabs=computed<Record<string,string>>(()=>{
+  const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
+diff --git a/web/frps/src/views/OptionFields.vue b/web/frps/src/views/OptionFields.vue
+index a7b778f..87a3dcf 100644
+--- a/web/frps/src/views/OptionFields.vue
++++ b/web/frps/src/views/OptionFields.vue
+@@ -30,12 +30,12 @@
+     <summary>{{key}}</summary>
+     <OptionFields :fields="type" :schema="schema" :kind="kind" :value="value[key]||{}" @change="update(key,$event)"/>
+    </details>
+-   <label v-else-if="type==='boolean'">{{key}}
++   <label v-else-if="type==='boolean'" :title="hint(key)">{{key}}
+     <select :value="String(value[key])" @change="update(key,text($event)==='undefined'?undefined:text($event)==='true')">
+      <option value="undefined">—</option><option>true</option><option>false</option>
+     </select>
+    </label>
+-   <label v-else>{{key}}
++   <label v-else :title="hint(key)">{{key}}
+     <input :type="type==='number'?'number':/key|password|token/i.test(key)?'password':'text'" :value="value[key]" autocomplete="off" @input="update(key,!text($event)?undefined:type==='number'?Number(text($event)):text($event))">
+    </label>
+   </template>
+@@ -43,6 +43,25 @@
+ </template>
+ <script setup lang="ts">
+ import {computed,ref} from 'vue'
++import {t} from '../api/admin'
++function hint(key:string){
++ const hints:Record<string,string>={
++ clientID:t('登录标识，迁移保留原设备历史','Login identity. Migration keeps device history.'),
++ user:t('映射名称前缀，会影响 Visitor 引用','Proxy prefix. Affects visitor references.'),
++ adminServerPin:t('可信服务端公钥的 SHA-256 指纹','SHA-256 of trusted server public key'),
++ adminPortReuse:t('面板和控制监听地址与端口必须一致','Dashboard and control addresses and ports must match'),
++ adminLegacyPort:t('迁移期间保留的原控制端口','Legacy control port during migration'),
++ adminConfirmSeconds:t('客户端重连确认期限，默认 90 秒','Reconnect timeout, 90 seconds by default'),
++ adminLowPower:t('减少主动上报频率','Reduce report frequency'),
++ adminCredential:t('本地 adminTokens 中预置的别名','Alias provisioned in local adminTokens'),
++ remotePort:t('填 0 由 frps 分配','Use 0 for automatic allocation'),
++ serverAddr:t('跨主机迁移需预先允许新地址','Preapprove the destination for cross-host migration'),
++ serverPort:t('frps 的控制端口','frps control port'),
++ bindPort:t('用于接收连接的本地监听端口','Local port for incoming connections'),
++ token:t('仅在轮换时替换凭据占位符','Replace secret placeholders only during rotation')
++ }
++ return hints[key]||key
++}
+ type Bag=Record<string,any>
+ const props=defineProps<{value:Bag,fields:Bag,schema:Bag,kind:string,root?:boolean}>()
+ const emit=defineEmits<{change:[value:Bag]}>()
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index 496ead8..6367d52 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -2,7 +2,10 @@
+  <section class="desk">
+   <h2>{{t('服务端管理','Server management')}}</h2>
+   <p role="status">{{message}}</p>
++  <button v-if="!doc" :disabled="busy" @click="run(load)">{{t('重新连接','Reconnect')}}</button>
+   <template v-if="doc">
++   <p>{{doc.build}} · {{t('管理协议','Management protocol')}} {{doc.protocol}}</p>
++   <p v-if="!doc.writable" role="alert">{{t('配置目录只读。Docker 请挂载可写目录，避免单个文件挂载。','Configuration directory is read-only. Mount a writable directory instead of a single file.')}}</p>
+    <p>{{t('控制端公钥指纹','Control public key fingerprint')}} · <code>{{doc.pin}}</code></p>
+    <p>{{t('当前文件','Disk')}} {{doc.digest.slice(0,12)}} · {{t('运行版本','Running')}} {{doc.active.slice(0,12)}}</p>
+    <div v-if="doc.deadline" class="trial">
+@@ -24,14 +27,15 @@
+    <p v-if="backup">{{t('将恢复所选备份，包括当时的凭据。','Restoring this backup also restores its original credentials.')}}</p>
+    <OptionFields v-if="visual" :fields="doc.schema" :schema="{}" kind="frps" :value="fields" @change="setFields"/>
+    <template v-else>
+-    <select v-model="format" @change="invalidate"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
+-    <textarea aria-label="frps source" v-model="text" :readonly="!!backup" @input="invalidate" rows="20" spellcheck="false"/>
++    <select :value="format" :disabled="!!backup" @change="run(()=>convert(($event.target as HTMLSelectElement).value))"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
++    <SourceEditor label="frps source" v-model="text" :readonly="!!backup" :error="message" @update:modelValue="invalidate" @format="run(()=>convert(format))"/>
+    </template>
+    <div class="bar">
+     <button :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
+-    <button v-if="review" :disabled="busy" @click="run(apply)">{{t('应用并重启服务端','Apply and restart server')}}</button>
++    <button v-if="review" :disabled="busy||!doc.writable" @click="confirming=true">{{t('应用并重启服务端','Apply and restart server')}}</button>
+    </div>
+    <template v-if="review">
++    <div v-if="confirming" class="trial">{{t('确认中断当前连接并试运行？','Interrupt active connections for the trial?')}}<button @click="confirming=false">{{t('取消','Cancel')}}</button><button :disabled="busy" @click="run(apply)">{{t('确认试运行','Start trial')}}</button></div>
+     <p>{{t('现有连接将短暂中断。请重新登录并确认，超时将自动回滚。面板端口','Connections will be interrupted. Sign in again to confirm before rollback. Dashboard port')}} {{review.port}} · {{review.timeout}} s</p>
+     <pre>{{changes}}</pre>
+    </template>
+@@ -42,6 +46,8 @@
+ import {ref,computed,onMounted} from 'vue'
+ import {t,stamp,request,download} from '../api/admin'
+ import OptionFields from './OptionFields.vue'
++import SourceEditor from './SourceEditor.vue'
++const confirming=ref(false)
+ type Bag=Record<string,any>
+ const doc=ref<Bag>(),review=ref<Bag>(),fields=ref<Bag>({}),text=ref(''),format=ref('toml'),message=ref(''),backup=ref('')
+ const busy=ref(false),visual=ref(false)
+@@ -49,7 +55,11 @@ const changes=computed(()=>{
+  const before=doc.value?.fields||{},after=review.value?.fields||{}
+  return [...new Set([...Object.keys(before),...Object.keys(after)])].filter(k=>JSON.stringify(before[k])!==JSON.stringify(after[k])).map(k=>'- '+k+' '+JSON.stringify(before[k])+'\n+ '+k+' '+JSON.stringify(after[k])).join('\n')||t('仅凭据或排版变化','Credentials or formatting only')
+ })
+-function invalidate(){review.value=undefined;message.value=''}
++function invalidate(){review.value=undefined;confirming.value=false;message.value=''}
++async function convert(output:string){
++ const result=await request<string>('server','POST',{...payload('convert'),Output:output})
++ invalidate();format.value=output;text.value=result
++}
+ async function run(fn:()=>Promise<void>){
+  if(busy.value)return
+  busy.value=true
+@@ -76,7 +86,7 @@ function switchMode(){
+  else if(text.value===doc.value?.text){fields.value=doc.value.fields;visual.value=true}
+  else if(format.value==='json'){
+   try{fields.value=JSON.parse(text.value);visual.value=true}catch{message.value=t('JSON 格式错误','Invalid JSON')}
+- }else message.value=t('请先保存文本修改或重新载入后再切换','Save your edits or reload before switching')
++ }else run(async()=>{await convert('json');fields.value=JSON.parse(text.value);visual.value=true})
+  invalidateReview()
+ }
+ function invalidateReview(){review.value=undefined}
+@@ -95,13 +105,16 @@ async function preview(){
+  if(JSON.stringify(payload('preview'))===JSON.stringify(data))review.value=result
+ }
+ async function apply(){
+- if(!review.value||!window.confirm(t('重启 frps 将中断现有连接，确认继续？','Restart frps and interrupt active sessions?')))return
++ if(!review.value||!confirming.value)return
+  await request('server','POST',payload('apply'))
+  message.value=t('试运行即将启动。请重新登录服务端管理并确认。','Trial scheduled. Sign back in to Server management and confirm.')
+  review.value=undefined;doc.value=undefined
++ sessionStorage.setItem('frp.server.trial','1')
++ window.setTimeout(()=>run(load),1800)
+ }
+ async function finish(action:string){
+  await request('server','POST',{Action:action,Digest:doc.value?.digest})
++ sessionStorage.removeItem('frp.server.trial')
+  if(action==='confirm')await load()
+  else{doc.value=undefined;message.value=t('正在恢复，请重新登录','Restoring, please sign in again')}
+ }
+diff --git a/web/frps/src/views/SourceEditor.vue b/web/frps/src/views/SourceEditor.vue
+new file mode 100644
+index 0000000..5dd5617
+--- /dev/null
++++ b/web/frps/src/views/SourceEditor.vue
+@@ -0,0 +1,56 @@
++<template>
++ <div class="source" :class="{expanded}" @keydown.esc="expanded=false">
++  <div class="bar">
++   <button @click="expanded=!expanded">{{expanded?t('收起','Exit fullscreen'):t('全屏','Fullscreen')}}</button>
++   <button :disabled="readonly" @click="emit('format')">{{t('格式化','Format')}}</button>
++   <small>{{t('转换或格式化可能丢失注释和原排版。','Converting or formatting can remove comments and layout.')}}</small>
++   <button v-if="line" class="warning" @click="locate">{{t('定位到第 ','Go to line ')}}{{line}}{{t(' 行','')}}</button>
++  </div>
++  <div class="code">
++   <pre ref="back" aria-hidden="true"><span v-for="(row,i) in lines" :key="i"><i>{{i+1}}</i><b :class="row.kind">{{row.head}}</b>{{row.tail}}{{'\n'}}</span></pre>
++   <textarea ref="area" :readonly="readonly" wrap="off" :aria-label="label" spellcheck="false" :value="modelValue" @scroll="scroll" @input="change"/>
++  </div>
++ </div>
++</template>
++<script setup lang="ts">
++import {ref,computed,nextTick,watch} from 'vue'
++import {t} from '../api/admin'
++const props=defineProps<{modelValue:string,label:string,error?:string,readonly?:boolean}>()
++const emit=defineEmits(['update:modelValue','format'])
++const area=ref<HTMLTextAreaElement>(),back=ref<HTMLElement>(),expanded=ref(false)
++const lines=computed(()=>props.modelValue.split('\n').map(s=>{
++ const comment=/^\s*#/.test(s)
++ const idx=s.search(/[=:]/)
++ const head=comment||idx<0?s:s.slice(0,idx+1)
++ return {kind:comment?'comment':idx<0?'plain':'key',head,tail:s.slice(head.length)}
++}))
++const line=computed(()=>{
++ const match=props.error?.match(/(?:line |第\s*)(\d+)/i)
++ if(match)return Number(match[1])
++ if(props.modelValue.trimStart().startsWith('{')){
++ try{JSON.parse(props.modelValue)}catch(e){return Number(String(e).match(/line (\d+)/)?.[1])||0}
++ }
++ return 0
++})
++function scroll(){if(back.value&&area.value){back.value.scrollTop=area.value.scrollTop;back.value.scrollLeft=area.value.scrollLeft}}
++function change(){emit('update:modelValue',area.value?.value||'')}
++function locate(){
++ const el=area.value;if(!el)return
++ const offset=props.modelValue.split('\n').slice(0,line.value-1).reduce((n,s)=>n+s.length+1,0)
++ el.focus();el.setSelectionRange(offset,offset+props.modelValue.slice(offset).split('\n')[0].length)
++ el.scrollTop=(line.value-2)*22
++}
++watch(()=>props.modelValue,()=>nextTick(scroll))
++</script>
++<style scoped>
++.source{min-width:0;background:var(--header-bg);border-radius:8px}
++.expanded{position:fixed;inset:0;z-index:2100;display:flex;flex-direction:column;padding:14px}
++.code{position:relative;height:clamp(280px,44vh,600px);border:1px solid var(--header-border);border-radius:8px;overflow:hidden;background:var(--content-bg)}
++.expanded .code{flex:1}
++.code pre,.code textarea{position:absolute;inset:0;font:13px/22px Consolas,monospace!important;white-space:pre!important;overflow-wrap:normal!important;tab-size:2;box-sizing:border-box;width:100%;height:100%;margin:0!important;padding:12px 12px 12px 64px!important;border:none;resize:none;overflow:auto;background:transparent!important;scrollbar-gutter:stable}
++.code textarea{color:transparent!important;caret-color:var(--text-primary)}
++.code textarea::selection{background:#428bf350}
++.code pre{pointer-events:none;color:var(--text-primary)}
++i{display:inline-block;width:42px;text-align:right;margin:0 12px 0 -54px;font-style:normal;color:var(--text-secondary)}
++b{font-weight:400}.key{color:var(--el-color-primary)}.comment{color:var(--el-color-success)}
++</style>
