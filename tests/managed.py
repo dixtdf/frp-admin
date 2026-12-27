@@ -629,6 +629,32 @@ adminLegacyToken = "integration-previous"
     stop(server)
     server, after = controller()
     assert pin == after
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel="chrome",headless=True)
+        page=browser.new_page(viewport={"width":390,"height":920})
+        page.set_default_timeout(12000)
+        page.goto(ROOT+"/static/#/manage")
+        page.get_by_label("用户名").fill("demo")
+        page.locator("input[type=password]").fill("integration-only")
+        def click(text):
+            page.get_by_role("button",name=text,exact=True).click()
+        click("登录")
+        click("监控与诊断")
+        page.get_by_text("可用指纹配对",exact=False).wait_for()
+        click("配置中心")
+        page.locator(".empty textarea").wait_for()
+        click("服务端管理")
+        page.get_by_label("frps source").wait_for()
+        click("可视化编辑")
+        click("文本编辑")
+        click("全屏")
+        click("收起")
+        with page.expect_response(lambda r:r.url.endswith("/admin/server") and r.request.method=="POST") as response:
+            click("校验并预览服务端配置")
+        assert response.value.status==200
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        browser.close()
+        print("OK: empty fleet diagnostics and configuration, mobile server editor and validation")
     def connect(name, protocol, port, fingerprint):
         path = name + ".toml"
         Path(path).write_text(f"""
@@ -738,6 +764,17 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     assert not call(endpoint,hot)["restart"]
     assert call("/admin/policy?op=server")["Active"]["MaxPortsPerClient"]==42
     initial=call(endpoint)
+    backup=initial["history"][0]
+    restored=call(endpoint+"?backup="+backup)
+    assert "integration" not in restored["text"]
+    call(endpoint,dict(Action="convert",Digest=initial["digest"],Output="json",Backup=backup),status=400)
+    call(endpoint,dict(Action="preview",Digest=initial["digest"],Backup=backup))
+    assert call(endpoint)["active"]==initial["active"]
+    backup_file=Path("shared.toml.admin-history",backup)
+    data=backup_file.read_bytes()
+    backup_file.write_bytes(data+b"\n")
+    call(endpoint+"?backup="+backup,status=500)
+    backup_file.write_bytes(data)
     change = update(initial,vhostHTTPTimeout=65)
     assert call(endpoint, {**change,"Action":"preview"})["timeout"]==60
     trial=call(endpoint,change)

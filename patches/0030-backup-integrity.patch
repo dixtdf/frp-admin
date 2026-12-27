@@ -1,0 +1,135 @@
+diff --git a/server/admin.go b/server/admin.go
+index 930e985..8f4f452 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -415,7 +415,10 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 				if r.URL.Query().Get("config") == "1" && actor(r).Role != "viewer" {
+ 					cfg := safeConfig(d.disk.Config)
+ 					view.Config = &cfg
+-					view.Local = d.disk.Local
++					if d.disk.Local != nil {
++						local := safeConfig(*d.disk.Local)
++						view.Local = &local
++					}
+ 				}
+ 			} else {
+ 				view.States = nil
+diff --git a/server/admin_self.go b/server/admin_self.go
+index 44e2ec0..c0690b6 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -240,6 +240,18 @@ func (f *ServerFile) validate(data []byte, format string, old *v1.ServerConfig)
+ 	}
+ 	return &c, nil
+ }
++func (f *ServerFile) readBackup(id string) ([]byte, error) {
++	path := filepath.Join(f.history(), id)
++	b, e := os.ReadFile(path)
++	if e != nil {
++		return nil, e
++	}
++	sum, e := os.ReadFile(path + ".sha256")
++	if e != nil || fileHash(b) != string(sum) {
++		return nil, errors.New("invalid backup")
++	}
++	return b, nil
++}
+ func (f *ServerFile) backups() []string {
+ 	list := []string{}
+ 	entries, _ := os.ReadDir(f.history())
+@@ -292,7 +304,7 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 				fail(w, 404, "unknown backup")
+ 				return
+ 			}
+-			b, e := os.ReadFile(filepath.Join(f.history(), id))
++			b, e := f.readBackup(id)
+ 			if e != nil {
+ 				fail(w, 500, "backup unavailable")
+ 				return
+@@ -360,7 +372,7 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 			fail(w, 404, "unknown backup")
+ 			return
+ 		}
+-		raw, err := os.ReadFile(filepath.Join(f.history(), q.Backup))
++		raw, err := f.readBackup(q.Backup)
+ 		if err != nil {
+ 			fail(w, 500, "cannot read backup")
+ 			return
+@@ -370,6 +382,10 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		next, e = serverMap([]byte(q.Text), q.Format)
+ 	}
+ 	if q.Action == "convert" && e == nil {
++		if q.Backup != "" {
++			fail(w, 400, "backup conversion disabled")
++			return
++		}
+ 		b, err := serverEncode(next, q.Output)
+ 		if err != nil {
+ 			fail(w, 422, "invalid output format")
+@@ -426,7 +442,7 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	id := fmt.Sprint(time.Now().UnixNano())
+-	if os.MkdirAll(f.history(), 0700) != nil || admin.Replace(filepath.Join(f.history(), id), data) != nil {
++	if os.MkdirAll(f.history(), 0700) != nil || admin.Replace(filepath.Join(f.history(), id+".sha256"), []byte(digest)) != nil || admin.Replace(filepath.Join(f.history(), id), data) != nil {
+ 		fail(w, 500, "cannot create recovery copy")
+ 		return
+ 	}
+@@ -447,6 +463,7 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		list := f.backups()
+ 		for _, entry := range list[min(30, len(list)):] {
+ 			_ = os.Remove(filepath.Join(f.history(), entry))
++			_ = os.Remove(filepath.Join(f.history(), entry+".sha256"))
+ 		}
+ 		reply(w, 200, map[string]any{"digest": f.active, "restart": false})
+ 		return
+@@ -463,6 +480,7 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 	list := f.backups()
+ 	for _, entry := range list[min(30, len(list)):] {
+ 		_ = os.Remove(filepath.Join(f.history(), entry))
++		_ = os.Remove(filepath.Join(f.history(), entry+".sha256"))
+ 	}
+ 	reply(w, 200, map[string]any{"deadline": t.Deadline, "digest": t.After})
+ 	s.reloadServerFile()
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 6167066..01bc084 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -48,12 +48,16 @@
+     <input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile">
+    </div>
+    <SourceEditor v-if="!visual" v-model="source" label="Configuration" :error="error" @format="changeFormat(format)"/>
+-   <div v-if="mode==='template'" class="bar"><label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.ClientID}}</label></div>
++   <div v-if="mode==='template'" class="bar">
++    <label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.Label||d.ClientID}} · {{d.ClientID}}</label>
++    <input v-model.trim="newName" :placeholder="t('批量名称，如 路由-{clientID}','Name pattern, e.g. Router-{clientID}')">
++    <button :disabled="!newName||!selected.length" @click="run(rename)">{{t('仅预览批量改名','Preview names only')}}</button>
++   </div>
+   </template>
+   <template v-if="mode==='history'">
+    <p v-if="!history.length">{{t('尚无历史版本','No earlier versions')}}</p>
+    <button v-for="item in history" :key="item.Revision" @click="run(()=>preview([{...base,Label:item.Label,Group:item.Group,Tags:item.Tags||[],Config:item.Config}]))">
+-    v{{item.Revision}} · {{stamp(item.At)}} · {{t('预览回滚','Preview rollback')}}
++    {{item.Label||device.ClientID}} · v{{item.Revision}} · {{stamp(item.At)}} · {{t('预览回滚','Preview rollback')}}
+    </button>
+   </template>
+   <template v-if="mode==='pair'">
+@@ -105,7 +109,17 @@ const modes=computed<Record<string,string>>(()=>({
+ function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
+ const base=ref<Data>(baseOf(props.device,props.config))
+ function invalidate(){pending.value=[];changes.value=[]}
+-watch([source,link,selected,peer,bindAddr,bindPort,withCommon],invalidate,{deep:true})
++const newName=ref('')
++watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName],invalidate,{deep:true})
++async function rename(){
++ const changes=[]
++ for(const id of selected.value){
++  const d=await current(id)
++  const name=newName.value.replace(/\{(clientID|label|group|user)\}/g,(_match,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||''))
++  changes.push({...baseOf(d,d.Config),Label:name})
++ }
++ await preview(changes)
++}
+ async function run(fn:()=>Promise<void>){
+  if(busy.value)return
+  busy.value=true;error.value=''
