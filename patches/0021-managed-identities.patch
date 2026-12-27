@@ -1,0 +1,829 @@
+diff --git a/client/admin.go b/client/admin.go
+index a6283d9..1f8f20a 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -211,9 +211,13 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 	if isFull {
+ 		r.Local, r.Digest, err = snapshot(s.configFilePath, s.common)
+ 		if err != nil {
+-			s.localState(true, "invalid full TOML")
++			s.localState(true, "invalid full configuration")
+ 			return
+ 		}
++		r.RunningDigest = r.Digest
++		if t := trial(s.configFilePath); t.After == r.Digest {
++			r.Trial = t.Version
++		}
+ 		if s.common.AdminInterval >= 5 && s.common.AdminInterval <= 300 {
+ 			interval = time.Duration(s.common.AdminInterval) * time.Second
+ 		}
+@@ -270,6 +274,18 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 			full = now.Add(2 * time.Minute)
+ 		}
+ 		if !now.Before(resources) {
++			if isFull && registered && r.Local == nil {
++				if b, e := os.ReadFile(s.configFilePath); e == nil && digest(b) != r.Digest {
++					if local, hash, e := snapshot(s.configFilePath, s.common); e == nil {
++						r.Local, r.Digest = local, hash
++						if r.Error == invalidFile.Error() {
++							r.Error = ""
++						}
++					} else {
++						r.Error = invalidFile.Error()
++					}
++				}
++			}
+ 			r.Stats = cpu.sampleStats(s.common)
+ 			resources = now.Add(max(30*time.Second, interval))
+ 		}
+@@ -299,18 +315,24 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 		case <-tick.C:
+ 		case cmd := <-in:
+ 			if cmd.Reason != "" {
++				s.localState(true, "management registration rejected")
+ 				ctl.xl.Warnf("admin registration failed: %s", cmd.Reason)
+ 				return
+ 			}
++			if cmd.Label != r.Label {
++				r.Label = cmd.Label
++				next = time.Time{}
++			}
+ 			if cmd.Accepted && !registered {
+ 				registered = true
+ 				event = "registered"
+ 				if isFull {
+ 					transactionMu.Lock()
+ 					t := trial(s.configFilePath)
+-					if t.Version > 0 && r.Digest == t.After {
++					if t.Version > 0 && r.Digest == t.After && cmd.Version == t.Version {
+ 						if os.Remove(s.configFilePath+".pending") == nil {
+ 							r.Applied = t.Version
++							r.Trial = 0
+ 							event = "confirmed"
+ 							if cmd.Version == t.Version {
+ 								cmd.BaseDigest = r.Digest
+@@ -336,6 +358,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 					}
+ 					if applyErr == nil {
+ 						r.Local, r.Digest, _ = snapshot(s.configFilePath, s.common)
++						r.RunningDigest = r.Digest
+ 					}
+ 				} else if cmd.Config.Common != nil {
+ 					applyErr = errors.New("requires full mode")
+diff --git a/client/admin_file.go b/client/admin_file.go
+index 9d85d05..e730476 100644
+--- a/client/admin_file.go
++++ b/client/admin_file.go
+@@ -11,7 +11,6 @@ import (
+ 	"net"
+ 	"os"
+ 	"path/filepath"
+-	"reflect"
+ 	"slices"
+ 	"strconv"
+ 	"strings"
+@@ -23,11 +22,12 @@ import (
+ 	v1 "github.com/fatedier/frp/pkg/config/v1"
+ 	"github.com/fatedier/frp/pkg/config/v1/validation"
+ 	"github.com/pelletier/go-toml/v2"
++	"go.yaml.in/yaml/v3"
+ )
+ 
+ var ErrAdminReload = errors.New("restart managed client")
+ var transactionMu sync.Mutex
+-var invalidFile = errors.New("standalone canonical TOML required")
++var invalidFile = errors.New("standalone TOML, JSON or YAML required")
+ var fileConflict = errors.New("local configuration changed; reload and reconcile")
+ var rejected = errors.New("configuration rolled back; publish a new revision")
+ 
+@@ -105,17 +105,27 @@ func (s *Service) AdminReload() bool {
+ 
+ func profile(c *v1.ClientCommonConfig) *admin.Settings {
+ 	l := c.Transport
+-	return &admin.Settings{Address: c.ServerAddr, Port: c.ServerPort, DNS: c.DNSServer, STUN: c.NatHoleSTUNServer,
++	return &admin.Settings{User: c.User, ClientID: c.ClientID, Policy: c.AdminConflictPolicy, Address: c.ServerAddr, Port: c.ServerPort, DNS: c.DNSServer, STUN: c.NatHoleSTUNServer,
+ 		LowPower: c.AdminLowPower, Credential: c.AdminCredential, Level: c.Log.Level, Start: c.Start, UDP: c.UDPPacketSize,
+ 		Transport: admin.Link{Protocol: l.Protocol, Wire: l.WireProtocol, Dial: l.DialServerTimeout, Keep: l.DialServerKeepAlive, Pool: l.PoolCount, Mux: l.TCPMux != nil && *l.TCPMux, MuxKeep: l.TCPMuxKeepaliveInterval, Heartbeat: l.HeartbeatInterval, Timeout: l.HeartbeatTimeout}}
+ }
+ func managedDocument(path string) ([]byte, map[string]any, error) {
+-	if strings.ToLower(filepath.Ext(path)) != ".toml" {
+-		return nil, nil, invalidFile
+-	}
+ 	b, e := os.ReadFile(path)
+ 	var obj map[string]any
+-	if e != nil || len(b) > 96<<10 || bytes.Contains(b, []byte("{{")) || toml.Unmarshal(b, &obj) != nil || obj["adminMode"] != "full" {
++	if e != nil || len(b) > 96<<10 || bytes.Contains(b, []byte("{{")) {
++		return nil, nil, invalidFile
++	}
++	switch strings.ToLower(filepath.Ext(path)) {
++	case ".toml":
++		e = toml.Unmarshal(b, &obj)
++	case ".json":
++		e = json.Unmarshal(b, &obj)
++	case ".yaml", ".yml":
++		e = yaml.Unmarshal(b, &obj)
++	default:
++		return nil, nil, invalidFile
++	}
++	if e != nil || obj["adminMode"] != "full" || obj["includes"] != nil {
+ 		return nil, nil, invalidFile
+ 	}
+ 	return b, obj, nil
+@@ -136,6 +146,13 @@ func protect(m, old map[string]any, restore bool) error {
+ 		k := strings.ToLower(key)
+ 		switch x := v.(type) {
+ 		case map[string]any:
++			if !restore && (k == "metadatas" || k == "additionalendpointparams" || k == "set") {
++				for name, val := range x {
++					if _, ok := val.(string); ok {
++						x[name] = masked
++					}
++				}
++			}
+ 			if e := protect(x, object(old[key]), restore); e != nil {
+ 				return e
+ 			}
+@@ -158,7 +175,7 @@ func protect(m, old map[string]any, restore bool) error {
+ 						return errors.New("missing local secret")
+ 					}
+ 				}
+-			} else if strings.Contains(k, "password") || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.HasSuffix(k, "key") || k == "authorization" || k == "value" || k == "cookie" {
++			} else if strings.Contains(k, "password") || k == "token" || strings.Contains(k, "secret") || strings.HasSuffix(k, "key") || k == "authorization" || k == "value" || k == "cookie" || k == "proxyurl" {
+ 				m[key] = masked
+ 			}
+ 		}
+@@ -170,7 +187,16 @@ func snapshot(path string, c *v1.ClientCommonConfig) (*admin.Config, string, err
+ 	if e != nil {
+ 		return nil, "", e
+ 	}
+-	out := &admin.Config{Common: profile(c), Interval: c.AdminInterval}
++	var disk v1.ClientConfig
++	if config.LoadConfigure(b, &disk, true) != nil || disk.Complete() != nil {
++		return nil, "", invalidFile
++	}
++	if disk.ClientID == "" {
++		disk.ClientID = c.ClientID
++	}
++	out := &admin.Config{Common: profile(&disk.ClientCommonConfig), Interval: disk.AdminInterval}
++	out.Common.Options = options(obj)
++	_ = protect(out.Common.Options, nil, false)
+ 	for key, list := range map[string]*[]json.RawMessage{"proxies": &out.Proxies, "visitors": &out.Visitors} {
+ 		for _, item := range rows(obj[key]) {
+ 			m := object(item)
+@@ -192,8 +218,15 @@ func snapshot(path string, c *v1.ClientCommonConfig) (*admin.Config, string, err
+ 	}
+ 	return out, digest(b), nil
+ }
+-func stageDocument(obj map[string]any, c *admin.Config) ([]byte, error) {
++func stageDocument(obj map[string]any, c *admin.Config, path string) ([]byte, error) {
+ 	p := c.Common
++	if err := setOptions(obj, p.Options); err != nil {
++		return nil, err
++	}
++	if p.ClientID != "" {
++		obj["clientID"], obj["user"] = p.ClientID, p.User
++	}
++	obj["adminConflictPolicy"] = p.Policy
+ 	m := object(obj["transport"])
+ 	b, _ := json.Marshal(p.Transport)
+ 	if json.Unmarshal(b, &m) != nil {
+@@ -230,7 +263,16 @@ func stageDocument(obj map[string]any, c *admin.Config) ([]byte, error) {
+ 		}
+ 		obj[key] = entries
+ 	}
+-	data, e := toml.Marshal(obj)
++	var data []byte
++	var e error
++	switch strings.ToLower(filepath.Ext(path)) {
++	case ".json":
++		data, e = json.MarshalIndent(obj, "", "  ")
++	case ".yaml", ".yml":
++		data, e = yaml.Marshal(obj)
++	default:
++		data, e = toml.Marshal(obj)
++	}
+ 	if e != nil || len(data) > 96<<10 || bytes.Contains(data, []byte("{{")) {
+ 		return nil, invalidFile
+ 	}
+@@ -271,14 +313,14 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 	if cmd.BaseDigest != digest(old) {
+ 		return fileConflict
+ 	}
+-	if (p.Address != s.common.ServerAddr || p.Port != s.common.ServerPort) && !slices.Contains(s.common.AdminDestinations, net.JoinHostPort(p.Address, strconv.Itoa(p.Port))) {
++	if p.Address != s.common.ServerAddr && !slices.Contains(s.common.AdminDestinations, net.JoinHostPort(p.Address, strconv.Itoa(p.Port))) {
+ 		return errors.New("destination not approved locally")
+ 	}
+-	next, e := stageDocument(obj, &cfg)
++	next, e := stageDocument(obj, &cfg, path)
+ 	if e != nil {
+ 		return e
+ 	}
+-	tmp := path + ".check.toml"
++	tmp := path + ".check" + filepath.Ext(path)
+ 	if admin.Replace(tmp, next) != nil {
+ 		return errors.New("cannot stage configuration")
+ 	}
+@@ -290,6 +332,9 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 	if e != nil || !managedClient(result.Common) || result.Common.AdminMode != "full" {
+ 		return invalidFile
+ 	}
++	if err := permittedClientChange(path, s.common, result.Common); err != nil {
++		return err
++	}
+ 	_, e = validation.ValidateAllClientConfig(result.Common, config.CompleteProxyConfigurers(result.Proxies), config.CompleteVisitorConfigurers(result.Visitors), s.unsafeFeatures)
+ 	if e != nil {
+ 		return errors.New("client validation failed")
+@@ -305,7 +350,7 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 			return errors.New("visitor plugin not approved locally")
+ 		}
+ 	}
+-	restart := !reflect.DeepEqual(profile(result.Common), profile(s.common))
++	restart := needsRestart(*result.Common, *s.common)
+ 	if restart && trial(path).Version != 0 {
+ 		return errors.New("trial pending")
+ 	}
+diff --git a/client/admin_options.go b/client/admin_options.go
+new file mode 100644
+index 0000000..4c5ff57
+--- /dev/null
++++ b/client/admin_options.go
+@@ -0,0 +1,106 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"encoding/json"
++	"errors"
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strings"
++)
++
++// Local authorization (key path, aliases, grants, includes and store) is
++// deliberately outside the editable document.
++var optionKeys = []string{"auth", "transport", "log", "metadatas", "webServer", "metricsServer", "virtualNet", "featureGates", "loginFailExit", "adminServerPin", "adminConfirmSeconds"}
++
++func options(obj map[string]any) map[string]any {
++	m := map[string]any{}
++	for _, k := range optionKeys {
++		if v, ok := obj[k]; ok {
++			m[k] = v
++		}
++	}
++	b, _ := json.Marshal(m)
++	var out map[string]any
++	_ = json.Unmarshal(b, &out)
++	data, _ := json.Marshal(admin.Link{})
++	var keys map[string]any
++	_ = json.Unmarshal(data, &keys)
++	for k := range keys {
++		delete(object(out["transport"]), k)
++	}
++	delete(object(out["log"]), "level")
++	for _, k := range []string{"transport", "log"} {
++		if len(object(out[k])) == 0 {
++			delete(out, k)
++		}
++	}
++	return out
++}
++func setOptions(obj map[string]any, opts map[string]any) error {
++	if opts == nil {
++		return nil
++	}
++	for k := range opts {
++		if !slices.Contains(optionKeys, k) {
++			return invalidFile
++		}
++	}
++	if err := protect(opts, options(obj), true); err != nil {
++		return err
++	}
++	for _, k := range optionKeys {
++		delete(obj, k)
++	}
++	for k, v := range opts {
++		obj[k] = v
++	}
++	return nil
++}
++func permittedClientChange(path string, a, b *v1.ClientCommonConfig) error {
++	deny := errors.New("file or privilege requires local approval")
++	if a.AdminKeyFile != b.AdminKeyFile || a.AdminDisabled != b.AdminDisabled || !reflect.DeepEqual(a.AdminTokens, b.AdminTokens) || !reflect.DeepEqual(a.AdminPlugins, b.AdminPlugins) || !reflect.DeepEqual(a.AdminPluginPaths, b.AdminPluginPaths) || !reflect.DeepEqual(a.AdminDestinations, b.AdminDestinations) ||
++		a.Log.To != b.Log.To && b.Log.To != "console" || a.WebServer.AssetsDir != b.WebServer.AssetsDir ||
++		!reflect.DeepEqual(a.Auth.TokenSource, b.Auth.TokenSource) || !reflect.DeepEqual(a.Auth.OIDC.TokenSource, b.Auth.OIDC.TokenSource) || b.Auth.OIDC.InsecureSkipVerify && !a.Auth.OIDC.InsecureSkipVerify {
++		return deny
++	}
++	if b.WebServer.Port != 0 && (b.WebServer.User == "" || b.WebServer.Password == "") && !reflect.DeepEqual(a.WebServer, b.WebServer) {
++		return errors.New("client dashboard requires credentials")
++	}
++	cert := func(old, next string) bool {
++		if next == old || next == "" {
++			return true
++		}
++		root, e := filepath.Abs(filepath.Join(filepath.Dir(path), "certs"))
++		name, err := filepath.Abs(next)
++		if e != nil || err != nil || filepath.Dir(name) != root || !strings.EqualFold(filepath.Clean(next), next) {
++			return false
++		}
++		resolved, e := filepath.EvalSymlinks(name)
++		info, err := os.Lstat(name)
++		return e == nil && err == nil && resolved == name && info.Mode().IsRegular()
++	}
++	tlsOK := func(old, next *v1.TLSConfig) bool {
++		if next == nil {
++			return true
++		}
++		if old == nil {
++			old = &v1.TLSConfig{}
++		}
++		return (next.CertFile == "") == (next.KeyFile == "") && cert(old.CertFile, next.CertFile) && cert(old.KeyFile, next.KeyFile) && cert(old.TrustedCaFile, next.TrustedCaFile)
++	}
++	if !tlsOK(&a.Transport.TLS.TLSConfig, &b.Transport.TLS.TLSConfig) || !tlsOK(a.WebServer.TLS, b.WebServer.TLS) || !cert(a.Auth.OIDC.TrustedCaFile, b.Auth.OIDC.TrustedCaFile) {
++		return deny
++	}
++	return nil
++}
++func needsRestart(a, b v1.ClientCommonConfig) bool {
++	a.AdminInterval = b.AdminInterval
++	a.AdminConflictPolicy = b.AdminConflictPolicy
++	a.AdminConfirmSeconds = b.AdminConfirmSeconds
++	return !reflect.DeepEqual(a, b)
++}
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index 1b42981..a5f2be7 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -53,6 +53,7 @@ func (s *Service) reportState(registered bool, r admin.Report, states []admin.St
+ 		return
+ 	}
+ 	state := admin.LocalStatus{Online: true, Registered: registered, Mode: s.common.AdminMode, Applied: r.Applied, ClientID: s.common.ClientID, Server: fmt.Sprintf("%s:%d", s.common.ServerAddr, s.common.ServerPort)}
++	state.Label = r.Label
+ 	for _, entry := range states {
+ 		if entry.Phase == "running" {
+ 			state.Proxies++
+diff --git a/pkg/admin/local_status.go b/pkg/admin/local_status.go
+index cd92fe2..a56d638 100644
+--- a/pkg/admin/local_status.go
++++ b/pkg/admin/local_status.go
+@@ -11,6 +11,7 @@ import (
+ 
+ // Write the local procd status to tmpfs, never the persistent config directory.
+ type LocalStatus struct {
++	Label      string   `json:"label,omitempty"`
+ 	Online     bool     `json:"online"`
+ 	Registered bool     `json:"registered"`
+ 	Applied    uint64   `json:"applied"`
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index f05d8df..f38d9ce 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -16,6 +16,7 @@ type Config struct {
+ 	Interval int               `json:"interval"`
+ }
+ type Command struct {
++	Label      string
+ 	Accepted   bool
+ 	BaseDigest string
+ 	Paused     map[string]bool
+@@ -45,6 +46,9 @@ type Stats struct {
+ 	Addresses                                   []string
+ }
+ type Report struct {
++	Label                      string    `json:"-"`
++	RunningDigest              string    `json:",omitempty"`
++	Trial                      uint64    `json:",omitempty"`
+ 	Local                      *Config   `json:",omitempty"`
+ 	Digest                     string    `json:",omitempty"`
+ 	Platform                   *Platform `json:",omitempty"`
+diff --git a/pkg/admin/settings.go b/pkg/admin/settings.go
+index 53c24c8..7c27a17 100644
+--- a/pkg/admin/settings.go
++++ b/pkg/admin/settings.go
+@@ -8,19 +8,22 @@ import (
+ 	"strings"
+ )
+ 
+-// Only runtime options. Paths, local privileges, trust anchors, client identity,
+-// authentication material and listeners cannot be replaced by a remote peer.
++// The client enforces its file and capability grants before staging options.
+ type Settings struct {
+-	Address    string   `json:"serverAddr"`
+-	Port       int      `json:"serverPort"`
+-	DNS        string   `json:"dnsServer,omitempty"`
+-	STUN       string   `json:"natHoleStunServer,omitempty"`
+-	LowPower   bool     `json:"adminLowPower"`
+-	Credential string   `json:"adminCredential,omitempty"`
+-	Level      string   `json:"logLevel"`
+-	Start      []string `json:"start,omitempty"`
+-	UDP        int64    `json:"udpPacketSize"`
+-	Transport  Link     `json:"transport"`
++	ClientID   string         `json:"clientID,omitempty"`
++	User       string         `json:"user,omitempty"`
++	Policy     string         `json:"adminConflictPolicy,omitempty"`
++	Options    map[string]any `json:"options,omitempty"`
++	Address    string         `json:"serverAddr"`
++	Port       int            `json:"serverPort"`
++	DNS        string         `json:"dnsServer,omitempty"`
++	STUN       string         `json:"natHoleStunServer,omitempty"`
++	LowPower   bool           `json:"adminLowPower"`
++	Credential string         `json:"adminCredential,omitempty"`
++	Level      string         `json:"logLevel"`
++	Start      []string       `json:"start,omitempty"`
++	UDP        int64          `json:"udpPacketSize"`
++	Transport  Link           `json:"transport"`
+ }
+ type Link struct {
+ 	Protocol  string `json:"protocol"`
+@@ -35,6 +38,9 @@ type Link struct {
+ }
+ 
+ func (c *Settings) Validate() error {
++	if !slices.Contains([]string{"", "manual", "local", "server"}, c.Policy) || len(c.ClientID) > 128 || len(c.User) > 128 || strings.ContainsAny(c.ClientID+c.User, "\x00\r\n") {
++		return errors.New("invalid identity or conflict policy")
++	}
+ 	l := c.Transport
+ 	if c.Address == "" || strings.ContainsAny(c.Address, " /\t\n") || c.Port < 1 || c.Port > 65535 || len(c.Address) > 255 || c.UDP < 1 || c.UDP > 65535 {
+ 		return errors.New("invalid endpoint or packet size")
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index 5e2a874..aefd70a 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -32,6 +32,7 @@ type ClientConfig struct {
+ }
+ 
+ type ClientCommonConfig struct {
++	AdminConflictPolicy string            `json:"adminConflictPolicy,omitempty"`
+ 	AdminServerPin      string            `json:"adminServerPin,omitempty"`
+ 	AdminPluginPaths    []string          `json:"adminPluginPaths,omitempty"`
+ 	AdminKeyFile        string            `json:"adminKeyFile,omitempty"`
+@@ -98,6 +99,11 @@ type ClientCommonConfig struct {
+ }
+ 
+ func (c *ClientCommonConfig) Complete() error {
++	switch c.AdminConflictPolicy {
++	case "", "server", "manual", "local":
++	default:
++		return fmt.Errorf("invalid adminConflictPolicy")
++	}
+ 	switch c.AdminMode {
+ 	case "local":
+ 		c.AdminDisabled = true
+@@ -113,7 +119,7 @@ func (c *ClientCommonConfig) Complete() error {
+ 		c.Auth.Token = token
+ 	}
+ 	if c.AdminMode == "full" && (len(c.IncludeConfigFiles) > 0 || c.Store.IsEnabled()) {
+-		return fmt.Errorf("full mode requires standalone TOML without includes or store")
++		return fmt.Errorf("full mode requires a standalone document without includes or store")
+ 	}
+ 	c.ServerAddr = util.EmptyOr(c.ServerAddr, "0.0.0.0")
+ 	c.ServerPort = util.EmptyOr(c.ServerPort, 7000)
+diff --git a/server/admin.go b/server/admin.go
+index f280e44..cae1235 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -23,6 +23,7 @@ import (
+ 
+ type adminReport = admin.Report
+ type deviceInfo struct {
++	Synced                                                              uint64
+ 	Platform                                                            *admin.Platform
+ 	Digest                                                              string
+ 	Drift                                                               bool
+@@ -33,6 +34,8 @@ type deviceInfo struct {
+ 	Interval                                                            int
+ }
+ type record struct {
++	Origin      *loginBinding
++	Bindings    []string
+ 	Draft       *admin.Config
+ 	Local       *admin.Config
+ 	BaseDigest  string
+@@ -43,6 +46,7 @@ type record struct {
+ 	Previous    *admin.Config
+ }
+ type runtimeInfo struct {
++	RunningDigest      string
+ 	RTT                float64
+ 	Cursor             uint64
+ 	Online             bool
+@@ -110,7 +114,7 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 		buf, err := os.ReadFile(filepath.Join(h.dir, f.Name()))
+ 		var v record
+ 		id := strings.TrimSuffix(f.Name(), ".device.json")
+-		if err != nil || json.Unmarshal(buf, &v) != nil || v.Info.ID != id || identity(v.Info.User, v.Info.ClientID) != id || v.Fingerprint == "" {
++		if err != nil || json.Unmarshal(buf, &v) != nil || v.Info.ID != id || v.originalID() != id || v.Fingerprint == "" {
+ 			h.quarantined[id] = true
+ 			continue
+ 		}
+@@ -169,12 +173,12 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 		return nil, errors.New("invalid device credential")
+ 	}
+ 	l := c.sessionCtx.LoginMsg
+-	tuple, _ := json.Marshal([2]string{l.User, l.ClientID})
+-	id := fmt.Sprintf("%x", sha256.Sum256(tuple))
++	loginID := identity(l.User, l.ClientID)
+ 	fp := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 	now := time.Now().Unix()
++	id := h.resolve(loginID)
+ 	if h.quarantined[id] {
+ 		return nil, errors.New("device record requires repair")
+ 	}
+@@ -190,6 +194,15 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 	}
+ 	v := d.disk
+ 	i := &v.Info
++	if v.Origin == nil {
++		v.Origin = &loginBinding{i.User, i.ClientID}
++		if i.ClientID == "" {
++			v.Origin = &loginBinding{l.User, l.ClientID}
++		}
++	}
++	if prev := identity(i.User, i.ClientID); i.ClientID != "" && prev != loginID && !slices.Contains(v.Bindings, prev) {
++		v.Bindings = append([]string{prev}, v.Bindings[:min(29, len(v.Bindings))]...)
++	}
+ 	i.ClientID, i.User, i.Host, i.OS, i.Arch = l.ClientID, l.User, l.Hostname, l.Os, l.Arch
+ 	i.Wire, i.Version, i.Connected = c.sessionCtx.WireProtocol, l.Version, now
+ 	i.IP = c.sessionCtx.Conn.RemoteAddr().String()
+@@ -263,21 +276,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 				if r.Platform != nil {
+ 					v.Info.Platform = r.Platform
+ 				}
+-				if r.Local != nil && r.Local.Common != nil && validID(r.Digest) {
+-					if _, _, err := r.Local.Decode(); err == nil {
+-						v.Local = r.Local
+-						v.Info.Digest = r.Digest
+-						if v.Info.Revision == 0 {
+-							v.Config = *r.Local
+-							v.BaseDigest = r.Digest
+-							v.Info.Interval = r.Local.Interval
+-						}
+-						if r.Applied == v.Info.Revision && r.Applied != 0 {
+-							v.BaseDigest = r.Digest
+-						}
+-						v.Info.Drift = v.BaseDigest != r.Digest
+-					}
+-				}
++				h.snapshot(&v, r)
+ 				if h.store(v) == nil {
+ 					d.disk = v
+ 				}
+@@ -304,6 +303,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 				d.signal()
+ 			}
+ 			d.live.Attempt, d.live.Applied, d.live.Error = r.Attempt, r.Applied, r.Error
++			d.live.RunningDigest = r.RunningDigest
+ 			if r.Stats != nil {
+ 				d.live.Stats = r.Stats
+ 			}
+@@ -312,6 +312,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 			}
+ 		}
+ 		var cmd admin.Command
++		cmd.Label = d.disk.Info.Label
+ 		cmd.Accepted = r.Sequence == 1
+ 		low := d.live.Stats != nil && d.live.Stats.LowPower
+ 		if (!low && time.Since(d.viewed) < 12*time.Second && time.Since(poll) >= 5*time.Second) || time.Since(poll) >= time.Minute {
+@@ -396,5 +397,5 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	change.ID = id
+-	h.applyBatch(w, []editRequest{change}, false, true)
++	h.applyBatch(w, []editRequest{change}, false, true, actor(r).Role == "admin")
+ }
+diff --git a/server/admin_binding.go b/server/admin_binding.go
+new file mode 100644
+index 0000000..e3911a0
+--- /dev/null
++++ b/server/admin_binding.go
+@@ -0,0 +1,96 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"reflect"
++	"slices"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++type loginBinding struct{ User, ClientID string }
++
++func (v record) originalID() string {
++	if v.Origin != nil {
++		return identity(v.Origin.User, v.Origin.ClientID)
++	}
++	return identity(v.Info.User, v.Info.ClientID)
++}
++func (v record) targetID() string {
++	if p := v.Config.Common; p != nil && p.ClientID != "" {
++		return identity(p.User, p.ClientID)
++	}
++	return identity(v.Info.User, v.Info.ClientID)
++}
++
++// Resolve both sides of a pending migration. Key verification in register
++// is still mandatory. The initial tuple stays reserved for disaster recovery.
++func (h *adminHub) resolve(id string) string {
++	if h.items[id] != nil || h.quarantined[id] {
++		return id
++	}
++	for key, d := range h.items {
++		i := d.disk.Info
++		if identity(i.User, i.ClientID) == id || d.disk.targetID() == id || slices.Contains(d.disk.Bindings, id) {
++			return key
++		}
++	}
++	return id
++}
++func (v *record) remember() {
++	i := v.Info
++	v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, v.Config}}, v.History[:min(29, len(v.History))]...)
++	prev := v.Config
++	v.Previous = &prev
++}
++func (h *adminHub) snapshot(v *record, r admin.Report) {
++	if r.Local == nil || r.Local.Common == nil || !validID(r.Digest) {
++		return
++	}
++	if _, _, e := r.Local.Decode(); e != nil {
++		return
++	}
++	i := &v.Info
++	v.Local = r.Local
++	i.Digest = r.Digest
++	if v.Config.Common == nil && i.Revision == 0 {
++		v.Config = *r.Local
++		v.BaseDigest = r.Digest
++		i.Interval = r.Local.Interval
++	}
++	if r.Applied == i.Revision && r.Applied != 0 && r.RunningDigest == r.Digest && r.Error == "" && i.Synced != r.Applied {
++		v.BaseDigest = r.Digest
++		i.Synced = r.Applied
++	}
++	i.Drift = v.BaseDigest != r.Digest
++	if !i.Drift || r.Trial != 0 || v.Config.Common == nil || r.RunningDigest == "" || r.Error != "" {
++		return
++	}
++	// A reconnect between committing a file and acknowledging the revision
++	// must not generate a second revision if it already matches.
++	if reflect.DeepEqual(r.Local, &v.Config) && i.Synced != i.Revision {
++		v.BaseDigest = r.Digest
++		i.Drift = false
++		return
++	}
++	policy := v.Config.Common.Policy
++	if policy == "manual" {
++		return
++	}
++	if policy == "local" {
++		candidate := *v
++		candidate.Config = *r.Local
++		if candidate.targetID() != identity(i.User, i.ClientID) || !h.available(candidate, h.rules) {
++			return
++		}
++		v.remember()
++		v.Config = *r.Local
++		i.Interval = r.Local.Interval
++	} else {
++		// Keep the divergent snapshot as well as the actual on-device backup.
++		v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, *r.Local}}, v.History[:min(29, len(v.History))]...)
++	}
++	v.BaseDigest = r.Digest
++	i.Revision++
++}
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 6d62fac..beeecc0 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -148,14 +148,15 @@ func (h *adminHub) collect() {
+ 		if h.Usage[id] == nil {
+ 			h.Usage[id] = map[string]usage{}
+ 		}
+-		for name, v := range counts[id] {
++		current := identity(d.disk.Info.User, d.disk.Info.ClientID)
++		for name, v := range counts[current] {
+ 			prev := h.previous[id][name]
+ 			u := h.Usage[id][name]
+ 			u.In += delta(v.In, prev.In)
+ 			u.Out += delta(v.Out, prev.Out)
+ 			h.Usage[id][name] = u
+ 		}
+-		h.previous[id] = counts[id]
++		h.previous[id] = counts[current]
+ 		h.enforce(id, d)
+ 		l := d.live
+ 		bad := false
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+index 40c1eff..30d2dad 100644
+--- a/server/admin_policy.go
++++ b/server/admin_policy.go
+@@ -167,7 +167,7 @@ func (h *adminHub) allowedProxy(c *Control, p *msg.NewProxy) bool {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 	l := c.sessionCtx.LoginMsg
+-	id := identity(l.User, l.ClientID)
++	id := h.resolve(identity(l.User, l.ClientID))
+ 	if d := h.items[id]; d == nil || d.owner != c {
+ 		id = ""
+ 	}
+diff --git a/server/admin_self.go b/server/admin_self.go
+index 87878dc..132b8a1 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -209,7 +209,7 @@ func (f *ServerFile) validate(data []byte, format string, old *v1.ServerConfig)
+ 		return nil, errors.New("dashboard and authentication must remain enabled")
+ 	}
+ 	if c.AdminStore != old.AdminStore || c.WebServer.AssetsDir != old.WebServer.AssetsDir || !reflect.DeepEqual(c.Auth.TokenSource, old.Auth.TokenSource) ||
+-		c.Log.To != old.Log.To && c.Log.To != "console" || !f.allowedPath(old.Custom404Page, c.Custom404Page) ||
++		c.Log.To != old.Log.To && c.Log.To != "console" || c.Custom404Page != "" && old.Custom404Page != c.Custom404Page ||
+ 		!f.allowedPath(old.SSHTunnelGateway.PrivateKeyFile, c.SSHTunnelGateway.PrivateKeyFile) ||
+ 		!f.allowedPath(old.SSHTunnelGateway.AuthorizedKeysFile, c.SSHTunnelGateway.AuthorizedKeysFile) ||
+ 		c.SSHTunnelGateway.AutoGenPrivateKeyPath != old.SSHTunnelGateway.AutoGenPrivateKeyPath {
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 1163c05..9ac3023 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -9,8 +9,8 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
++	"reflect"
+ 	"strings"
+-	"time"
+ 
+ 	"github.com/fatedier/frp/pkg/admin"
+ 	v1 "github.com/fatedier/frp/pkg/config/v1"
+@@ -88,7 +88,7 @@ func (d *device) install(v record) {
+ 	default:
+ 	}
+ }
+-func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, preview, single bool) {
++func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, preview, single, privileged bool) {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 	if len(edits) == 0 || len(edits) > 128 {
+@@ -97,6 +97,7 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 	}
+ 	staged := []record{}
+ 	seen := map[string]bool{}
++	targets := map[string]bool{}
+ 	for _, q := range edits {
+ 		d := h.items[q.ID]
+ 		if d == nil {
+@@ -144,6 +145,18 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 				fail(w, 422, "missing runtime settings")
+ 				return
+ 			}
++			if q.Config.Common.ClientID == "" && v.Config.Common != nil {
++				common := *q.Config.Common
++				common.ClientID, common.User = i.ClientID, i.User
++				if common.Options == nil {
++					common.Options = v.Config.Common.Options
++				}
++				q.Config.Common = &common
++			}
++			if !privileged && !reflect.DeepEqual(q.Config.Common, v.Config.Common) {
++				fail(w, 403, "administrator required for client settings")
++				return
++			}
+ 			v.BaseDigest = i.Digest
+ 		} else if q.Config.Common != nil {
+ 			fail(w, 422, "full mode required")
+@@ -157,10 +170,17 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			fail(w, 413, "configuration too large")
+ 			return
+ 		}
+-		v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, v.Config}}, v.History[:min(29, len(v.History))]...)
+-		prev := v.Config
+-		v.Previous = &prev
++		v.remember()
+ 		v.Config = *q.Config
++		if v.Config.Common != nil {
++			key := v.targetID()
++			owner := h.resolve(key)
++			if h.quarantined[key] || targets[key] || owner != i.ID && h.items[owner] != nil {
++				fail(w, 409, "client identity already reserved")
++				return
++			}
++			targets[key] = true
++		}
+ 		i.Revision++
+ 		i.Interval = v.Config.Interval
+ 		i.Label, i.Group, i.Tags = q.Label, q.Group, q.Tags
+@@ -342,7 +362,7 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	case "preview", "apply":
+ 		var edits []editRequest
+ 		if parseBody(w, r, &edits, 16<<20) {
+-			h.applyBatch(w, edits, q.Get("op") == "preview", false)
++			h.applyBatch(w, edits, q.Get("op") == "preview", false, actor(r).Role == "admin")
+ 		}
+ 	default:
+ 		fail(w, 404, "unknown operation")

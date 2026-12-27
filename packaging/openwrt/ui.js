@@ -62,7 +62,7 @@ function panel(role,initial){
    [t('运行时间','Uptime'),d.uptime!=null?Math.floor(d.uptime/60)+' min':'—'],
    [t('映射','Proxies'),d.proxies],
    [t('连接','Connection'),d.online==null?'—':d.online?t('已连接','Connected'):t('未连接','Disconnected')],
-   [t('设备','Device'),d.clientID],
+   [t('设备','Device'),d.label ? d.label+' · '+d.clientID : d.clientID],
    [t('服务器','Server'),d.server],
    [t('管理状态','Management'),d.registered?t('已注册','Registered'):d.mode],
    [t('已应用','Applied'),d.applied==null?'—':'v'+d.applied],

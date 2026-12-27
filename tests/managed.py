@@ -517,6 +517,7 @@ def full_management():
     path=Path("router.toml")
     path.write_text("""clientID = "router"
 adminMode = "full"
+adminConflictPolicy = "manual"
 adminConfirmSeconds = 12
 adminDestinations = ["127.0.0.1:17029"]
 adminTokens.next = "integration"
@@ -616,6 +617,37 @@ auth.token = "integration"
         connect(name, "tcp" if name=="legacy" else name, 17621 if name=="legacy" else 17620, pin)
     wait(lambda: len([d for d in call("/admin/devices") if d["Online"] and d["Digest"]]) == 4)
     print("OK: persistent control certificate, incorrect pin rejected, HTTP/TCP/WS/WSS share a port, legacy port and automatic IDs")
+    tcp_id=Path("tcp.toml.id").read_text()
+    device=next(d for d in call("/admin/devices") if d["ClientID"]==tcp_id)
+    url="/admin/devices?id="+device["ID"]
+    def details():
+        return call(url+"&config=1")[0]
+    def configure(cfg,status=200):
+        d=details()
+        return call(url,dict(Revision=d["Revision"],Config=cfg,Label="家庭路由"),"PUT",status)
+    cfg=details()["Config"]
+    assert "integration" not in json.dumps(cfg)
+    cfg["common"]["clientID"]=Path("legacy.toml.id").read_text()
+    configure(cfg,409)
+    cfg["common"].update(clientID="new-id",user="lab")
+    cfg["common"]["options"]["metadatas"]={"site":"east"}
+    rev=configure(cfg)["Revision"]
+    wait(lambda: details()["Applied"]==rev and details()["ClientID"]=="new-id")
+    assert details()["Label"]=="家庭路由" and "east" in Path("tcp.toml").read_text()
+    assert len(call("/admin/devices"))==4
+    with Path("tcp.toml").open("a") as f:
+        f.write("\n# external server-first\n")
+    wait(lambda: details()["Applied"]>rev and not details()["Drift"])
+    assert "external server-first" in Path("tcp.toml.1").read_text()
+    cfg=details()["Config"]
+    cfg["common"]["adminConflictPolicy"]="local"
+    rev=configure(cfg)["Revision"]
+    wait(lambda: details()["Applied"]==rev)
+    path=Path("tcp.toml")
+    path.write_text(path.read_text().replace("poolCount = 1","poolCount = 3"))
+    wait(lambda: details()["Applied"]>rev and details()["Stats"]["Pool"]==3)
+    assert details()["RunningDigest"]==details()["Digest"]
+    print("OK: identity migration, collision rejection, server-first backup and local-first live drift")
     endpoint = "/admin/server"
     initial = call(endpoint)
     assert "integration" not in initial["text"] and "integration" not in json.dumps(initial["fields"])
@@ -646,6 +678,7 @@ auth.token = "integration"
         restored=wait(refreshed)
         assert restored["digest"]==doc["digest"] and not restored["deadline"]
     print("OK: server admin-only configuration, secret masking, generation confirmation, port conflict rollback")
+    assert details()["ClientID"]=="new-id" and details()["Label"]=="家庭路由"
 
 
 with tempfile.TemporaryDirectory() as root:
