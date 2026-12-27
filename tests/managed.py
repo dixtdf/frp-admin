@@ -616,6 +616,36 @@ auth.token = "integration"
         connect(name, "tcp" if name=="legacy" else name, 17621 if name=="legacy" else 17620, pin)
     wait(lambda: len([d for d in call("/admin/devices") if d["Online"] and d["Digest"]]) == 4)
     print("OK: persistent control certificate, incorrect pin rejected, HTTP/TCP/WS/WSS share a port, legacy port and automatic IDs")
+    endpoint = "/admin/server"
+    initial = call(endpoint)
+    assert "integration" not in initial["text"] and "integration" not in json.dumps(initial["fields"])
+    def update(doc, **change):
+        return dict(Action="apply", Digest=doc["digest"], Format="json", Text=json.dumps({**doc["fields"], **change}))
+    call(endpoint, update(initial, unknown=True),status=422)
+    call(endpoint, update(initial, custom404Page="/etc/passwd"),status=422)
+    call(endpoint, {**update(initial),"Digest":"stale"},status=409)
+    def refreshed():
+        try:
+            call("/admin/session", {"user":"demo","password":"integration-only"})
+            return call(endpoint)
+        except (AssertionError, OSError, http.client.HTTPException):
+            return None
+    change = update(initial,maxPortsPerClient=42)
+    assert call(endpoint, {**change,"Action":"preview"})["timeout"]==60
+    trial=call(endpoint,change)
+    time.sleep(1)
+    doc=wait(refreshed)
+    assert doc["deadline"] and doc["active"]==trial["digest"] and doc["fields"]["maxPortsPerClient"]==42
+    call(endpoint,dict(Action="confirm",Digest=doc["digest"]))
+    assert not call(endpoint)["deadline"]
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1",0))
+        busy.listen()
+        call(endpoint,update(doc,adminLegacyPort=busy.getsockname()[1]))
+        time.sleep(1)
+        restored=wait(refreshed)
+        assert restored["digest"]==doc["digest"] and not restored["deadline"]
+    print("OK: server admin-only configuration, secret masking, generation confirmation, port conflict rollback")
 
 
 with tempfile.TemporaryDirectory() as root:

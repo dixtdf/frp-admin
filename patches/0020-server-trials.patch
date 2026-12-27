@@ -1,0 +1,715 @@
+diff --git a/client/service.go b/client/service.go
+index b2fc85a..76a84db 100644
+--- a/client/service.go
++++ b/client/service.go
+@@ -371,6 +371,7 @@ func (svr *Service) keepControllerWorking() {
+ 
+ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginExit bool) {
+ 	xl := xlog.FromContextSafe(svr.ctx)
++	failures := 0
+ 
+ 	loginFunc := func() (bool, error) {
+ 		xl.Infof("try to connect to server...")
+@@ -385,6 +386,11 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
+ 		sessionCtx, err := dialer.Dial(svr.runID)
+ 		if err != nil {
+ 			svr.localState(false, "login failed")
++			failures++
++			if failures >= 5 && svr.common.AdminMode == "full" && trial(svr.configFilePath).Version != 0 {
++				svr.cancel(ErrAdminReload)
++				return false, err
++			}
+ 			xl.Warnf("connect to server error: %v", err)
+ 			if firstLoginExit {
+ 				svr.cancel(cancelErr{Err: err})
+diff --git a/cmd/frps/root.go b/cmd/frps/root.go
+index e6ab008..99b956d 100644
+--- a/cmd/frps/root.go
++++ b/cmd/frps/root.go
+@@ -93,7 +93,7 @@ var rootCmd = &cobra.Command{
+ 			os.Exit(1)
+ 		}
+ 
+-		if err := runServer(svrCfg); err != nil {
++		if err := runGenerations(svrCfg, unsafeFeatures); err != nil {
+ 			fmt.Println(err)
+ 			os.Exit(1)
+ 		}
+@@ -108,7 +108,48 @@ func Execute() {
+ 	}
+ }
+ 
+-func runServer(cfg *v1.ServerConfig) (err error) {
++func runGenerations(cfg *v1.ServerConfig, features *security.UnsafeFeatures) error {
++	file := server.NewServerFile(cfgFile, features)
++	for {
++		recovered, err := file.Prepare(false)
++		if err != nil {
++			return err
++		}
++		if recovered {
++			cfg, _, err = config.LoadServerConfig(cfgFile, true)
++			if err != nil {
++				return err
++			}
++		}
++		err = runServerFile(cfg, file)
++		if err != nil {
++			if restored, rollbackErr := file.Prepare(true); rollbackErr != nil {
++				return rollbackErr
++			} else if !restored {
++				return err
++			}
++		} else if !file.Reload() {
++			return nil
++		}
++		cfg, _, err = config.LoadServerConfig(cfgFile, true)
++		if err != nil {
++			if restored, rollbackErr := file.Prepare(true); rollbackErr != nil || !restored {
++				return err
++			}
++			cfg, _, err = config.LoadServerConfig(cfgFile, true)
++			if err != nil {
++				return err
++			}
++		}
++		file = server.NewServerFile(cfgFile, features)
++	}
++}
++
++func runServer(cfg *v1.ServerConfig) error {
++	return runServerFile(cfg, server.NewServerFile("", nil))
++}
++
++func runServerFile(cfg *v1.ServerConfig, file *server.ServerFile) (err error) {
+ 	log.InitLogger(cfg.Log.To, cfg.Log.Level, int(cfg.Log.MaxDays), cfg.Log.DisablePrintColor)
+ 
+ 	if cfgFile != "" {
+@@ -121,6 +162,7 @@ func runServer(cfg *v1.ServerConfig) (err error) {
+ 	if err != nil {
+ 		return err
+ 	}
++	svr.AttachServerFile(file)
+ 	log.Infof("frps started successfully")
+ 	svr.Run(context.Background())
+ 	return
+diff --git a/pkg/config/v1/admin_schema.go b/pkg/config/v1/admin_schema.go
+index 38cb926..c40ad32 100644
+--- a/pkg/config/v1/admin_schema.go
++++ b/pkg/config/v1/admin_schema.go
+@@ -61,5 +61,7 @@ func AdminSchema() map[string]any {
+ 	for k, t := range visitorPluginOptionsTypeMap {
+ 		out["visitors/plugin/"+k] = describe(t)
+ 	}
++	out["frps"] = describe(reflect.TypeOf(ServerConfig{}))
++	out["frpc"] = describe(reflect.TypeOf(ClientCommonConfig{}))
+ 	return out
+ }
+diff --git a/server/admin_self.go b/server/admin_self.go
+new file mode 100644
+index 0000000..87878dc
+--- /dev/null
++++ b/server/admin_self.go
+@@ -0,0 +1,394 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	"github.com/fatedier/frp/pkg/config"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/config/v1/validation"
++	"github.com/fatedier/frp/pkg/policy/security"
++	"github.com/pelletier/go-toml/v2"
++	"go.yaml.in/yaml/v3"
++)
++
++type ServerFile struct {
++	path     string
++	features *security.UnsafeFeatures
++	mu       sync.Mutex
++	restart  atomic.Bool
++	active   string
++}
++type serverChange struct {
++	Before, After, Backup string
++	Deadline              int64
++	Started               bool
++}
++
++func fileHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
++func NewServerFile(path string, features *security.UnsafeFeatures) *ServerFile {
++	return &ServerFile{path: path, features: features}
++}
++func (f *ServerFile) journal() string { return f.path + ".admin-pending" }
++func (f *ServerFile) history() string { return f.path + ".admin-history" }
++func (f *ServerFile) writeTrial(t serverChange) error {
++	data, _ := json.Marshal(t)
++	return admin.Replace(f.journal(), data)
++}
++func (f *ServerFile) readTrial() (serverChange, error) {
++	var t serverChange
++	b, e := os.ReadFile(f.journal())
++	if os.IsNotExist(e) {
++		return t, nil
++	}
++	if e != nil || json.Unmarshal(b, &t) != nil || !validID(t.Before) || !validID(t.After) || !validBackup(t.Backup) {
++		return t, errors.New("invalid server trial record")
++	}
++	return t, nil
++}
++func validBackup(s string) bool {
++	return len(s) == 19 && strings.Trim(s, "0123456789") == ""
++}
++func (f *ServerFile) recover(t serverChange) error {
++	b, e := os.ReadFile(f.path)
++	if e != nil || fileHash(b) != t.After && fileHash(b) != t.Before {
++		return errors.New("server configuration changed outside the trial")
++	}
++	old, e := os.ReadFile(filepath.Join(f.history(), t.Backup))
++	if e != nil || fileHash(old) != t.Before {
++		return errors.New("invalid server backup")
++	}
++	if e = admin.Replace(f.path, old); e != nil {
++		return e
++	}
++	return os.Remove(f.journal())
++}
++
++// Prepare is called before parsing a new generation, including after a crash.
++func (f *ServerFile) Prepare(failed bool) (bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.path == "" {
++		return false, nil
++	}
++	t, e := f.readTrial()
++	if e != nil || t.Before == "" {
++		return false, e
++	}
++	if failed || t.Started || time.Now().Unix() >= t.Deadline {
++		return true, f.recover(t)
++	}
++	t.Started = true
++	return false, f.writeTrial(t)
++}
++func (f *ServerFile) Reload() bool { return f.restart.Load() }
++func (s *Service) AttachServerFile(f *ServerFile) {
++	if f.path == "" {
++		return
++	}
++	b, e := os.ReadFile(f.path)
++	if e != nil {
++		return
++	}
++	f.active = fileHash(b)
++	s.self = f
++	t, e := f.readTrial()
++	if e == nil && t.Started && t.After == f.active {
++		time.AfterFunc(time.Until(time.Unix(t.Deadline, 0)), func() {
++			f.mu.Lock()
++			defer f.mu.Unlock()
++			if current, e := f.readTrial(); e == nil && current == t && f.recover(t) == nil {
++				f.restart.Store(true)
++				go s.Close()
++			}
++		})
++	}
++}
++func serverMap(data []byte, format string) (map[string]any, error) {
++	var obj map[string]any
++	var e error
++	if len(data) > 512<<10 || bytes.Contains(data, []byte("{{")) {
++		return nil, errors.New("unsupported template or size")
++	}
++	switch format {
++	case "toml":
++		e = toml.Unmarshal(data, &obj)
++	case "json":
++		e = json.Unmarshal(data, &obj)
++	case "yaml", "yml":
++		e = yaml.Unmarshal(data, &obj)
++	default:
++		return nil, errors.New("unsupported file format")
++	}
++	if e != nil || obj == nil {
++		return nil, errors.New("parse error")
++	}
++	return obj, nil
++}
++func serverEncode(obj map[string]any, format string) ([]byte, error) {
++	switch format {
++	case "toml":
++		return toml.Marshal(obj)
++	case "yaml", "yml":
++		return yaml.Marshal(obj)
++	case "json":
++		return json.MarshalIndent(obj, "", "  ")
++	}
++	return nil, errors.New("unknown format")
++}
++
++const keepSecret = "__FRP_KEEP_SECRET__"
++
++func serverMask(m, old map[string]any, restore bool) error {
++	for k, v := range m {
++		key := strings.ToLower(k)
++		if key == "password" || key == "token" || key == "adminoidcsecret" || key == "adminwebhook" || key == "clientsecret" {
++			if restore {
++				if v == keepSecret {
++					if old[k] == nil {
++						return errors.New("missing secret")
++					}
++					m[k] = old[k]
++				}
++			} else if v != "" {
++				m[k] = keepSecret
++			}
++			continue
++		}
++		if child, ok := v.(map[string]any); ok {
++			was, _ := old[k].(map[string]any)
++			if e := serverMask(child, was, restore); e != nil {
++				return e
++			}
++		}
++	}
++	return nil
++}
++func (f *ServerFile) allowedPath(old, next string) bool {
++	if next == old || next == "" {
++		return true
++	}
++	root, e := filepath.Abs(filepath.Join(filepath.Dir(f.path), "certs"))
++	if e != nil {
++		return false
++	}
++	path, e := filepath.Abs(next)
++	if e != nil || filepath.Dir(path) != root {
++		return false
++	}
++	info, e := os.Lstat(path)
++	if e != nil || !info.Mode().IsRegular() {
++		return false
++	}
++	resolved, e := filepath.EvalSymlinks(root)
++	return e == nil && root == resolved
++}
++func (f *ServerFile) validate(data []byte, format string, old *v1.ServerConfig) (*v1.ServerConfig, error) {
++	var c v1.ServerConfig
++	if bytes.Contains(data, []byte("{{")) || config.LoadConfigure(data, &c, true, format) != nil || c.Complete() != nil {
++		return nil, errors.New("invalid server fields")
++	}
++	if _, err := validation.NewConfigValidator(f.features).ValidateServerConfig(&c); err != nil {
++		return nil, errors.New("invalid server settings")
++	}
++	if c.WebServer.Port == 0 || c.WebServer.User == "" || c.WebServer.Password == "" || (c.Auth.Token == "" && c.Auth.TokenSource == nil && c.Auth.Method != "oidc") {
++		return nil, errors.New("dashboard and authentication must remain enabled")
++	}
++	if c.AdminStore != old.AdminStore || c.WebServer.AssetsDir != old.WebServer.AssetsDir || !reflect.DeepEqual(c.Auth.TokenSource, old.Auth.TokenSource) ||
++		c.Log.To != old.Log.To && c.Log.To != "console" || !f.allowedPath(old.Custom404Page, c.Custom404Page) ||
++		!f.allowedPath(old.SSHTunnelGateway.PrivateKeyFile, c.SSHTunnelGateway.PrivateKeyFile) ||
++		!f.allowedPath(old.SSHTunnelGateway.AuthorizedKeysFile, c.SSHTunnelGateway.AuthorizedKeysFile) ||
++		c.SSHTunnelGateway.AutoGenPrivateKeyPath != old.SSHTunnelGateway.AutoGenPrivateKeyPath {
++		return nil, errors.New("file location requires local provisioning")
++	}
++	allowedTLS := func(a, b *v1.TLSConfig) bool {
++		if b == nil {
++			return true
++		}
++		if a == nil {
++			a = &v1.TLSConfig{}
++		}
++		return (b.CertFile == "") == (b.KeyFile == "") && f.allowedPath(a.CertFile, b.CertFile) && f.allowedPath(a.KeyFile, b.KeyFile) && f.allowedPath(a.TrustedCaFile, b.TrustedCaFile)
++	}
++	if !allowedTLS(&old.Transport.TLS.TLSConfig, &c.Transport.TLS.TLSConfig) || !allowedTLS(old.WebServer.TLS, c.WebServer.TLS) {
++		return nil, errors.New("invalid certificate paths")
++	}
++	return &c, nil
++}
++func (f *ServerFile) backups() []string {
++	list := []string{}
++	entries, _ := os.ReadDir(f.history())
++	for _, item := range entries {
++		if item.Type().IsRegular() && validBackup(item.Name()) {
++			list = append(list, item.Name())
++		}
++	}
++	slices.Reverse(list)
++	return list
++}
++func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
++	f := s.self
++	if f == nil || actor(r).Role != "admin" {
++		fail(w, 403, "file management unavailable")
++		return
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	data, e := os.ReadFile(f.path)
++	format := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.path)), ".")
++	if e != nil {
++		fail(w, 503, "cannot open server configuration")
++		return
++	}
++	current, e := serverMap(data, format)
++	if e != nil {
++		fail(w, 422, "standalone TOML, YAML or JSON required")
++		return
++	}
++	t, e := f.readTrial()
++	if e != nil {
++		fail(w, 500, "invalid recovery journal")
++		return
++	}
++	digest := fileHash(data)
++	if r.Method == "GET" {
++		if id := r.URL.Query().Get("backup"); id != "" {
++			if !slices.Contains(f.backups(), id) {
++				fail(w, 404, "unknown backup")
++				return
++			}
++			b, e := os.ReadFile(filepath.Join(f.history(), id))
++			if e != nil {
++				fail(w, 500, "backup unavailable")
++				return
++			}
++			current, e = serverMap(b, format)
++			if e != nil {
++				fail(w, 422, "invalid backup")
++				return
++			}
++		}
++		_ = serverMask(current, nil, false)
++		safe, _ := serverEncode(current, format)
++		reply(w, 200, map[string]any{"digest": digest, "active": f.active, "format": format, "text": string(safe), "fields": current, "history": f.backups(), "deadline": t.Deadline, "schema": v1.AdminSchema()["frps"], "pin": s.admin.serverPin})
++		return
++	}
++	var q struct{ Digest, Action, Format, Text, Backup string }
++	if !parseBody(w, r, &q, 1<<20) {
++		return
++	}
++	if digest != q.Digest || f.restart.Load() {
++		fail(w, 409, "configuration changed")
++		return
++	}
++	if t.Before != "" {
++		if !t.Started || t.After != digest || f.active != digest || time.Now().Unix() >= t.Deadline {
++			fail(w, 409, "trial is not active")
++			return
++		}
++		switch q.Action {
++		case "confirm":
++			e = os.Remove(f.journal())
++		case "rollback":
++			e = f.recover(t)
++		default:
++			fail(w, 409, "confirm or revert pending trial")
++			return
++		}
++		if e != nil {
++			fail(w, 500, "cannot finish trial")
++			return
++		}
++		reply(w, 200, true)
++		if q.Action == "rollback" {
++			s.reloadServerFile()
++		}
++		return
++	}
++	if q.Action != "preview" && q.Action != "apply" && q.Action != "convert" {
++		fail(w, 400, "unknown server action")
++		return
++	}
++	var next map[string]any
++	if q.Backup != "" {
++		if !slices.Contains(f.backups(), q.Backup) {
++			fail(w, 404, "unknown backup")
++			return
++		}
++		raw, err := os.ReadFile(filepath.Join(f.history(), q.Backup))
++		if err != nil {
++			fail(w, 500, "cannot read backup")
++			return
++		}
++		next, e = serverMap(raw, format)
++	} else {
++		next, e = serverMap([]byte(q.Text), q.Format)
++	}
++	if e != nil || serverMask(next, current, true) != nil {
++		fail(w, 422, "invalid document or secret placeholder")
++		return
++	}
++	raw, e := serverEncode(next, format)
++	if e != nil {
++		fail(w, 422, "cannot encode configuration")
++		return
++	}
++	c, e := f.validate(raw, format, s.cfg)
++	if e != nil {
++		fail(w, 422, e.Error())
++		return
++	}
++	ttl := int64(60)
++	if !reflect.DeepEqual(c.WebServer, s.cfg.WebServer) {
++		ttl = 120
++	}
++	if q.Action != "apply" {
++		_ = serverMask(next, nil, false)
++		safe, _ := serverEncode(next, format)
++		reply(w, 200, map[string]any{"text": string(safe), "fields": next, "timeout": ttl, "port": c.WebServer.Port, "restart": true})
++		return
++	}
++	if f.active != digest {
++		fail(w, 409, "disk differs from running configuration")
++		return
++	}
++	id := fmt.Sprint(time.Now().UnixNano())
++	if os.MkdirAll(f.history(), 0700) != nil || admin.Replace(filepath.Join(f.history(), id), data) != nil {
++		fail(w, 500, "cannot create recovery copy")
++		return
++	}
++	t = serverChange{Before: digest, After: fileHash(raw), Backup: id, Deadline: time.Now().Unix() + ttl}
++	if f.writeTrial(t) != nil {
++		fail(w, 500, "cannot create trial")
++		return
++	}
++	if admin.Replace(f.path, raw) != nil {
++		_ = os.Remove(f.journal())
++		fail(w, 500, "configuration directory must be writable and support atomic replacement")
++		return
++	}
++	list := f.backups()
++	for _, entry := range list[min(30, len(list)):] {
++		_ = os.Remove(filepath.Join(f.history(), entry))
++	}
++	reply(w, 200, map[string]any{"deadline": t.Deadline, "digest": t.After})
++	s.reloadServerFile()
++}
++func (s *Service) reloadServerFile() {
++	s.self.restart.Store(true)
++	time.AfterFunc(500*time.Millisecond, func() { _ = s.Close() })
++}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 06a0d12..1163c05 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -157,7 +157,7 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			fail(w, 413, "configuration too large")
+ 			return
+ 		}
+-		v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, v.Config}}, v.History[:min(19, len(v.History))]...)
++		v.History = append([]revision{{time.Now().Unix(), i.Revision, i.Label, i.Group, i.Tags, v.Config}}, v.History[:min(29, len(v.History))]...)
+ 		prev := v.Config
+ 		v.Previous = &prev
+ 		v.Config = *q.Config
+@@ -264,7 +264,7 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	q := r.URL.Query()
+ 	switch q.Get("op") {
+ 	case "pair":
+-		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin})
++		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin, "protocol": 2})
+ 		return
+ 	case "draft":
+ 		var config admin.Config
+diff --git a/server/api_router.go b/server/api_router.go
+index fd4b74d..64c879c 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -41,6 +41,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	helper.Router.Use(gate.middleware)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
++		subRouter.HandleFunc("/admin/server", svr.serverFile).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
+ 		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+diff --git a/server/service.go b/server/service.go
+index b365257..267dcf5 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -84,6 +84,7 @@ func init() {
+ 
+ // Server service
+ type Service struct {
++	self       *ServerFile
+ 	legacyMux  *mux.Mux
+ 	legacyWS   net.Listener
+ 	secureHTTP *netpkg.InternalListener
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index c09675c..41dfd9e 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -15,16 +15,17 @@
+  <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
+  </details>
+  <nav class="tabs">
+- <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" :disabled="!device&&['editor','monitor'].includes(key)" @click="tab=key">{{label}}</button>
++ <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" @click="tab=key">{{label}}</button>
+  </nav>
+  <AccessDesk v-if="tab==='access'" class="panel"/>
++ <ServerDesk v-else-if="tab==='server'&&identity.role==='admin'" class="panel"/>
+  <div v-else-if="!list.length&&!loading" class="panel empty">
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
+       <p>{{t('为 frpc 设置唯一 clientID，并通过 trustedCaFile 或 useSystemCa 验证 frps 证书。','Set a unique clientID and verify the frps certificate with trustedCaFile or useSystemCa.')}}</p>
+       <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link v-if="canEdit" to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
+     </div>
+     <PolicyDesk v-if="tab==='policy'&&!list.length" id="" :config="config" class="panel"/>
+-    <div v-if="list.length&&tab!=='access'" class="grid">
++    <div v-if="list.length&&!['access','server'].includes(tab)" class="grid">
+       <aside class="panel">
+         <el-input v-model="search" clearable :placeholder="t('名称、分组、地址或系统','Name, tag, group, address or OS')" />
+         <button v-for="d in filtered" :key="d.ID" :class="{chosen:d.ID===id}" @click="select(d.ID)">
+@@ -169,6 +170,7 @@ import ConfigDesk from './ConfigDesk.vue'
+ import AccessDesk from './AccessDesk.vue'
+ import MonitorDesk from './MonitorDesk.vue'
+ import PolicyDesk from './PolicyDesk.vue'
++import ServerDesk from './ServerDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+ const tags=ref(''),tab=ref('device')
+@@ -176,6 +178,7 @@ const tabs=computed<Record<string,string>>(()=>{
+  const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
+  if(canEdit.value)out.editor=t('配置中心','Configuration')
+  if(identity.value.role==='admin')out.policy=t('资源与服务端','Resources')
++ if(identity.value.role==='admin')out.server=t('服务端管理','Server management')
+  out.access=t('账号与安全','Access')
+  return out
+ })
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+new file mode 100644
+index 0000000..496ead8
+--- /dev/null
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -0,0 +1,116 @@
++<template>
++ <section class="desk">
++  <h2>{{t('服务端管理','Server management')}}</h2>
++  <p role="status">{{message}}</p>
++  <template v-if="doc">
++   <p>{{t('控制端公钥指纹','Control public key fingerprint')}} · <code>{{doc.pin}}</code></p>
++   <p>{{t('当前文件','Disk')}} {{doc.digest.slice(0,12)}} · {{t('运行版本','Running')}} {{doc.active.slice(0,12)}}</p>
++   <div v-if="doc.deadline" class="trial">
++    <strong>{{t('正在试运行，请在以下时间前确认，否则自动恢复','Confirm before automatic recovery at')}} {{stamp(doc.deadline)}}</strong>
++    <button @click="run(()=>finish('confirm'))">{{t('确认保留','Confirm changes')}}</button>
++    <button @click="run(()=>finish('rollback'))">{{t('立即回滚','Roll back now')}}</button>
++   </div>
++   <p>{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。完整替换会重新排版，注释可能丢失。配置目录必须可写。','Leave __FRP_KEEP_SECRET__ unchanged to retain credentials. Full replacement reformats the document and may remove comments. The configuration directory must be writable.')}}</p>
++   <div class="bar">
++    <button @click="run(load)">{{t('重新载入','Reload')}}</button>
++    <button @click="switchMode">{{visual?t('文本编辑','Source'):t('可视化编辑','Form')}}</button>
++    <button @click="download(doc.text,'frps.redacted.'+doc.format)">{{t('导出脱敏配置','Export redacted file')}}</button>
++    <input type="file" accept=".json,.toml,.yaml,.yml" @change="upload">
++    <select :value="backup" @change="run(()=>restore(($event.target as HTMLSelectElement).value))">
++     <option value="">{{t('当前配置','Current file')}}</option>
++     <option v-for="id in doc.history" :key="id" :value="id">{{stamp(Number(id)/1e9)}}</option>
++    </select>
++   </div>
++   <p v-if="backup">{{t('将恢复所选备份，包括当时的凭据。','Restoring this backup also restores its original credentials.')}}</p>
++   <OptionFields v-if="visual" :fields="doc.schema" :schema="{}" kind="frps" :value="fields" @change="setFields"/>
++   <template v-else>
++    <select v-model="format" @change="invalidate"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
++    <textarea aria-label="frps source" v-model="text" :readonly="!!backup" @input="invalidate" rows="20" spellcheck="false"/>
++   </template>
++   <div class="bar">
++    <button :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
++    <button v-if="review" :disabled="busy" @click="run(apply)">{{t('应用并重启服务端','Apply and restart server')}}</button>
++   </div>
++   <template v-if="review">
++    <p>{{t('现有连接将短暂中断。请重新登录并确认，超时将自动回滚。面板端口','Connections will be interrupted. Sign in again to confirm before rollback. Dashboard port')}} {{review.port}} · {{review.timeout}} s</p>
++    <pre>{{changes}}</pre>
++   </template>
++  </template>
++ </section>
++</template>
++<script setup lang="ts">
++import {ref,computed,onMounted} from 'vue'
++import {t,stamp,request,download} from '../api/admin'
++import OptionFields from './OptionFields.vue'
++type Bag=Record<string,any>
++const doc=ref<Bag>(),review=ref<Bag>(),fields=ref<Bag>({}),text=ref(''),format=ref('toml'),message=ref(''),backup=ref('')
++const busy=ref(false),visual=ref(false)
++const changes=computed(()=>{
++ const before=doc.value?.fields||{},after=review.value?.fields||{}
++ return [...new Set([...Object.keys(before),...Object.keys(after)])].filter(k=>JSON.stringify(before[k])!==JSON.stringify(after[k])).map(k=>'- '+k+' '+JSON.stringify(before[k])+'\n+ '+k+' '+JSON.stringify(after[k])).join('\n')||t('仅凭据或排版变化','Credentials or formatting only')
++})
++function invalidate(){review.value=undefined;message.value=''}
++async function run(fn:()=>Promise<void>){
++ if(busy.value)return
++ busy.value=true
++ try{await fn()}catch(e){message.value=String(e)}finally{busy.value=false}
++}
++async function load(){
++ invalidate()
++ doc.value=await request<Bag>('server')
++ fields.value=doc.value.fields
++ format.value=doc.value.format
++ text.value=doc.value.text
++ visual.value=false
++ backup.value=''
++}
++async function restore(id:string){
++ if(!id)return load()
++ const data=await request<Bag>('server?backup='+encodeURIComponent(id))
++ invalidate()
++ backup.value=id;visual.value=false;text.value=data.text;format.value=data.format
++}
++function switchMode(){
++ if(backup.value)return
++ if(visual.value){format.value='json';text.value=JSON.stringify(fields.value,null,2);visual.value=false}
++ else if(text.value===doc.value?.text){fields.value=doc.value.fields;visual.value=true}
++ else if(format.value==='json'){
++  try{fields.value=JSON.parse(text.value);visual.value=true}catch{message.value=t('JSON 格式错误','Invalid JSON')}
++ }else message.value=t('请先保存文本修改或重新载入后再切换','Save your edits or reload before switching')
++ invalidateReview()
++}
++function invalidateReview(){review.value=undefined}
++function setFields(value:Bag){fields.value=value;invalidate()}
++async function upload(e:Event){
++ const file=(e.target as HTMLInputElement).files?.[0]
++ if(!file)return
++ invalidate();backup.value='';visual.value=false;format.value=file.name.split('.').pop()?.replace(/^yml$/,'yaml')||'toml'
++ text.value=await file.text()
++}
++function payload(action:string){return {Action:action,Digest:doc.value?.digest,Text:visual.value?JSON.stringify(fields.value):text.value,Format:visual.value?'json':format.value,Backup:backup.value}}
++async function preview(){
++ invalidate()
++ const data=payload('preview')
++ const result=await request<Bag>('server','POST',data)
++ if(JSON.stringify(payload('preview'))===JSON.stringify(data))review.value=result
++}
++async function apply(){
++ if(!review.value||!window.confirm(t('重启 frps 将中断现有连接，确认继续？','Restart frps and interrupt active sessions?')))return
++ await request('server','POST',payload('apply'))
++ message.value=t('试运行即将启动。请重新登录服务端管理并确认。','Trial scheduled. Sign back in to Server management and confirm.')
++ review.value=undefined;doc.value=undefined
++}
++async function finish(action:string){
++ await request('server','POST',{Action:action,Digest:doc.value?.digest})
++ if(action==='confirm')await load()
++ else{doc.value=undefined;message.value=t('正在恢复，请重新登录','Restoring, please sign in again')}
++}
++onMounted(()=>run(load))
++</script>
++<style scoped>
++section{min-width:0;overflow-wrap:anywhere}
++textarea,pre{box-sizing:border-box;width:100%;padding:12px;background:var(--content-bg);color:inherit;border:1px solid var(--header-border);border-radius:8px;font:14px/1.6 monospace;overflow:auto}
++.bar,.trial{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0}
++.trial{padding:14px;border:1px solid var(--el-color-warning)}
++button,select{cursor:pointer;padding:7px 10px;color:inherit;background:var(--content-bg);border:1px solid var(--header-border);border-radius:6px;max-width:100%}
++</style>
