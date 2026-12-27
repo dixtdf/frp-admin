@@ -81,11 +81,20 @@ function panel(role,initial){
   update();
  }
  async function save(action){
+  if(area.readOnly)return;
+  const controls=section.querySelectorAll('.frp-write button');
+  area.readOnly=true;
+  controls.forEach(el=>el.disabled=true);
+  try {
   const submitted=area.value;
   const data=result(await write(role,submitted,revision,action));
   if(action!=='verify'){base=submitted;revision=data.revision;update();}
   notify(action==='verify'?t('校验通过','Valid configuration'):t('已保存','Saved'));
   await refresh();
+  } finally {
+   controls.forEach(el=>el.disabled=false);
+   area.readOnly=false;
+  }
  }
  function inspect(diff){
   const old=base.split('\n'),lines=area.value.split('\n');
@@ -125,7 +134,7 @@ function panel(role,initial){
     upload,button(t('导入','Import'),()=>upload.click()),button(t('导出','Export'),()=>download(role+'.toml',area.value)),
     button(t('全屏','Full screen'),()=>section.classList.toggle('frp-full'))
   ]),editor,
-  E('div',{class:'frp-bar'},[
+  E('div',{class:'frp-bar frp-write'},[
     button(t('脱敏预览','Masked preview'),()=>inspect(false)),button(t('对比','Diff'),()=>inspect(true)),
     button(t('校验配置','Validate'),()=>save('verify')),button(t('保存','Save'),()=>save('save'),'cbi-button-save'),
     button(t('保存并应用','Save and apply'),()=>save('apply'),'cbi-button-apply')
