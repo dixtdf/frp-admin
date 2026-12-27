@@ -199,7 +199,8 @@ def browser_check():
         panel.get_by_text("实时状态日志").wait_for()
         panel.locator("select").select_option(label="proxies/pair-demo")
         button("检查状态")
-        panel.get_by_text("RTT", exact=False).first.wait_for()
+        panel.locator("p").filter(has_text="RTT").wait_for()
+        page.evaluate("document.querySelector('#content').scrollTo(0,0)")
         page.screenshot(path=str(BIN.parent.parent / "dashboard-monitor.png"), full_page=True)
         for tab in ["配置中心", "资源与服务端", "账号与安全"]:
             button(tab)
@@ -247,6 +248,7 @@ def operations(a, b):
     call(policy, dict(rule, Bytes=1))
     wait(lambda: (call(watch)["Paused"] or {}).get("*"))
     wait(lambda: any(i["Kind"]=="quota" and not i["Resolved"] for i in call(watch)["Alerts"]))
+    wait(lambda: not any(s["Name"]=="pair-demo" for s in (call(a)[0]["States"] or [])))
     call(policy, rule)
     wait(lambda: echo(18199))
     wait(lambda: any(i["Kind"]=="quota" and i["Resolved"] for i in call(watch)["Alerts"]))

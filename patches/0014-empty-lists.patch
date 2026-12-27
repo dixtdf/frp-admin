@@ -1,0 +1,29 @@
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index 8c967fa..b14374d 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -174,7 +174,7 @@ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		h.mu.Lock()
+ 	}
+-	out := observation{Cursor: d.live.Cursor}
++	out := observation{Cursor: d.live.Cursor, Alerts: []incident{}}
+ 	if watch {
+ 		out.Usage = map[string]usage{}
+ 		for name, u := range h.Usage[d.disk.Info.ID] {
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index f37889e..550b6a8 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -249,9 +249,9 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	case "history":
+ 		h.mu.Lock()
+ 		d := h.items[q.Get("id")]
+-		var list []revision
++		list := []revision{}
+ 		if d != nil {
+-			list = d.disk.History
++			list = append(list, d.disk.History...)
+ 		}
+ 		h.mu.Unlock()
+ 		reply(w, 200, list)
