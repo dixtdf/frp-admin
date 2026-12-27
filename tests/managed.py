@@ -258,6 +258,20 @@ def browser_check():
         page.locator(".proxy-card").filter(has_text="pair-demo").first.click()
         translated("流量统计", "Traffic Statistics")
         page.get_by_text("加密", exact=True).wait_for()
+        page.get_by_role("link", name="编辑映射",exact=False).first.click()
+        assert form.get_by_label("名称").input_value()=="pair-demo"
+        form.get_by_role("button",name="取消").click()
+        button("任务与操作")
+        page.get_by_text("最近 100 个任务").wait_for()
+        button("重新加载")
+        with page.expect_response(lambda r:"/admin/fleet?" in r.url and r.request.method=="POST") as response:
+            button("确认操作")
+        assert response.value.status==200
+        wait(lambda: echo(18199))
+        page.goto(ROOT + "/static/#/clients")
+        page.goto(ROOT + "/static/#/manage?key=unknown-node")
+        page.get_by_role("heading",name="等待客户端注册").wait_for()
+        assert not page.get_by_role("button",name="添加映射").count()
         print("OK: bilingual overview, clients, proxies, pagination, dialog and detail views")
         print("OK: generated plugin and transport fields, light/dark theme")
         print("OK: Chrome three formats, history, paired STCP forwarding, diagnostics, mobile tabs, language")

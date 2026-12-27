@@ -1,0 +1,472 @@
+diff --git a/web/frps/src/api/fleet.ts b/web/frps/src/api/fleet.ts
+new file mode 100644
+index 0000000..0c52f69
+--- /dev/null
++++ b/web/frps/src/api/fleet.ts
+@@ -0,0 +1,36 @@
++import {ref,onMounted,onUnmounted} from 'vue'
++import {request,t} from './admin'
++
++export type Row={ID:string,User:string,ClientID:string,Label:string,Group:string,Tags?:string[],Online:boolean,Drift:boolean,Error:string,Revision:number,Applied:number,Unbound?:boolean,Banned?:boolean,Paused?:boolean}
++export const devices=ref<Row[]>([])
++let loading=false
++export async function syncFleet(){
++ if(loading || document.hidden)return
++ loading=true
++ try{devices.value=await request<Row[]>('devices','GET',undefined,true)}
++ catch{devices.value=[]}
++ finally{loading=false}
++}
++export function useFleet(){
++ let timer:number
++ onMounted(()=>{syncFleet();timer=window.setInterval(syncFleet,8000)})
++ onUnmounted(()=>window.clearInterval(timer))
++}
++export function managed(c?:{user:string,clientID:string}|null){
++ return c&&devices.value.find(d=>d.ClientID===c.clientID && d.User===c.user)
++}
++export function manageLink(c:{user:string,clientID:string,key?:string,name?:string},action=''){
++ const match=managed(c)
++ const key=c.key||[c.user,c.clientID].filter(Boolean).join('.')
++ const name=c.user && c.name?.startsWith(c.user+'.') ? c.name.slice(c.user.length+1):c.name
++ return {path:'/manage',query:{...(match?{id:match.ID}:{key}),action,name}}
++}
++export function status(d?:Row|null){
++ if(!d)return t('未受管 · 查看注册条件','Unmanaged · Registration')
++ if(d.Unbound)return t('已解绑','Unbound')
++ if(d.Banned)return t('禁止接入','Banned')
++ if(d.Paused)return t('已暂停','Paused')
++ if(!d.Online)return t('离线 · 可排队','Offline · Queue')
++ if(d.Error||d.Drift)return t('同步异常','Sync error')
++ return d.Applied!==d.Revision?t('待同步','Pending'):t('已受管','Managed')
++}
+diff --git a/web/frps/src/components/ClientCard.vue b/web/frps/src/components/ClientCard.vue
+index c878d13..d61e83c 100644
+--- a/web/frps/src/components/ClientCard.vue
++++ b/web/frps/src/components/ClientCard.vue
+@@ -9,7 +9,11 @@
+ 
+     <div class="card-content">
+       <div class="card-header">
+-        <span class="client-main-id">{{ client.displayName }}</span>
++        <span class="client-main-id">{{ managed(client)?.Label || client.displayName }}</span>
++        <small v-if="managed(client)?.Label">{{client.displayName}}</small>
++        <router-link :to="manageLink(client)" @click.stop>{{status(managed(client))}}</router-link>
++        <router-link v-if="managed(client)" :to="manageLink(client,'settings')" @click.stop>{{tr('改名','Rename')}}</router-link>
++        <small>{{managed(client)?.Group}} {{managed(client)?.Tags?.join(' · ')}}</small>
+         <span v-if="client.hostname" class="hostname-badge">{{
+           client.hostname
+         }}</span>
+@@ -48,6 +52,7 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
++import {managed,manageLink,status} from '../api/fleet'
+ import { useRouter } from 'vue-router'
+ import { DataLine, ArrowRight } from '@element-plus/icons-vue'
+ import type { Client } from '../utils/client'
+diff --git a/web/frps/src/components/ProxyCard.vue b/web/frps/src/components/ProxyCard.vue
+index 7294fe4..7516d7a 100644
+--- a/web/frps/src/components/ProxyCard.vue
++++ b/web/frps/src/components/ProxyCard.vue
+@@ -4,6 +4,7 @@
+       <div class="card-left">
+         <div class="card-header">
+           <span class="proxy-name">{{ proxy.name }}</span>
++          <button v-if="proxy.clientID" type="button" class="manage-link" @click.stop.prevent="router.push(manageLink(proxy,'edit'))">{{managed(proxy)?.Label}} · {{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</button>
+           <span v-if="showType" class="type-tag">{{
+             proxy.type.toUpperCase()
+           }}</span>
+@@ -54,7 +55,9 @@
+ <script setup lang="ts">
+ import { t as tr, proxyStatus } from '../api/admin'
+ import { computed } from 'vue'
+-import { useRoute } from 'vue-router'
++import { useRoute,useRouter } from 'vue-router'
++import {managed,manageLink} from '../api/fleet'
++const router=useRouter()
+ import { Top, Bottom } from '@element-plus/icons-vue'
+ import { formatFileSize } from '../utils/format'
+ import type { BaseProxy } from '../utils/proxy'
+@@ -78,6 +81,7 @@ const proxyLink = computed(() => {
+ </script>
+ 
+ <style scoped>
++.manage-link{color:var(--el-color-primary);border:none;background:none;cursor:pointer;overflow-wrap:anywhere}
+ .proxy-card {
+   display: block;
+   background: var(--el-bg-color);
+diff --git a/web/frps/src/views/ClientDetail.vue b/web/frps/src/views/ClientDetail.vue
+index 1e8b685..741aec3 100644
+--- a/web/frps/src/views/ClientDetail.vue
++++ b/web/frps/src/views/ClientDetail.vue
+@@ -8,7 +8,7 @@
+       <router-link to="/clients" class="breadcrumb-item">{{ tr('客户端', 'Clients') }}</router-link>
+       <span class="breadcrumb-separator">/</span>
+       <span class="breadcrumb-current">{{
+-        client?.displayName || route.params.key
++        managed(client)?.Label || client?.displayName || route.params.key
+       }}</span>
+     </nav>
+ 
+@@ -23,7 +23,8 @@
+               </div>
+               <div class="client-info">
+                 <div class="client-name-row">
+-                  <h1 class="client-name">{{ client.displayName }}</h1>
++                  <h1 class="client-name">{{ managed(client)?.Label || client.displayName }}</h1>
++                  <small v-if="managed(client)?.Label">{{client.displayName}}</small>
+                   <el-tag v-if="client.version" size="small" type="success"
+                     >v{{ client.version }}</el-tag
+                   >
+@@ -42,7 +43,8 @@
+               </div>
+             </div>
+             <div class="header-right">
+-              <router-link :to="{path:'/manage',query:{key:String(route.params.key)}}">{{ tr('设备管理', 'Devices') }}</router-link>
++              <router-link :to="manageLink(client)">{{status(managed(client))}}</router-link>
++              <router-link v-if="managed(client)" :to="manageLink(client,'add')">{{tr('添加映射','Add proxy')}}</router-link>
+               <span
+                 class="status-badge"
+                 :class="client.online ? 'online' : 'offline'"
+@@ -143,6 +145,8 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
++import {useFleet,managed,manageLink,status} from '../api/fleet'
++useFleet()
+ import { ref, onMounted, onUnmounted, watch } from 'vue'
+ import { useRoute, useRouter } from 'vue-router'
+ import { ElMessage, ElPagination } from 'element-plus'
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index ee2c151..5b79c79 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -24,6 +24,7 @@
+       </div>
+ 
+       <div class="search-section">
++        <router-link to="/manage">{{tr('受管设备与离线配置','Managed devices and offline changes')}}</router-link>
+         <el-input
+           v-model="searchText"
+           :placeholder="tr('搜索客户端…', 'Search clients...')"
+@@ -63,6 +64,8 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
++import {useFleet,devices} from '../api/fleet'
++useFleet()
+ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+ import { ElMessage, ElPagination } from 'element-plus'
+ import { Search } from '@element-plus/icons-vue'
+@@ -104,11 +107,13 @@ const fetchData = async (silent = false) => {
+   const seq = ++requestSeq
+   if (!silent) loading.value = true
+   try {
++    const term=searchText.value.trim()
++    const matches=term && devices.value.filter(d=>[d.Label,d.Group,...(d.Tags||[])].join(' ').toLowerCase().includes(term.toLowerCase()))
+     const data = await getClientsV2({
+       page: page.value,
+       pageSize: pageSize.value,
+       status: statusFilter.value,
+-      q: searchText.value.trim(),
++      q: matches && matches.length===1 ? matches[0].ClientID : term,
+     })
+     if (seq !== requestSeq) return
+ 
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 41dfd9e..11f24e0 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -10,7 +10,7 @@
+     <el-alert v-if="error" type="error" :title="error" @close="error=''"/>
+     <details v-if="canEdit" class="panel">
+  <summary>{{t('新设备注册模板','New device template')}}</summary>
+- <p>{{t('每台设备使用独立 ID。填写实际地址、Token 和 TLS 信任设置后再启用。','Use a distinct ID per device. Set the actual endpoint, token and TLS trust before enabling.') }}</p>
++ <p>{{t('核对地址和指纹，填写 Token。首次启动自动保存独立身份，请勿复制设备密钥。','Verify the endpoint and fingerprint, then enter the token. Identity persists on first start. Never clone the device key.') }}</p>
+  <textarea readonly ref="bootstrap" :value="example"></textarea>
+  <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
+  </details>
+@@ -19,9 +19,13 @@
+  </nav>
+  <AccessDesk v-if="tab==='access'" class="panel"/>
+  <ServerDesk v-else-if="tab==='server'&&identity.role==='admin'" class="panel"/>
+- <div v-else-if="!list.length&&!loading" class="panel empty">
++ <div v-else-if="!device&&!loading" class="panel empty">
++      <strong>{{route.query.key||route.query.id||locationHost}}</strong>
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
+-      <p>{{t('为 frpc 设置唯一 clientID，并通过 trustedCaFile 或 useSystemCa 验证 frps 证书。','Set a unique clientID and verify the frps certificate with trustedCaFile or useSystemCa.')}}</p>
++      <p>{{t('普通登录不会授予管理权限。原版 frpc 只能查看连接和流量，请安装增强版。未收到管理上报时无法判断具体版本和客户端本地错误。','A regular login does not grant management. Install the enhanced client for remote changes. Without reports the server cannot identify the exact build or local errors.')}}</p>
++      <p>{{t('请检查控制端口、认证令牌、TLS 指纹或 CA、设备密钥权限、重复身份，以及 adminMode 是否为 full 或 merge。','Check network access, token, TLS pin or CA, writable key, duplicate identity and adminMode full or merge.')}}</p>
++      <p v-if="tab==='monitor'">{{t('控制端口','Control port')}} {{port}} · frps {{serverVersion}} · {{t('已注册','Registered')}} {{list.length}} · {{pin?t('可用指纹配对','Pin available'):t('请检查 CA 信任','Check CA trust')}}</p>
++      <textarea v-if="tab==='editor'" readonly :value="example"></textarea>
+       <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link v-if="canEdit" to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
+     </div>
+     <PolicyDesk v-if="tab==='policy'&&!list.length" id="" :config="config" class="panel"/>
+@@ -40,6 +44,7 @@
+   <div class="panel">
+    <h2>{{device.Label||device.ClientID}}</h2>
+    <MonitorDesk v-if="tab==='monitor'" :key="id" :id="id" :config="config"/>
++   <TaskDesk v-if="tab==='tasks'&&identity.role==='admin'" :key="id" :device="device" @saved="refresh(true)"/>
+    <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
+    <PolicyDesk v-if="tab==='policy'" :key="id" :id="id" :config="config"/>
+   </div>
+@@ -93,6 +98,7 @@
+             <el-button @click="settings()">{{t('配置与备注','Settings and labels')}}</el-button>
+             <el-button :disabled="!device.CanUndo||saving" @click="confirmChange(t('恢复上一个配置版本？','Restore the previous revision?'),undefined,true)">{{t('回滚','Undo')}}</el-button>
+           </div>
++          <p>{{status(device)}} · {{t('设备 ID','Device ID')}} {{device.ID}} · {{t('管理协议','Management protocol')}} {{device.Platform?.Protocol||1}} · {{device.Platform?.Build||t('旧版','Legacy')}}</p>
+           <p v-if="!device.Online">{{t('设备离线。保存的配置将在下次认证成功后同步。','Offline. Changes will sync on the next authenticated connection.')}}</p>
+           <div v-for="kind in kinds" :key="kind">
+             <div class="top">
+@@ -106,6 +112,9 @@
+               <span>{{phase(entry,kind)}}</span>
+               <div>
+                 <el-button link type="primary" @click="edit(kind,index)">{{t('编辑','Edit')}}</el-button>
++                <el-button link @click="duplicate(kind,index)">{{t('复制','Copy')}}</el-button>
++                <el-button v-if="list.length>1" link @click="transfer(kind,index)">{{t('迁移','Move')}}</el-button>
++                <el-button link @click="tab='monitor'">{{t('诊断与日志','Diagnostics and logs')}}</el-button>
+                 <el-button link @click="toggle(kind,index)">{{entry.enabled===false?t('启用','Enable'):t('停用','Disable')}}</el-button>
+                 <el-button link type="danger" @click="remove(kind,index)">{{t('删除','Delete')}}</el-button>
+               </div>
+@@ -126,10 +135,15 @@
+         <label>{{t('标签（逗号分隔）','Tags (comma separated)')}}<input v-model="tags"></label>
+  <label>{{t('状态上报周期（秒）','Report interval (seconds)')}}<input v-model.number="interval" type="number" min="5" max="300"></label>
+       </div>
++      <div v-else-if="mode==='move'">
++       <p>{{t('迁移会删除源映射并写入目标设备。请确认目标端口、服务地址与 Visitor 依赖。设备离线时将分别排队。','The source entry is removed and queued on the destination. Check port availability, local service and visitor dependencies. Offline devices sync independently.')}}</p>
++       <select v-model="target"><option v-for="d in list.filter(x=>x.ID!==id)" :value="d.ID" :key="d.ID">{{d.Label||d.ClientID}} · {{d.ClientID}}</option></select>
++      </div>
+       <div v-else-if="mode==='edit'">
++        <p v-if="index>=0">{{t('切换协议将清除表单中的原协议参数。改名后请同步检查 Visitor 引用。','Changing protocol resets the protocol fields. Check visitor references when renaming.')}}</p>
+         <div class="fields">
+           <label>{{t('名称','Name')}}<input v-model.trim="form.name"></label>
+-          <label>{{t('协议','Protocol')}}<select v-model="form.type" :disabled="index>=0" @change="changeType">
++          <label>{{t('协议','Protocol')}}<select v-model="form.type" @change="changeType">
+             <option v-for="t in protocols" :key="t" :value="t">{{t.toUpperCase()}}</option>
+           </select></label>
+           <template v-if="kind==='proxies'">
+@@ -166,6 +180,9 @@
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {useRoute} from 'vue-router'
+ import {request,t,identity} from '../api/admin'
++import {status} from '../api/fleet'
++import TaskDesk from './TaskDesk.vue'
++const locationHost=location.host
+ import ConfigDesk from './ConfigDesk.vue'
+ import AccessDesk from './AccessDesk.vue'
+ import MonitorDesk from './MonitorDesk.vue'
+@@ -177,6 +194,7 @@ const tags=ref(''),tab=ref('device')
+ const tabs=computed<Record<string,string>>(()=>{
+  const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
+  if(canEdit.value)out.editor=t('配置中心','Configuration')
++ if(identity.value.role==='admin')out.tasks=t('任务与操作','Tasks')
+  if(identity.value.role==='admin')out.policy=t('资源与服务端','Resources')
+  if(identity.value.role==='admin')out.server=t('服务端管理','Server management')
+  out.access=t('账号与安全','Access')
+@@ -196,6 +214,7 @@ type Kind=typeof kinds[number]
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+ type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
++ Banned?:boolean;Paused?:boolean;Unbound?:boolean
+  Tags?:string[]; RTT:number; Platform?:Record<string,string>; Local?:Config; Drift?:boolean; Digest?:string
+  ID:string; Label:string; Group:string; ClientID:string; User:string; IP:string; Host:string; OS:string; Arch:string
+  Version:string; Wire:string; Online:boolean; Registered:number; Connected:number; Last:number; Disconnected:number
+@@ -216,7 +235,6 @@ onMounted(async()=>{
+ onMounted(async()=>{if(canEdit.value)try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
+ const example=computed(()=>[
+  'serverAddr = '+JSON.stringify(location.hostname),'serverPort = '+port.value,
+- 'clientID = "OpenWrt-'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16)+'"',
+  'loginFailExit = false','adminMode = "full"','adminLowPower = true',
+  'auth.token = ""','transport.tls.enable = true',pin.value?'adminServerPin = '+JSON.stringify(pin.value):'transport.tls.useSystemCa = true',
+  '# transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"'
+@@ -227,6 +245,7 @@ function copyTemplate(){
+  else document.execCommand('copy')
+ }
+ const route=useRoute()
++let deepLink=true
+ const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
+ const list=ref<Device[]>([]),device=ref<Device>()
+ const loading=ref(false),saving=ref(false),open=ref(false)
+@@ -255,6 +274,7 @@ function phase(e:Entry,k:Kind){
+ }
+ let generation=0,timer:number|undefined
+ async function select(key:string){
++  deepLink=false
+   id.value=key
+   device.value=undefined
+   await refresh(true)
+@@ -267,7 +287,11 @@ async function refresh(force=false){
+     const rows=await request<Device[]>('devices','GET',undefined,!force)
+     if(n!==generation)return
+     list.value=rows
+-    if(!id.value)id.value=rows.find(d=>clientKey(d)===route.query.key)?.ID||rows[0]?.ID||''
++    if(!id.value){
++      const {id:target,key}=route.query
++      const choices=rows.filter(d=>target?d.ID===target:key?clientKey(d)===key:true)
++      id.value=(target||key)&&choices.length!==1?'':choices[0]?.ID||''
++    }
+     if(!id.value)return
+     const withConfig=force||device.value?.Digest!==rows.find(d=>d.ID===id.value)?.Digest||device.value?.Revision!==rows.find(d=>d.ID===id.value)?.Revision
+     const [current]=await request<Device[]>('devices?id='+id.value+(withConfig?'&config=1':''),'GET',undefined,!force)
+@@ -280,6 +304,17 @@ async function refresh(force=false){
+     if(!current.Local&&current.Digest===device.value?.Digest)current.Local=device.value?.Local
+     device.value=current
+     error.value=''
++    if(deepLink&&current.Config===undefined&&canEdit.value){
++      deepLink=false
++      const {action,name}=route.query
++      if(action==='settings')settings()
++      if(action==='add')edit('proxies',-1)
++      if(action==='edit'){
++        const idx=config.value.proxies.findIndex(p=>p.name===name)
++        if(idx>=0)edit('proxies',idx)
++        else error.value=t('此映射未在受管配置中，先检查客户端快照和托管模式。','Mapping is outside managed configuration. Check the snapshot and mode.')
++      }
++    }
+   }catch(e){if(n===generation)error.value=String(e)}
+   finally{if(n===generation)loading.value=false}
+ }
+@@ -331,11 +366,33 @@ function edit(k:Kind,i:number){
+   domains.value=customDomains?.join(', ')||''
+   advanced.value=JSON.stringify(rest,null,2)
+ }
++const target=ref('')
++function duplicate(k:Kind,i:number){
++ edit(k,i);index.value=-1;form.value.name+='-copy'
++ if(form.value.remotePort)form.value.remotePort=0
++ if(form.value.bindPort)form.value.bindPort=undefined
++}
++function transfer(k:Kind,i:number){
++ show('move',t('迁移','Move')+' · '+config.value[k][i].name)
++ kind.value=k;index.value=i;target.value=''
++}
+ async function save(){
+   if(!device.value||saving.value)return
+   saving.value=true
+   try{
+     const c=pending||copy()
++    if(mode.value==='move'){
++      const src=device.value
++      if(!target.value)throw Error(t('请选择目标设备','Select destination'))
++      const [dst]=await request<Device[]>('devices?id='+target.value+'&config=1')
++      if(!dst?.Config)throw Error(t('目标设备不可用','Destination unavailable'))
++      const [item]=c[kind.value].splice(index.value,1)
++      if(JSON.stringify(item).includes('__FRP_LOCAL_SECRET__'))throw Error(t('请在目标设备重新输入本地凭据后再移除源条目。','Re-enter local credentials on the destination before removing the source.'))
++      dst.Config[kind.value]=[...(dst.Config[kind.value]||[]),item]
++      const change=(d:Device,c:Config)=>({ID:d.ID,Revision:d.Revision,Digest:d.Digest,Label:d.Label,Group:d.Group,Tags:d.Tags,Config:c})
++      await request('tools?op=apply','POST',[change(src,c),change(dst,dst.Config)])
++      open.value=false;await refresh(true);return
++    }
+     if(mode.value==='settings')c.interval=interval.value
+     if(mode.value==='edit'){
+       const extra=JSON.parse(advanced.value)
+diff --git a/web/frps/src/views/Proxies.vue b/web/frps/src/views/Proxies.vue
+index fcba69c..f4c676a 100644
+--- a/web/frps/src/views/Proxies.vue
++++ b/web/frps/src/views/Proxies.vue
+@@ -8,6 +8,7 @@
+         </div>
+ 
+         <div class="actions-section">
++          <router-link to="/manage">{{tr('管理映射与 Visitor','Manage mappings and visitors')}}</router-link>
+           <ActionButton variant="outline" size="small" @click="refreshData">
+             {{ tr('刷新', 'Refresh') }}
+           </ActionButton>
+@@ -83,6 +84,8 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
++import {useFleet} from '../api/fleet'
++useFleet()
+ import { computed, ref, watch, onUnmounted } from 'vue'
+ import { useRoute, useRouter } from 'vue-router'
+ import { ElMessage, ElPagination } from 'element-plus'
+diff --git a/web/frps/src/views/ProxyDetail.vue b/web/frps/src/views/ProxyDetail.vue
+index 77a1c8b..7a09b6e 100644
+--- a/web/frps/src/views/ProxyDetail.vue
++++ b/web/frps/src/views/ProxyDetail.vue
+@@ -42,6 +42,7 @@
+             <div class="header-info">
+               <div class="header-title-row">
+                 <h1 class="proxy-name">{{ proxy.name }}</h1>
++                <router-link v-if="proxy.clientID" :to="manageLink(proxy,'edit')">{{managed(proxy)?.Label}} · {{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</router-link>
+                 <span class="type-tag">{{ proxy.type.toUpperCase() }}</span>
+                 <span class="status-badge" :class="proxy.status">
+                   {{ proxyStatus(proxy.status) }}
+@@ -224,6 +225,8 @@
+ </template>
+ 
+ <script setup lang="ts">
++import {useFleet,managed,manageLink} from '../api/fleet'
++useFleet()
+ import { t as tr, proxyStatus } from '../api/admin'
+ import { ref, computed, onMounted } from 'vue'
+ import { useRoute, useRouter } from 'vue-router'
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+new file mode 100644
+index 0000000..9b345e0
+--- /dev/null
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -0,0 +1,61 @@
++<template>
++ <div class="desk">
++  <div class="bar">
++   <strong>{{t('设备操作','Device actions')}}</strong>
++   <span>{{status(device)}} · v{{device.Applied}} / v{{device.Revision}}</span>
++  </div>
++  <div class="bar">
++   <button v-for="op in actions" :key="op" :disabled="busy" @click="choose(op)">{{word(op)}}</button>
++  </div>
++  <p>{{t('重载会重新应用目标配置。重启会重新创建 frpc 服务。解绑保留密钥绑定和历史，重新绑定后需重连。','Reload reapplies the desired configuration. Restart recreates the frpc service. Unbinding retains key ownership and history. Reconnect after binding.')}}</p>
++  <div v-if="pending" class="bar">
++   <span class="warning">{{device.Label||device.ClientID}} · {{word(pending)}} · {{t('可能中断连接，确认继续？','Connections may be interrupted. Continue?')}}</span>
++   <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy" @click="execute">{{t('确认操作','Confirm action')}}</button>
++  </div>
++  <p v-if="error" role="alert">{{error}}</p>
++  <h3>{{t('最近 100 个任务','Latest 100 tasks')}}</h3>
++  <p v-if="!rows.length">{{t('暂无任务','No tasks yet')}}</p>
++  <div v-for="(row,i) in rows" :key="i" class="row">
++   <div><strong>v{{row.Revision}} · {{word(row.Action)}} · {{word(row.State)}}</strong>
++    <p>{{row.Steps.map(word).join(' → ')}}</p>
++    <small v-if="row.Reason">{{word(row.Reason)}}</small>
++   </div>
++   <time>{{stamp(row.Updated)}}</time>
++  </div>
++ </div>
++</template>
++<script setup lang="ts">
++import {ref,computed,onMounted,onUnmounted} from 'vue'
++import {request,t,stamp} from '../api/admin'
++import {status,type Row} from '../api/fleet'
++const props=defineProps<{device:Row}>()
++const emit=defineEmits(['saved'])
++type Task={Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
++const rows=ref<Task[]>([]),error=ref(''),busy=ref(false),pending=ref(''),revision=ref(0)
++const words:Record<string,string>={publish:'下发配置',reconcile:'处理漂移',quota:'配额',restore:'恢复',restart:'重启客户端',reload:'重新加载',rotate:'轮换设备密钥',disconnect:'断开连接',pause:'暂停映射',resume:'恢复映射',ban:'禁止接入',unban:'解除禁止',bind:'重新绑定',unbind:'解绑',retry:'重试',cancel:'取消下发',waiting:'等待',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'已回滚',cancelled:'已取消',superseded:'已被新版本替代','client rejected change':'客户端拒绝变更','rolled back':'连接验证失败，已回滚','local configuration changed':'本地配置已变更','not approved':'未授权','requires local':'需要本地授权',invalid:'参数无效','file busy':'文件占用',cannot:'无法应用','missing local secret':'缺少本地密钥','trial pending':'等待验证',conflict:'冲突',registration:'注册失败',blocked:'受策略限制'}
++const word=(s:string)=>t(words[s]||s,s)
++const actions=computed(()=>{
++ const d=props.device
++ const ops=d.Unbound?['bind']:['reload','restart',d.Paused?'resume':'pause','rotate',...(d.Online?['disconnect']:[]),'unbind']
++ ops.push(d.Banned?'unban':'ban')
++ const last=rows.value[0]
++ if(last?.State==='waiting'&&last.Action==='publish')ops.unshift('cancel')
++ if(['failed','rollback'].includes(last?.State))ops.unshift('retry')
++ return ops
++})
++function choose(op:string){pending.value=op;revision.value=props.device.Revision}
++const url='fleet?id='+props.device.ID
++async function refresh(){
++ if(document.hidden)return
++ try{rows.value=(await request<Record<string,Task[]>>(url,'GET',undefined,true))[props.device.ID]||[]}
++ catch(e){error.value=String(e)}
++}
++async function execute(){
++ busy.value=true;error.value=''
++ try{await request(url+'&op='+pending.value,'POST',{Revision:revision.value});pending.value='';emit('saved');await refresh()}
++ catch(e){error.value=String(e)}finally{busy.value=false}
++}
++let timer:number
++onMounted(()=>{refresh();timer=window.setInterval(refresh,3500)})
++onUnmounted(()=>clearInterval(timer))
++</script>
