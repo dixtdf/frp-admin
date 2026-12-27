@@ -715,7 +715,12 @@ auth.token = "integration"
             return call(endpoint)
         except (AssertionError, OSError, http.client.HTTPException):
             return None
-    change = update(initial,maxPortsPerClient=42)
+    hot=update(initial,userConnTimeout=16,maxPortsPerClient=42)
+    assert not call(endpoint,{**hot,"Action":"preview"})["restart"]
+    assert not call(endpoint,hot)["restart"]
+    assert call("/admin/policy?op=server")["Active"]["MaxPortsPerClient"]==42
+    initial=call(endpoint)
+    change = update(initial,vhostHTTPTimeout=65)
     assert call(endpoint, {**change,"Action":"preview"})["timeout"]==60
     trial=call(endpoint,change)
     time.sleep(1)

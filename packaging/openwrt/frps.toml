@@ -1,4 +1,6 @@
-# frps · Set unique credentials and your own TLS certificate.
+# frps · Use unique credentials and protect the generated key in adminStore.
+adminAutoCert = true
+# Set adminPortReuse = true only with matching bind and dashboard addresses and ports.
 bindAddr = "0.0.0.0"
 bindPort = 121
 auth.method = "token"

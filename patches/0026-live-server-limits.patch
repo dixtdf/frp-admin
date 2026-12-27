@@ -1,0 +1,262 @@
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+index d752c5e..cfc91cf 100644
+--- a/server/admin_policy.go
++++ b/server/admin_policy.go
+@@ -11,6 +11,7 @@ import (
+ 	"path/filepath"
+ 	"slices"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/fatedier/frp/pkg/admin"
+@@ -26,6 +27,22 @@ type restriction struct {
+ 	Proxies map[string]int64
+ }
+ type serverLimits struct{ MaxPortsPerClient, UserConnTimeout, VhostHTTPTimeout int64 }
++type stagedLimits struct {
++	serverLimits
++	Base *serverLimits
++}
++
++func limitValues(c *v1.ServerConfig) serverLimits {
++	return serverLimits{c.MaxPortsPerClient, c.UserConnTimeout, c.VhostHTTPTimeout}
++}
++func (ctl *Control) runtimeLimits() serverLimits {
++	if h := ctl.sessionCtx.admin; h != nil {
++		if l := h.liveLimits.Load(); l != nil {
++			return *l
++		}
++	}
++	return limitValues(ctl.sessionCtx.ServerCfg)
++}
+ 
+ func (s serverLimits) valid() bool {
+ 	return s.MaxPortsPerClient >= 0 && s.MaxPortsPerClient <= 65535 && s.UserConnTimeout > 0 && s.UserConnTimeout <= 3600 && s.VhostHTTPTimeout > 0 && s.VhostHTTPTimeout <= 3600
+@@ -35,8 +52,8 @@ func applyServerOverrides(c *v1.ServerConfig) {
+ 	if dir == "" {
+ 		dir = "frp-admin-data"
+ 	}
+-	var limits serverLimits
+-	if b, e := os.ReadFile(filepath.Join(dir, "limits.json")); e == nil && json.Unmarshal(b, &limits) == nil && limits.valid() {
++	var limits stagedLimits
++	if b, e := os.ReadFile(filepath.Join(dir, "limits.json")); e == nil && json.Unmarshal(b, &limits) == nil && limits.valid() && (limits.Base == nil || *limits.Base == limitValues(c)) {
+ 		c.MaxPortsPerClient = limits.MaxPortsPerClient
+ 		c.UserConnTimeout = limits.UserConnTimeout
+ 		c.VhostHTTPTimeout = limits.VhostHTTPTimeout
+@@ -52,6 +69,8 @@ type snapshot struct {
+ 	Alerts map[string]incident
+ }
+ type operations struct {
++	liveLimits      atomic.Pointer[serverLimits]
++	fileLimits      serverLimits
+ 	rules           map[string]restriction
+ 	subdomain, hook string
+ 	limits, active  serverLimits
+@@ -68,6 +87,9 @@ func (h *adminHub) openOperations(c *v1.ServerConfig) error {
+ 	}
+ 	h.active = serverLimits{c.MaxPortsPerClient, c.UserConnTimeout, c.VhostHTTPTimeout}
+ 	h.limits = h.active
++	l := h.active
++	h.liveLimits.Store(&l)
++	h.fileLimits = l
+ 	h.subdomain = c.SubDomainHost
+ 	h.hook = c.AdminWebhook
+ 	h.notifications = make(chan []incident, 32)
+@@ -238,7 +260,7 @@ func (h *adminHub) policy(w http.ResponseWriter, r *http.Request) {
+ 			fail(w, 422, "invalid limits")
+ 			return
+ 		}
+-		if h.write("limits.json", limits) != nil {
++		if h.write("limits.json", stagedLimits{limits, &h.fileLimits}) != nil {
+ 			fail(w, 500, "cannot save limits")
+ 			return
+ 		}
+diff --git a/server/admin_self.go b/server/admin_self.go
+index 56ca16a..bd99661 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -105,6 +105,17 @@ func (s *Service) AttachServerFile(f *ServerFile) {
+ 		return
+ 	}
+ 	f.active = fileHash(b)
++	if h := s.admin; h != nil && h.enabled {
++		var disk v1.ServerConfig
++		if config.LoadConfigure(b, &disk, true) == nil && disk.Complete() == nil {
++			h.fileLimits = limitValues(&disk)
++			var l stagedLimits
++			if raw, e := os.ReadFile(filepath.Join(h.dir, "limits.json")); e == nil && json.Unmarshal(raw, &l) == nil && l.Base == nil && l.valid() {
++				l.Base = &h.fileLimits
++				_ = h.write("limits.json", l)
++			}
++		}
++	}
+ 	s.self = f
+ 	t, e := f.readTrial()
+ 	if e == nil && t.Started && t.After == f.active {
+@@ -266,6 +277,16 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	digest := fileHash(data)
+ 	if r.Method == "GET" {
++		if r.URL.Query().Get("backup") == "" {
++			h := s.admin
++			h.mu.Lock()
++			if h.active != h.fileLimits {
++				current["maxPortsPerClient"] = h.active.MaxPortsPerClient
++				current["userConnTimeout"] = h.active.UserConnTimeout
++				current["vhostHTTPTimeout"] = h.active.VhostHTTPTimeout
++			}
++			h.mu.Unlock()
++		}
+ 		if id := r.URL.Query().Get("backup"); id != "" {
+ 			if !slices.Contains(f.backups(), id) {
+ 				fail(w, 404, "unknown backup")
+@@ -324,6 +345,11 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		return
+ 	}
++	if q.Action == "restart" && f.active == digest {
++		reply(w, 200, true)
++		s.reloadServerFile()
++		return
++	}
+ 	if q.Action != "preview" && q.Action != "apply" && q.Action != "convert" {
+ 		fail(w, 400, "unknown server action")
+ 		return
+@@ -367,13 +393,20 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	ttl := int64(60)
++	var old v1.ServerConfig
++	hot := false
++	if config.LoadConfigure(data, &old, true) == nil && old.Complete() == nil {
++		old.MaxPortsPerClient = c.MaxPortsPerClient
++		old.UserConnTimeout = c.UserConnTimeout
++		hot = reflect.DeepEqual(&old, c)
++	}
+ 	if !reflect.DeepEqual(c.WebServer, s.cfg.WebServer) {
+ 		ttl = 120
+ 	}
+ 	if q.Action != "apply" {
+ 		_ = serverMask(next, nil, false)
+ 		safe, _ := serverEncode(next, format)
+-		reply(w, 200, map[string]any{"text": string(safe), "fields": next, "timeout": ttl, "port": c.WebServer.Port, "restart": true})
++		reply(w, 200, map[string]any{"text": string(safe), "fields": next, "timeout": ttl, "port": c.WebServer.Port, "restart": !hot})
+ 		return
+ 	}
+ 	if f.active != digest {
+@@ -386,6 +419,26 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	t = serverChange{Before: digest, After: fileHash(raw), Backup: id, Deadline: time.Now().Unix() + ttl}
++	if hot {
++		h := s.admin
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		if admin.Replace(f.path, raw) != nil {
++			fail(w, 500, "configuration directory must be writable and support atomic replacement")
++			return
++		}
++		lim := limitValues(c)
++		h.liveLimits.Store(&lim)
++		h.active, h.limits, h.fileLimits = lim, lim, lim
++		f.active = t.After
++		_ = os.Remove(filepath.Join(h.dir, "limits.json"))
++		list := f.backups()
++		for _, entry := range list[min(30, len(list)):] {
++			_ = os.Remove(filepath.Join(f.history(), entry))
++		}
++		reply(w, 200, map[string]any{"digest": f.active, "restart": false})
++		return
++	}
+ 	if f.writeTrial(t) != nil {
+ 		fail(w, 500, "cannot create trial")
+ 		return
+diff --git a/server/control.go b/server/control.go
+index 8f4e8d6..b0ba0eb 100644
+--- a/server/control.go
++++ b/server/control.go
+@@ -635,7 +635,7 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
+ 				return
+ 			}
+ 
+-		case <-time.After(time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second):
++		case <-time.After(time.Duration(ctl.runtimeLimits().UserConnTimeout) * time.Second):
+ 			err = fmt.Errorf("timeout trying to get work connection")
+ 			xl.Warnf("%v", err)
+ 			return
+@@ -866,9 +866,10 @@ func (ctl *Control) RegisterProxy(pxyMsg *msg.NewProxy) (remoteAddr string, err
+ 	}
+ 
+ 	// Check ports used number in each client
+-	if ctl.sessionCtx.ServerCfg.MaxPortsPerClient > 0 {
++	{
++		limit := ctl.runtimeLimits().MaxPortsPerClient
+ 		ctl.mu.Lock()
+-		if ctl.portsUsedNum+pxy.GetUsedPortsNum() > int(ctl.sessionCtx.ServerCfg.MaxPortsPerClient) {
++		if limit > 0 && ctl.portsUsedNum+pxy.GetUsedPortsNum() > int(limit) {
+ 			ctl.mu.Unlock()
+ 			err = fmt.Errorf("exceed the max_ports_per_client")
+ 			return
+@@ -919,9 +920,7 @@ func (ctl *Control) CloseProxy(closeMsg *msg.CloseProxy) (err error) {
+ 		return
+ 	}
+ 
+-	if ctl.sessionCtx.ServerCfg.MaxPortsPerClient > 0 {
+-		ctl.portsUsedNum -= pxy.GetUsedPortsNum()
+-	}
++	ctl.portsUsedNum -= pxy.GetUsedPortsNum()
+ 	delete(ctl.proxies, closeMsg.ProxyName)
+ 	ctl.mu.Unlock()
+ 
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index 6367d52..0b3f40b 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -16,6 +16,8 @@
+    <p>{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。完整替换会重新排版，注释可能丢失。配置目录必须可写。','Leave __FRP_KEEP_SECRET__ unchanged to retain credentials. Full replacement reformats the document and may remove comments. The configuration directory must be writable.')}}</p>
+    <div class="bar">
+     <button @click="run(load)">{{t('重新载入','Reload')}}</button>
++    <button v-if="!doc.deadline" @click="restartPrompt=!restartPrompt">{{t('重启 frps','Restart frps')}}</button>
++    <button v-if="restartPrompt" :disabled="busy" @click="run(restart)">{{t('确认断开连接并重启','Confirm disconnection and restart')}}</button>
+     <button @click="switchMode">{{visual?t('文本编辑','Source'):t('可视化编辑','Form')}}</button>
+     <button @click="download(doc.text,'frps.redacted.'+doc.format)">{{t('导出脱敏配置','Export redacted file')}}</button>
+     <input type="file" accept=".json,.toml,.yaml,.yml" @change="upload">
+@@ -32,11 +34,12 @@
+    </template>
+    <div class="bar">
+     <button :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
+-    <button v-if="review" :disabled="busy||!doc.writable" @click="confirming=true">{{t('应用并重启服务端','Apply and restart server')}}</button>
++    <button v-if="review" :disabled="busy||!doc.writable" @click="review.restart?confirming=true:run(apply)">{{review.restart?t('应用并重启服务端','Apply and restart server'):t('热更新','Apply live')}}</button>
+    </div>
+    <template v-if="review">
+     <div v-if="confirming" class="trial">{{t('确认中断当前连接并试运行？','Interrupt active connections for the trial?')}}<button @click="confirming=false">{{t('取消','Cancel')}}</button><button :disabled="busy" @click="run(apply)">{{t('确认试运行','Start trial')}}</button></div>
+-    <p>{{t('现有连接将短暂中断。请重新登录并确认，超时将自动回滚。面板端口','Connections will be interrupted. Sign in again to confirm before rollback. Dashboard port')}} {{review.port}} · {{review.timeout}} s</p>
++    <p v-if="review.restart">{{t('现有连接将短暂中断。请重新登录并确认，超时将自动回滚。面板端口','Connections will be interrupted. Sign in again to confirm before rollback. Dashboard port')}} {{review.port}} · {{review.timeout}} s</p>
++    <p v-else>{{t('无需重启，新的端口配额和等待超时适用于后续请求。','Live update. Port limits and work connection timeouts affect subsequent requests.')}}</p>
+     <pre>{{changes}}</pre>
+    </template>
+   </template>
+@@ -48,6 +51,11 @@ import {t,stamp,request,download} from '../api/admin'
+ import OptionFields from './OptionFields.vue'
+ import SourceEditor from './SourceEditor.vue'
+ const confirming=ref(false)
++const restartPrompt=ref(false)
++async function restart(){
++ await request('server','POST',{Action:'restart',Digest:doc.value?.digest})
++ restartPrompt.value=false;doc.value=undefined;message.value=t('正在重启，请重新登录','Restarting. Please sign in again.')
++}
+ type Bag=Record<string,any>
+ const doc=ref<Bag>(),review=ref<Bag>(),fields=ref<Bag>({}),text=ref(''),format=ref('toml'),message=ref(''),backup=ref('')
+ const busy=ref(false),visual=ref(false)
+@@ -105,8 +113,9 @@ async function preview(){
+  if(JSON.stringify(payload('preview'))===JSON.stringify(data))review.value=result
+ }
+ async function apply(){
+- if(!review.value||!confirming.value)return
++ if(!review.value||review.value.restart&&!confirming.value)return
+  await request('server','POST',payload('apply'))
++ if(!review.value.restart){await load();message.value=t('已热更新','Updated live');return}
+  message.value=t('试运行即将启动。请重新登录服务端管理并确认。','Trial scheduled. Sign back in to Server management and confirm.')
+  review.value=undefined;doc.value=undefined
+  sessionStorage.setItem('frp.server.trial','1')

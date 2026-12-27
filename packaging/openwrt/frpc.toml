@@ -1,6 +1,6 @@
 # frpc · Replace the address and token before starting.
 serverAddr = "frp.example.com"
-serverPort = 121
+serverPort = 120
 clientID = "@ID@"
 loginFailExit = false
 adminMode = "full"
@@ -13,6 +13,8 @@ transport.tcpMux = true
 transport.poolCount = 1
 transport.tls.enable = true
 transport.tls.useSystemCa = true
+# For pinned enrollment replace useSystemCa with false and set the trusted pin.
+# adminServerPin = ""
 # transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"
 log.to = "console"
 log.level = "info"
