@@ -1,0 +1,580 @@
+diff --git a/client/admin.go b/client/admin.go
+index 1f8f20a..9077887 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -11,6 +11,7 @@ import (
+ 	"path/filepath"
+ 	"reflect"
+ 	"slices"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+@@ -347,8 +348,57 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 				r.Echo = cmd.Probe
+ 				resources = time.Time{}
+ 			}
++			if cmd.Action == "rotate" && cmd.PendingKey != "" && cmd.Version >= r.Attempt {
++				candidate, e := os.ReadFile(path + ".next")
++				if e == nil && digest(candidate) == cmd.PendingKey && admin.Replace(path, candidate) == nil {
++					_ = os.Remove(path + ".next")
++					_ = ctl.Close()
++					return
++				}
++				r.Error = "cannot rotate device key"
++				r.Rotation = ""
++				r.Attempt = cmd.Version
++				next = time.Time{}
++				continue
++			}
+ 			if cmd.Config != nil && cmd.Version > r.Attempt {
+ 				r.Attempt = cmd.Version
++				progress := func(stage string) {
++					r.Sequence++
++					_ = ctl.msgDispatcher.SendAdmin(&admin.Report{Sequence: r.Sequence, Attempt: r.Attempt, Applied: r.Applied, Stage: stage, RunningDigest: r.RunningDigest})
++				}
++				progress("received")
++				if cmd.Action == "restart" {
++					receipt := path + ".restart"
++					version := strconv.FormatUint(cmd.Version, 10)
++					if done, _ := os.ReadFile(receipt); string(done) != version {
++						if admin.Replace(receipt, []byte(version)) != nil {
++							r.Error = "cannot persist restart"
++							next = time.Time{}
++							continue
++						}
++						progress("reconnecting")
++						s.cancel(ErrAdminReload)
++						return
++					}
++				}
++				if cmd.Action == "rotate" {
++					r.Error = ""
++					if candidate, e := deviceKey(path + ".next"); e == nil {
++						r.Rotation = digest([]byte(candidate))
++					} else {
++						r.Error = "cannot create device key"
++					}
++					next = time.Time{}
++					continue
++				}
++				progress("validating")
++				if _, _, err := cmd.Config.Decode(); err != nil {
++					r.Error = "invalid configuration"
++					next = time.Time{}
++					continue
++				}
++				progress("applying")
+ 				var applyErr error
+ 				if isFull {
+ 					applyErr = ctl.applyFile(s, cmd)
+diff --git a/client/admin_file.go b/client/admin_file.go
+index e730476..db1f943 100644
+--- a/client/admin_file.go
++++ b/client/admin_file.go
+@@ -383,6 +383,9 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 		_ = json.Unmarshal(raw, &p)
+ 		return cmd.Paused["*"] || cmd.Paused[p.Name]
+ 	})
++	if cmd.Paused["*"] {
++		cfg.Visitors = nil
++	}
+ 	if e = ctl.applyAdmin(s, cfg); e != nil && changed {
+ 		_ = admin.Replace(path, old)
+ 	}
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index a5f2be7..323ffa4 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -12,7 +12,10 @@ func platformInfo(mode string) *admin.Platform {
+ 	if mode == "" {
+ 		mode = "merge"
+ 	}
+-	p := &admin.Platform{Mode: mode}
++	p := &admin.Platform{Mode: mode, Protocol: 2, Build: admin.BuildRevision, Capabilities: []string{"tasks", "rotate", "diagnose", "reload", "restart", "pause"}}
++	if mode == "full" {
++		p.Capabilities = append(p.Capabilities, "file", "identity", "drift", "trial")
++	}
+ 	read := func(path string) string { b, _ := os.ReadFile(path); return strings.TrimSpace(string(b)) }
+ 	if release := read("/etc/openwrt_release"); release != "" {
+ 		fields := map[string]string{}
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index f38d9ce..e0df18b 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -16,16 +16,17 @@ type Config struct {
+ 	Interval int               `json:"interval"`
+ }
+ type Command struct {
+-	Label      string
+-	Accepted   bool
+-	BaseDigest string
+-	Paused     map[string]bool
+-	Probe      int64
+-	Version    uint64
+-	Config     *Config
+-	Poll       bool
+-	Hello      bool
+-	Reason     string
++	Action, PendingKey string
++	Label              string
++	Accepted           bool
++	BaseDigest         string
++	Paused             map[string]bool
++	Probe              int64
++	Version            uint64
++	Config             *Config
++	Poll               bool
++	Hello              bool
++	Reason             string
+ }
+ type Status struct {
+ 	Name, Type, Phase, Error, Remote string
+@@ -46,6 +47,7 @@ type Stats struct {
+ 	Addresses                                   []string
+ }
+ type Report struct {
++	Stage, Rotation            string
+ 	Label                      string    `json:"-"`
+ 	RunningDigest              string    `json:",omitempty"`
+ 	Trial                      uint64    `json:",omitempty"`
+diff --git a/pkg/admin/settings.go b/pkg/admin/settings.go
+index 7c27a17..70e60a0 100644
+--- a/pkg/admin/settings.go
++++ b/pkg/admin/settings.go
+@@ -60,5 +60,10 @@ func (c *Settings) Validate() error {
+ }
+ 
+ type Platform struct {
++	Protocol                                                                          int
++	Build                                                                             string
++	Capabilities                                                                      []string
+ 	Mode, Distribution, Firmware, Model, Target, Architecture, Manager, LuCI, Package string
+ }
++
++var BuildRevision = "development"
+diff --git a/server/admin.go b/server/admin.go
+index 03ff055..07e5c10 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -23,6 +23,7 @@ import (
+ 
+ type adminReport = admin.Report
+ type deviceInfo struct {
++	Banned, Unbound, Paused                                             bool
+ 	Synced                                                              uint64
+ 	Platform                                                            *admin.Platform
+ 	Digest                                                              string
+@@ -34,6 +35,8 @@ type deviceInfo struct {
+ 	Interval                                                            int
+ }
+ type record struct {
++	Tasks       []task
++	PendingKey  string
+ 	Origin      *loginBinding
+ 	Bindings    []string
+ 	Draft       *admin.Config
+@@ -57,15 +60,16 @@ type runtimeInfo struct {
+ 	States             []admin.Status
+ }
+ type device struct {
+-	events  []adminEvent
+-	changed chan struct{}
+-	series  []bucket
+-	watched time.Time
+-	disk    record
+-	live    runtimeInfo
+-	owner   *Control
+-	wake    chan struct{}
+-	viewed  time.Time
++	inflight uint64
++	events   []adminEvent
++	changed  chan struct{}
++	series   []bucket
++	watched  time.Time
++	disk     record
++	live     runtimeInfo
++	owner    *Control
++	wake     chan struct{}
++	viewed   time.Time
+ }
+ type adminHub struct {
+ 	serverPin string
+@@ -186,13 +190,21 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 	if d == nil {
+ 		d = &device{disk: record{Fingerprint: fp, Info: deviceInfo{ID: id, Registered: now}}}
+ 	}
+-	if d.disk.Fingerprint != fp {
++	if d.disk.Info.Unbound || d.disk.Info.Banned {
++		return nil, errors.New("device management disabled")
++	}
++	if d.disk.Fingerprint != fp && d.disk.PendingKey != fp {
+ 		return nil, errors.New("device identity mismatch")
+ 	}
+ 	if d.owner != nil && d.owner.controlID >= c.controlID {
+ 		return nil, errors.New("stale control")
+ 	}
+ 	v := d.disk
++	if v.PendingKey == fp {
++		v.Fingerprint = fp
++		v.PendingKey = ""
++		v.advance("success", "")
++	}
+ 	i := &v.Info
+ 	if v.Origin == nil {
+ 		v.Origin = &loginBinding{i.User, i.ClientID}
+@@ -210,6 +222,7 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 		return nil, errors.New("cannot persist device")
+ 	}
+ 	d.disk = v
++	d.inflight = 0
+ 	d.live = runtimeInfo{Online: true, Cursor: d.live.Cursor, Disconnected: d.live.Disconnected}
+ 	d.event("connected", 0)
+ 	d.owner = c
+@@ -284,7 +297,13 @@ func (h *adminHub) serveControl(c *Control) {
+ 			if r.Echo > 0 && r.Echo == poll.UnixNano() {
+ 				d.live.RTT = float64(time.Since(poll).Microseconds()) / 1000
+ 			}
+-			if r.Attempt != d.live.Attempt {
++			h.taskReport(d, r)
++			if r.Stage != "" {
++				d.inflight = r.Attempt
++				h.mu.Unlock()
++				continue
++			}
++			if r.Stage == "" && (r.Applied != d.live.Applied || r.Error != d.live.Error) {
+ 				if r.Error != "" {
+ 					d.event("apply failed", int(r.Attempt))
+ 				} else {
+@@ -320,12 +339,23 @@ func (h *adminHub) serveControl(c *Control) {
+ 			poll = time.Now()
+ 			cmd.Probe = poll.UnixNano()
+ 		}
+-		if d.disk.Info.Revision > d.live.Attempt {
++		if d.disk.Info.Revision > max(d.live.Attempt, d.inflight) || d.disk.PendingKey != "" {
++			if len(d.disk.Tasks) > 0 && !d.disk.Tasks[0].finished() {
++				t := d.disk.Tasks[0]
++				if t.State == "waiting" {
++					h.progress(d, "sent", "")
++				}
++				cmd.Action = t.Action
++			}
++			cmd.PendingKey = d.disk.PendingKey
+ 			snapshot := h.effective(d)
+ 			if d.disk.Info.Platform != nil && d.disk.Info.Platform.Mode == "full" {
+ 				snapshot = d.disk.Config
+ 				cmd.BaseDigest = d.disk.BaseDigest
+ 				cmd.Paused = h.blocked[d.disk.Info.ID]
++				if d.disk.Info.Paused {
++					cmd.Paused = map[string]bool{"*": true}
++				}
+ 			}
+ 			cmd.Config = &snapshot
+ 			cmd.Version = d.disk.Info.Revision
+diff --git a/server/admin_access.go b/server/admin_access.go
+index 94dcdf9..0b19bf4 100644
+--- a/server/admin_access.go
++++ b/server/admin_access.go
+@@ -104,6 +104,7 @@ func (g *adminGate) log(user string, r *http.Request, status int) {
+ 	}
+ 	op := r.URL.Query().Get("op")
+ 	switch op {
++	case "cancel", "retry", "reload", "restart", "pause", "resume", "rotate", "disconnect", "ban", "unban", "bind", "unbind":
+ 	case "backup", "apply", "preview", "convert", "user", "token", "otp", "remove", "revoke", "server", "policy", "reset":
+ 	default:
+ 		op = ""
+diff --git a/server/admin_binding.go b/server/admin_binding.go
+index 773120b..7a6b33b 100644
+--- a/server/admin_binding.go
++++ b/server/admin_binding.go
+@@ -93,4 +93,5 @@ func (h *adminHub) reconcileSnapshot(v *record, r admin.Report) {
+ 	}
+ 	v.BaseDigest = r.Digest
+ 	i.Revision++
++	v.begin("reconcile")
+ }
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index beeecc0..8921e6d 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -27,6 +27,7 @@ func (h *adminHub) enforce(id string, d *device) {
+ 	}
+ 	v := d.disk
+ 	v.Info.Revision++
++	v.begin("quota")
+ 	if h.store(v) != nil {
+ 		return
+ 	}
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+index 30d2dad..9facf33 100644
+--- a/server/admin_policy.go
++++ b/server/admin_policy.go
+@@ -191,9 +191,16 @@ func (h *adminHub) exceeded(id string) map[string]bool {
+ 	}
+ 	return paused
+ }
+-func (h *adminHub) paused(id, name string) bool { return h.blocked[id]["*"] || h.blocked[id][name] }
++func (h *adminHub) paused(id, name string) bool {
++	return h.blocked[id]["*"] || h.blocked[id][name] || h.items[id] != nil && h.items[id].disk.Info.Paused
++}
+ func (h *adminHub) effective(d *device) admin.Config {
+ 	cfg := d.disk.Config
++	if d.disk.Info.Paused {
++		cfg.Proxies = nil
++		cfg.Visitors = nil
++		return cfg
++	}
+ 	id := d.disk.Info.ID
+ 	if len(h.blocked[id]) == 0 {
+ 		return cfg
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+new file mode 100644
+index 0000000..54709da
+--- /dev/null
++++ b/server/admin_tasks.go
+@@ -0,0 +1,196 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"net/http"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++type task struct {
++	Revision              uint64
++	At, Updated           int64
++	Action, State, Reason string
++	Steps                 []string
++}
++
++func (t task) finished() bool {
++	return slices.Contains([]string{"success", "failed", "rollback", "cancelled"}, t.State)
++}
++func (v *record) advance(state, reason string) bool {
++	if len(v.Tasks) == 0 || v.Tasks[0].finished() || v.Tasks[0].State == state {
++		return false
++	}
++	v.Tasks = slices.Clone(v.Tasks)
++	t := &v.Tasks[0]
++	t.State, t.Reason, t.Updated = state, reason, time.Now().Unix()
++	t.Steps = append(slices.Clone(t.Steps[:min(15, len(t.Steps))]), state)
++	return true
++}
++func (v *record) begin(op string) {
++	v.advance("cancelled", "superseded")
++	v.Tasks = append([]task{{Revision: v.Info.Revision, Action: op, At: time.Now().Unix()}}, v.Tasks[:min(99, len(v.Tasks))]...)
++	v.advance("waiting", "")
++}
++func (h *adminHub) progress(d *device, state, why string) {
++	v := d.disk
++	if v.advance(state, why) && h.store(v) == nil {
++		d.disk = v
++		d.event(state, int(v.Info.Revision))
++	}
++}
++func (h *adminHub) taskReport(d *device, r admin.Report) {
++	v := d.disk
++	if len(v.Tasks) == 0 || v.Tasks[0].finished() || v.Tasks[0].Revision != v.Info.Revision {
++		return
++	}
++	if r.Trial == v.Info.Revision {
++		h.progress(d, "reconnecting", "")
++		return
++	}
++	if r.Attempt != v.Info.Revision {
++		return
++	}
++	if r.Rotation != "" && validID(r.Rotation) && v.Tasks[0].Action == "rotate" && v.PendingKey == "" {
++		v.PendingKey = r.Rotation
++		v.advance("reconnecting", "")
++		if h.store(v) == nil {
++			d.disk = v
++		}
++		return
++	}
++	if r.Stage != "" && r.Stage != "reconnecting" && r.Stage != "applying" && r.Stage != "validating" && r.Stage != "received" {
++		return
++	}
++	if r.Error != "" {
++		state := "failed"
++		if strings.Contains(r.Error, "rolled back") {
++			state = "rollback"
++		}
++		reason := "client rejected change"
++		for _, hint := range []string{"rolled back", "local configuration changed", "not approved", "requires local", "invalid", "file busy", "cannot", "missing local secret", "trial pending", "conflict", "registration", "blocked", "failed"} {
++			if strings.Contains(r.Error, hint) {
++				reason = hint
++				break
++			}
++		}
++		h.progress(d, state, reason)
++	} else if r.Applied == r.Attempt {
++		h.progress(d, "success", "")
++	} else if slices.Contains([]string{"received", "validating", "applying", "reconnecting"}, r.Stage) {
++		h.progress(d, r.Stage, "")
++	}
++}
++func (h *adminHub) denied(user, client string) bool {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	d := h.items[h.resolve(identity(user, client))]
++	return d != nil && d.disk.Info.Banned
++}
++func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
++	if !h.enabled || actor(r).Role != "admin" {
++		fail(w, 403, "administrator required")
++		return
++	}
++	id, op := r.URL.Query().Get("id"), r.URL.Query().Get("op")
++	var req struct{ Revision uint64 }
++	if r.Method != "GET" && !parseBody(w, r, &req, 2048) {
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if r.Method == "GET" {
++		out := map[string][]task{}
++		for key, d := range h.items {
++			if id == "" || key == id {
++				out[key] = d.disk.Tasks
++			}
++		}
++		reply(w, 200, out)
++		return
++	}
++	d := h.items[id]
++	if d == nil {
++		fail(w, 404, "unknown device")
++		return
++	}
++	v := d.disk
++	i := &v.Info
++	if req.Revision != i.Revision {
++		fail(w, 409, "configuration changed")
++		return
++	}
++	if i.Unbound && op != "bind" && op != "ban" && op != "unban" {
++		fail(w, 409, "device unbound")
++		return
++	}
++	if v.PendingKey != "" {
++		fail(w, 409, "identity change pending")
++		return
++	}
++	action := op
++	closeControl, immediate := false, false
++	switch op {
++	case "cancel":
++		if len(v.Tasks) == 0 || v.Tasks[0].State != "waiting" || len(v.History) == 0 || v.Tasks[0].Action != "publish" {
++			fail(w, 409, "only unsent changes can be cancelled")
++			return
++		}
++		v.advance("cancelled", "")
++		old := v.History[0]
++		v.remember()
++		v.Config = old.Config
++		i.Label, i.Group, i.Tags, i.Interval = old.Label, old.Group, old.Tags, old.Config.Interval
++		v.BaseDigest = i.Digest
++		action = "restore"
++	case "retry":
++		if len(v.Tasks) == 0 || !slices.Contains([]string{"failed", "rollback"}, v.Tasks[0].State) || i.Drift {
++			fail(w, 409, "review drift or task status")
++			return
++		}
++		action = v.Tasks[0].Action
++	case "reload":
++	case "pause", "resume":
++		i.Paused = op == "pause"
++	case "restart", "rotate":
++		if i.Platform == nil || i.Platform.Protocol < 2 {
++			fail(w, 409, "upgrade client first")
++			return
++		}
++	case "ban", "unban":
++		i.Banned = op == "ban"
++		closeControl, immediate = i.Banned, true
++	case "unbind", "bind":
++		i.Unbound = op == "unbind"
++		closeControl, immediate = i.Unbound, true
++	case "disconnect":
++		if d.owner == nil {
++			fail(w, 409, "offline")
++			return
++		}
++		closeControl, immediate = true, true
++	default:
++		fail(w, 400, "unknown action")
++		return
++	}
++	if !immediate {
++		i.Revision++
++	}
++	v.begin(action)
++	if immediate {
++		v.advance("success", "")
++	}
++	if h.store(v) != nil {
++		fail(w, 500, "cannot persist task")
++		return
++	}
++	d.install(v)
++	d.event(op, int(i.Revision))
++	if closeControl && d.owner != nil {
++		go d.owner.Close()
++	}
++	reply(w, 200, i)
++}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 9ac3023..52039a6 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -106,6 +106,10 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 		}
+ 		v := d.disk
+ 		i := &v.Info
++		if i.Unbound || v.PendingKey != "" {
++			fail(w, 409, "device unavailable")
++			return
++		}
+ 		if q.Revision != i.Revision || seen[q.ID] {
+ 			fail(w, 409, "configuration changed or duplicate device")
+ 			return
+@@ -182,6 +186,7 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			targets[key] = true
+ 		}
+ 		i.Revision++
++		v.begin("publish")
+ 		i.Interval = v.Config.Interval
+ 		i.Label, i.Group, i.Tags = q.Label, q.Group, q.Tags
+ 		if !h.available(v, h.rules) {
+diff --git a/server/api_router.go b/server/api_router.go
+index 64c879c..2795b82 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -42,6 +42,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
+ 		subRouter.HandleFunc("/admin/server", svr.serverFile).Methods("GET", "POST")
++		subRouter.HandleFunc("/admin/fleet", svr.admin.fleet).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
+ 		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+diff --git a/server/service.go b/server/service.go
+index 267dcf5..8500deb 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -1008,6 +1008,9 @@ func (svr *Service) RegisterControl(
+ 	if err := authVerifier.VerifyLogin(loginMsg); err != nil {
+ 		return nil, err
+ 	}
++	if svr.admin != nil && svr.admin.enabled && svr.admin.denied(loginMsg.User, loginMsg.ClientID) {
++		return nil, fmt.Errorf("client access disabled")
++	}
+ 
+ 	ctl, err := NewControl(ctx, &SessionContext{
+ 		admin:          svr.admin,

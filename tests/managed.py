@@ -604,6 +604,7 @@ adminLegacyPort = 17621
         Path(path).write_text(f"""
 serverAddr = "127.0.0.1"
 serverPort = {port}
+loginFailExit = {str(name=="rejected").lower()}
 adminMode = "full"
 adminServerPin = "{fingerprint}"
 transport.protocol = "{protocol}"
@@ -648,6 +649,28 @@ auth.token = "integration"
     wait(lambda: details()["Applied"]>rev and details()["Stats"]["Pool"]==3)
     assert details()["RunningDigest"]==details()["Digest"]
     print("OK: identity migration, collision rejection, server-first backup and local-first live drift")
+    fleet="/admin/fleet?id="+device["ID"]
+    def tasks():
+        return call(fleet)[device["ID"]]
+    def action(op):
+        return call(fleet+"&op="+op,dict(Revision=details()["Revision"]))
+    old_key=Path("tcp.toml.device").read_bytes()
+    for op in ("pause","resume","rotate","restart","reload"):
+        rev=action(op)["Revision"]
+        wait(lambda: details()["Applied"]==rev and tasks()[0]["State"]=="success")
+    assert old_key!=Path("tcp.toml.device").read_bytes()
+    assert "validating" in tasks()[0]["Steps"]
+    action("ban")
+    wait(lambda: not details()["Online"])
+    cfg=details()["Config"]
+    cfg["common"]["transport"]["poolCount"]=5
+    configure(cfg)
+    assert tasks()[0]["State"]=="waiting"
+    action("cancel")
+    assert tasks()[1]["State"]=="cancelled" and details()["Config"]["common"]["transport"]["poolCount"]==3
+    action("unban")
+    wait(lambda: details()["Online"] and details()["Applied"]==details()["Revision"])
+    print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)
     assert "integration" not in initial["text"] and "integration" not in json.dumps(initial["fields"])
