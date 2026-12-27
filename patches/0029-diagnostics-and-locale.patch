@@ -1,0 +1,310 @@
+diff --git a/client/admin_file.go b/client/admin_file.go
+index db1f943..d9e4cf1 100644
+--- a/client/admin_file.go
++++ b/client/admin_file.go
+@@ -317,6 +317,10 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 		return errors.New("destination not approved locally")
+ 	}
+ 	next, e := stageDocument(obj, &cfg, path)
++	next = admin.PreserveNotes(old, next, strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), "."))
++	if len(next) > 96<<10 {
++		return invalidFile
++	}
+ 	if e != nil {
+ 		return e
+ 	}
+diff --git a/pkg/admin/comments.go b/pkg/admin/comments.go
+new file mode 100644
+index 0000000..2d1cd4e
+--- /dev/null
++++ b/pkg/admin/comments.go
+@@ -0,0 +1,33 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++	"bytes"
++	"strings"
++)
++
++// Keep standalone comments in canonical output. Avoid extracting anything
++// inside multiline strings, including credential values or PEM material.
++func PreserveNotes(before, after []byte, format string) []byte {
++	if format != "toml" && format != "yaml" && format != "yml" {
++		return after
++	}
++	if bytes.Contains(before, []byte("\"\"\"")) || bytes.Contains(before, []byte("'''")) {
++		return after
++	}
++	notes := []string{}
++	for line := range strings.SplitSeq(string(before), "\n") {
++		text := strings.TrimSpace(line)
++		if text == "" {
++			continue
++		}
++		if !strings.HasPrefix(text, "#") {
++			break
++		}
++		notes = append(notes, line)
++	}
++	if len(notes) == 0 {
++		return after
++	}
++	return append([]byte(strings.Join(notes, "\n")+"\n"), after...)
++}
+diff --git a/server/admin_binding.go b/server/admin_binding.go
+index 7a6b33b..99aee0c 100644
+--- a/server/admin_binding.go
++++ b/server/admin_binding.go
+@@ -59,7 +59,7 @@ func (h *adminHub) reconcileSnapshot(v *record, r admin.Report) {
+ 		v.BaseDigest = r.Digest
+ 		i.Interval = r.Local.Interval
+ 	}
+-	if r.Applied == i.Revision && r.Applied != 0 && r.RunningDigest == r.Digest && r.Error == "" && i.Synced != r.Applied {
++	if r.Applied == i.Revision && r.Applied != 0 && (r.RunningDigest == r.Digest || r.RunningDigest == "") && r.Error == "" && i.Synced != r.Applied {
+ 		v.BaseDigest = r.Digest
+ 		i.Synced = r.Applied
+ 	}
+@@ -81,7 +81,7 @@ func (h *adminHub) reconcileSnapshot(v *record, r admin.Report) {
+ 	if policy == "local" {
+ 		candidate := *v
+ 		candidate.Config = *r.Local
+-		if candidate.targetID() != identity(i.User, i.ClientID) || !h.available(candidate, h.rules) {
++		if candidate.targetID() != identity(i.User, i.ClientID) || !h.available(candidate, h.rules) || h.conflicts([]record{candidate}) {
+ 			return
+ 		}
+ 		v.remember()
+diff --git a/server/admin_format.go b/server/admin_format.go
+new file mode 100644
+index 0000000..dc35875
+--- /dev/null
++++ b/server/admin_format.go
+@@ -0,0 +1,35 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"regexp"
++	"strconv"
++
++	"github.com/pelletier/go-toml/v2"
++)
++
++var yamlLine = regexp.MustCompile(`line ([0-9]+)`)
++
++func formatProblem(raw []byte, err error) error {
++	var tomlErr *toml.DecodeError
++	var syntax *json.SyntaxError
++	var line int
++	switch {
++	case errors.As(err, &tomlErr):
++		line, _ = tomlErr.Position()
++	case errors.As(err, &syntax):
++		line = 1 + bytes.Count(raw[:min(len(raw), int(syntax.Offset))], []byte("\n"))
++	case err != nil:
++		if m := yamlLine.FindStringSubmatch(err.Error()); len(m) == 2 {
++			line, _ = strconv.Atoi(m[1])
++		}
++	}
++	if line > 0 {
++		return fmt.Errorf("invalid syntax at line %d", line)
++	}
++	return errors.New("invalid format or fields")
++}
+diff --git a/server/admin_secrets.go b/server/admin_secrets.go
+index 8d2f2e1..a5ac8b6 100644
+--- a/server/admin_secrets.go
++++ b/server/admin_secrets.go
+@@ -17,7 +17,7 @@ import (
+ func hide(m, old map[string]any, restore, private bool) error {
+ 	for k, v := range m {
+ 		key := strings.ToLower(k)
+-		sensitive := private || strings.Contains(key, "secret") || strings.Contains(key, "password") || strings.HasSuffix(key, "key") || key == "token" || key == "value" || key == "proxyurl" || key == "authorization" || key == "cookie" || key == "metadatas" || key == "annotations" || key == "set" || key == "additionalendpointparams"
++		sensitive := private || strings.Contains(key, "secret") || strings.Contains(key, "password") || strings.HasSuffix(key, "key") || key == "token" || key == "value" || key == "proxyurl" || key == "authorization" || key == "cookie" || key == "metadatas" || key == "annotations" || key == "set" || key == "additionalendpointparams" || key == "admintokens" || key == "adminwebhook"
+ 		switch x := v.(type) {
+ 		case string:
+ 			if !sensitive || x == "" {
+diff --git a/server/admin_self.go b/server/admin_self.go
+index c6eddb6..44e2ec0 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -146,7 +146,7 @@ func serverMap(data []byte, format string) (map[string]any, error) {
+ 		return nil, errors.New("unsupported file format")
+ 	}
+ 	if e != nil || obj == nil {
+-		return nil, errors.New("parse error")
++		return nil, formatProblem(data, e)
+ 	}
+ 	return obj, nil
+ }
+@@ -378,11 +378,23 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		reply(w, 200, string(b))
+ 		return
+ 	}
+-	if e != nil || serverMask(next, current, true) != nil {
++	if e != nil {
++		fail(w, 422, e.Error())
++		return
++	}
++	if serverMask(next, current, true) != nil {
+ 		fail(w, 422, "invalid document or secret placeholder")
+ 		return
+ 	}
+ 	raw, e := serverEncode(next, format)
++	if q.Backup == "" && format == q.Format {
++		raw = admin.PreserveNotes([]byte(q.Text), raw, format)
++		if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("#")) {
++			raw = admin.PreserveNotes(data, raw, format)
++		}
++	} else if q.Backup == "" {
++		raw = admin.PreserveNotes(data, raw, format)
++	}
+ 	if e != nil {
+ 		fail(w, 422, "cannot encode configuration")
+ 		return
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 9df73ff..6c4b76c 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -237,17 +237,20 @@ func convert(format, source string, c *admin.Config) (string, error) {
+ 		b := []byte(source)
+ 		switch format {
+ 		case "toml":
+-			if toml.Unmarshal(b, &data) != nil {
+-				return "", bad
++			if err := toml.Unmarshal(b, &data); err != nil {
++				return "", formatProblem(b, err)
+ 			}
+ 		case "yaml":
+ 			dec := yaml.NewDecoder(bytes.NewReader(b))
+-			if dec.Decode(&data) != nil || dec.Decode(new(any)) != io.EOF {
++			if err := dec.Decode(&data); err != nil {
++				return "", formatProblem(b, err)
++			}
++			if dec.Decode(new(any)) != io.EOF {
+ 				return "", bad
+ 			}
+ 		case "json":
+-			if json.Unmarshal(b, &data) != nil {
+-				return "", bad
++			if err := json.Unmarshal(b, &data); err != nil {
++				return "", formatProblem(b, err)
+ 			}
+ 		default:
+ 			return "", bad
+@@ -339,7 +342,11 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 			d.disk = v
+ 		}
+-		reply(w, 200, d.disk.Draft)
++		if d.disk.Draft != nil {
++			reply(w, 200, safeConfig(*d.disk.Draft))
++		} else {
++			reply(w, 200, nil)
++		}
+ 		return
+ 	case "schema":
+ 		reply(w, 200, v1.AdminSchema())
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index 72fdf4a..0f190cc 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -13,10 +13,10 @@ export async function request<T>(path:string,method='GET',body?:unknown,poll=fal
+   const res=await sessionFetch('../admin/'+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},poll)
+   const data=await res.json()
+   if(!res.ok){
+-    if(res.status===409)throw new Error(data.error||t('版本冲突','Revision conflict'))
++    if(res.status===409)throw new Error(message(data.error)||t('版本冲突','Revision conflict'))
+     if(res.status===429)throw new Error(t('登录尝试过多，请稍后再试。','Too many attempts. Try later.'))
+     if(res.status===401)throw new Error(t('请检查用户名和密码或动态口令。','Check your credentials or verification code.'))
+-    throw new Error(data.error||res.statusText)
++    throw new Error(message(data.error||res.statusText))
+   }
+   return data as T
+ }
+@@ -26,6 +26,23 @@ export async function logout(){
+ }
+ export const english=ref(localStorage.getItem('frp.language')==='en')
+ export function t(zh:string,en:string){return english.value?en:zh}
++const messages:Record<string,string>={
++ 'client identity already reserved':'目标身份已被占用，请检查其他设备或待迁移记录','mapping name, port or domain conflict':'映射名、端口或域名冲突，请检查其他设备和服务端端口限制','local configuration changed; reload before replacing':'本地配置已变更，重新加载并核对差异后再提交','configuration changed or duplicate device':'版本已变更或设备重复，请刷新列表','configuration changed':'版本已变更，请刷新','reserved port or domain':'端口或域名已预留','reserved port':'端口已预留','reserved domain':'域名已预留','configuration too large':'配置超出容量限制','no previous revision':'没有可恢复的版本','unknown device':'设备不存在','unknown mapping':'映射不存在','invalid or oversized request':'请求字段有误或超出大小限制','secret required for new or renamed entry':'新增或改名时需重新输入凭据','missing local secret':'找不到原有本地凭据，请重新填写','invalid document or secret placeholder':'配置内容或凭据占位符无效','invalid format or fields':'格式或字段有误','standalone TOML, YAML or JSON required':'需要独立的 TOML、YAML 或 JSON 文件','full mode required':'请启用 full 完全托管模式','missing runtime settings':'缺少运行参数','configuration directory must be writable and support atomic replacement':'配置目录需要支持写入与原子替换，请检查容器目录挂载','confirm or revert pending trial':'请先确认或回滚正在试运行的配置','trial is not active':'试运行已结束或尚未启动','disk differs from running configuration':'磁盘与运行配置不一致，请先核对外部变更','configuration rolled back; publish a new revision':'已自动回滚，请修正配置后发布新版本','local configuration changed; reload and reconcile':'本地配置已变更，请重新加载并核对','file or privilege requires local approval':'文件路径或权限需本地授权','destination not approved locally':'迁移目标尚未在客户端授权','file busy':'文件正在被修改','invalid server settings':'服务端配置未通过校验','invalid server fields':'服务端字段或字段类型错误','dashboard and authentication must remain enabled':'必须保留面板和认证配置','file location requires local provisioning':'文件路径需要在本机预置','invalid certificate paths':'无效的证书文件路径','invalid identity or conflict policy':'身份或冲突策略无效',
++ 'device unavailable':'设备暂不可操作','device unbound':'设备已解绑','identity change pending':'等待设备完成密钥轮换','diagnostic busy':'正在诊断，请稍后重试','diagnostic timeout':'诊断超时','online synchronized device required':'请等待设备上线并完成配置同步','only unsent changes can be cancelled':'只有未发送的变更可以取消','upgrade client first':'请先升级客户端','review drift or task status':'请核对本地变更与任务状态','release metadata unavailable':'无法获取发行信息','unverified release metadata':'无法核验发行信息','release digest mismatch':'发行包摘要不匹配','invalid release tag':'发行版本格式错误','no matching release asset':'未找到兼容发行包','insufficient privileges':'权限不足','administrator required':'需要管理员权限','administrator required for client settings':'修改客户端全局设置需要管理员权限','invalid credentials':'账号或凭据有误','invalid code':'验证码错误','password must be 12..72 bytes':'密码长度应为 12 到 72 字节','management disabled':'管理功能未启用','configure dashboard credentials and frp authentication':'请设置面板凭据和 FRP 认证',
++ running:'运行中',new:'启动中',offline:'离线','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败','port already used':'端口已占用','port not allowed':'端口未授权','port unavailable':'端口不可用','already exists':'名称已存在','reserved resource or quota reached':'资源已预留或达到配额','connection refused':'连接被拒绝',timeout:'超时','health check':'健康检查','proxy failed':'映射失败',
++ tasks:'任务',rotate:'密钥轮换',diagnose:'诊断',reload:'重载',restart:'重启',pause:'暂停',file:'文件托管',identity:'身份迁移',drift:'漂移检测',trial:'试运行'
++}
++export function message(s?:string):string{
++ if(!s||english.value)return s||''
++ if(messages[s])return messages[s]
++ const line=s.match(/invalid syntax at line (\d+)/)
++ if(line)return '语法错误，第 '+line[1]+' 行'
++ const item=s.match(/^(proxy|visitor) (\d+): (.*)$/)
++ if(item)return (item[1]==='proxy'?'映射':'访问者')+' '+item[2]+' · '+message(item[3])
++ if(s.startsWith('invalid '))return '参数无效，请检查配置 · '+s.slice(8)
++ if(s.startsWith('cannot '))return '操作未完成，请检查权限与存储空间 · '+s.slice(7)
++ return s
++}
+ export function proxyStatus(status:string){
+  switch(status){
+  case 'online':return t('在线','Online')
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 5b5966d..bdaa9dc 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -72,7 +72,7 @@
+             <div><small>{{t('Go 堆 / Goroutines','Go heap / goroutines')}}</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
+           </div>
+           <p>{{t('上报 ','Report ')}}{{stamp(device.Last)}} · {{device.Online?t('当前','Current'):t('离线前','Last')}}{{t('运行状态 ',' states ')}}{{device.States?.length||0}}{{t(' 条 · 已应用 v',' · Applied v')}}{{device.Applied}}{{t(' / 目标 v',' / Desired v')}}{{device.Revision}}</p>
+-          <el-alert v-if="device.Error" :title="device.Error" type="error" :closable="false"/>
++          <el-alert v-if="device.Error" :title="message(device.Error)" type="error" :closable="false"/>
+           <details>
+             <summary>{{t('系统、网络与注册信息','System, network and registration')}}</summary>
+             <dl>
+@@ -99,7 +99,7 @@
+             <el-button :disabled="!device.CanUndo||saving" @click="confirmChange(t('恢复上一个配置版本？','Restore the previous revision?'),undefined,true)">{{t('回滚','Undo')}}</el-button>
+           </div>
+           <p>{{status(device)}} · {{t('设备 ID','Device ID')}} {{device.ID}} · {{t('管理协议','Management protocol')}} {{device.Platform?.Protocol||1}} · {{device.Platform?.Build||t('旧版','Legacy')}}</p>
+-          <p>{{t('接入监听','Listener')}} {{device.Endpoint||'—'}} · {{t('能力','Capabilities')}} {{device.Platform?.Capabilities||'—'}}</p>
++          <p>{{t('接入监听','Listener')}} {{device.Endpoint||'—'}} · {{t('能力','Capabilities')}} {{device.Platform?.Capabilities?.map(message).join(' · ')||'—'}}</p>
+           <p v-if="!device.Online">{{t('设备离线。保存的配置将在下次认证成功后同步。','Offline. Changes will sync on the next authenticated connection.')}}</p>
+           <div v-for="kind in kinds" :key="kind">
+             <div class="top">
+@@ -123,7 +123,7 @@
+           </div>
+           <details v-if="device.States?.length">
+             <summary>{{t('全部运行记录（含本地代理）','All states including local proxies')}}</summary>
+-            <div v-for="s in device.States" :key="s.Type+s.Name" class="line">{{s.Name}} · {{s.Type}} · {{s.Phase}} {{s.Remote}} {{s.Error}}</div>
++            <div v-for="s in device.States" :key="s.Type+s.Name" class="line">{{s.Name}} · {{s.Type}} · {{message(s.Phase)}} {{s.Remote}} {{message(s.Error)}}</div>
+           </details>
+         </div>
+       </template>
+@@ -180,7 +180,7 @@
+ <script setup lang="ts">
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {useRoute} from 'vue-router'
+-import {request,t,identity} from '../api/admin'
++import {request,t,identity,message} from '../api/admin'
+ import {status} from '../api/fleet'
+ import TaskDesk from './TaskDesk.vue'
+ const locationHost=location.host
+@@ -219,7 +219,7 @@ type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],int
+ interface Device {
+  Endpoint?:string
+  Banned?:boolean;Paused?:boolean;Unbound?:boolean
+- Tags?:string[]; RTT:number; Platform?:Record<string,string>; Local?:Config; Drift?:boolean; Digest?:string
++ Tags?:string[]; RTT:number; Platform?:Record<string,any>; Local?:Config; Drift?:boolean; Digest?:string
+  ID:string; Label:string; Group:string; ClientID:string; User:string; IP:string; Host:string; OS:string; Arch:string
+  Version:string; Wire:string; Online:boolean; Registered:number; Connected:number; Last:number; Disconnected:number
+  Applied:number; Revision:number; Error:string; Config?:Config; CanUndo:boolean; Interval:number
+@@ -274,7 +274,7 @@ function phase(e:Entry,k:Kind){
+   if(e.enabled===false)return t('已停用','Disabled')
+   const state=d.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&s.Name===e.name)
+   const phases:Record<string,string>={new:t('启动中','Starting'),running:t('运行中','Running'),'start error':t('启动失败','Start failed'),'wait start':t('等待注册','Registering'),'check failed':t('健康检查失败','Health check failed')}
+-  return state?.Error||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')
++  return message(state?.Error)||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')
+ }
+ let generation=0,timer:number|undefined
+ async function select(key:string){

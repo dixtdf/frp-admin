@@ -716,6 +716,8 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     assert call("/admin/release?op=info&id="+device["ID"])["role"]=="frpc"
     call("/admin/release?tag=untrusted",status=422)
     assert initial["writable"] and initial["build"]
+    syntax=call(endpoint,dict(Action="preview",Digest=initial["digest"],Format="toml",Text="a = 1\nb = [}"),status=422)
+    assert "line 2" in syntax["error"]
     for fmt in ("json","yaml","toml"):
         converted=call(endpoint,dict(Action="convert",Format=initial["format"],Text=initial["text"],Output=fmt,Digest=initial["digest"]))
         assert "adminPortReuse" in converted and "integration" not in converted
