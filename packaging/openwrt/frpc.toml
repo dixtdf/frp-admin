@@ -1,0 +1,25 @@
+# frpc · Replace the address and token before starting.
+serverAddr = "frp.example.com"
+serverPort = 121
+clientID = "@ID@"
+loginFailExit = false
+adminMode = "full"
+adminLowPower = true
+adminKeyFile = "/etc/frp-admin/device.key"
+auth.method = "token"
+auth.token = ""
+transport.protocol = "tcp"
+transport.tcpMux = true
+transport.poolCount = 1
+transport.tls.enable = true
+transport.tls.useSystemCa = true
+# transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"
+log.to = "console"
+log.level = "info"
+
+# [[proxies]]
+# name = "example"
+# type = "tcp"
+# localIP = "127.0.0.1"
+# localPort = 8080
+# remotePort = 18080

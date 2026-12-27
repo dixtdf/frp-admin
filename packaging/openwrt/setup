@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 077
+role=@ROLE@
+dir=/etc/frp-admin
+mkdir -p "$dir"
+file=$dir/$role.toml
+if [ ! -s "$file" ];then
+    host=$(cat /proc/sys/kernel/hostname | tr -cd 'A-Za-z0-9_-' | cut -c1-32)
+    suffix=$(cut -c1-8 /proc/sys/kernel/random/uuid)
+    sed "s/@ID@/${host:-OpenWrt}-$suffix/g" "/usr/share/frp-admin/$role.toml" >"$file.init"
+    mv "$file.init" "$file"
+fi
+chmod 600 "$file"

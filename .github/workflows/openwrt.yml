@@ -12,6 +12,12 @@ jobs:
         with:
           persist-credentials: false
       - run: bash packaging/openwrt/tools.sh
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-user
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-user fakeroot
+      - name: Smoke test packaging with released amd64 programs
+        run: |
+          mkdir -p work/bin
+          curl -fsSL --retry 3 https://github.com/dixtdf/frp-admin/releases/download/v0.72.1-admin.3/frp_0.72.1_linux_amd64.tar.gz | tar -xz --strip-components=1 -C work/bin
+          for p in frpc frps; do mv work/bin/$p work/bin/${p}_linux_amd64; done
+          SMOKE=1 python3 packaging/openwrt/build.py work/bin v0.72.1-admin.4
       - run: bash tests/router-vm.sh 24.10.0
       - run: bash tests/router-vm.sh 25.12.0

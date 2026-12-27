@@ -1,0 +1,17 @@
+# frps · Set unique credentials and your own TLS certificate.
+bindAddr = "0.0.0.0"
+bindPort = 121
+auth.method = "token"
+auth.token = ""
+transport.tls.force = true
+# transport.tls.certFile = "/etc/frp-admin/server.crt"
+# transport.tls.keyFile = "/etc/frp-admin/server.key"
+webServer.addr = "127.0.0.1"
+webServer.port = 120
+webServer.user = "admin"
+webServer.password = ""
+adminStore = "/etc/frp-admin/devices"
+log.to = "console"
+log.level = "info"
+# vhostHTTPPort = 10080
+# vhostHTTPSPort = 10443

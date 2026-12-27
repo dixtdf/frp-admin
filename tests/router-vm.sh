@@ -24,8 +24,8 @@ qemu-system-x86_64 -m 512 -smp 2 -cpu max -nographic -no-reboot \
 pid=$!
 trap 'kill "$pid" || true' EXIT
 sshargs=(-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o BatchMode=yes -i "work/key-$v" root@127.0.0.1)
-guest(){ ssh "${sshargs[@]}" "$@"; }
-for i in {1..48};do
+guest(){ timeout 6 ssh "${sshargs[@]}" "$@"; }
+for i in {1..19};do
  if guest "ubus call system board && ls /www && ls /usr/libexec/rpcd" 2>/dev/null;then break;fi
  sleep 2
 done

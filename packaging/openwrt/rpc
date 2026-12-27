@@ -1,0 +1,93 @@
+#!/bin/sh
+# Fixed paths and methods only. Never accept a command or filename from LuCI.
+. /usr/share/libubox/jshn.sh
+umask 077
+if [ "$1" = list ];then
+    echo '{"status":{},"read":{"role":"s","source":"s"},"write":{"role":"s","text":"s","revision":"s","action":"s"},"service":{"role":"s","action":"s"}}'
+    exit 0
+fi
+[ "$1" = call ] || exit 1
+IFS= read -r input
+json_load "$input"
+json_get_vars role source action text revision
+json_init
+fail() { json_add_string error "$1"; json_dump; exit 0; }
+check() { [ "$role" = frpc ] || [ "$role" = frps ] || exit 1; }
+file=/etc/frp-admin/$role.toml
+exe=/usr/bin/$role-admin
+init=/etc/init.d/$role-admin
+rev() { sha256sum "$file" | cut -d' ' -f1; }
+summary() {
+    local pid enable
+    json_add_object "$role"
+    if [ -x "$exe" ];then
+        json_add_boolean installed 1
+        enable=$(uci -q get "${role}_admin.main.enabled")
+        json_add_boolean enabled "${enable:-0}"
+        pid=$(ubus call service list "{\"name\":\"$role-admin\"}" | jsonfilter -e '@.*.instances.main.pid')
+        json_add_string pid "$pid"
+        json_add_string version "$("$exe" -v 2>/dev/null)"
+        if [ -n "$pid" ];then
+            json_add_string rss "$(awk '/^VmRSS:/{print $2}' /proc/$pid/status)"
+            json_add_string detail "$(cat /var/run/$role-admin.json 2>/dev/null)"
+        fi
+    fi
+    json_close_object
+}
+case "$2" in
+ status)
+    role=frpc; summary
+    role=frps; summary
+    ;;
+ read)
+    check
+    case "$source" in
+      current) target=$file;;
+      default) target=/usr/share/frp-admin/$role.toml;;
+      previous) target=$file.1;;
+      original) target=/etc/frp/$role.toml;;
+      *) exit 1;;
+    esac
+    [ -s "$target" ] || fail missing
+    [ "$(wc -c < "$target")" -le 98304 ] || fail large
+    json_add_string revision "$(rev)"
+    json_add_string text "$(cat "$target")"
+    ;;
+ write)
+    check
+    case "$action" in verify|save|apply) ;; *) exit 1;; esac
+    [ -n "$text" ] && [ "${#text}" -le 98304 ] || fail large
+    mkdir "$file.lock" 2>/dev/null || fail busy
+    temp="$file.next.toml"
+    trap 'rm -f "$temp"; rmdir "$file.lock"' EXIT
+    [ ! -f "$file.pending" ] || fail busy
+    [ "$revision" = "$(rev)" ] || fail conflict
+    printf '%s\n' "$text" >"$temp" || fail write
+    "$exe" verify -c "$temp" >/dev/null 2>&1 || fail invalid
+    if [ "$action" != verify ];then
+        if ! cmp -s "$temp" "$file";then
+            [ ! -s "$file.2" ] || mv "$file.2" "$file.3" || fail write
+            [ ! -s "$file.1" ] || mv "$file.1" "$file.2" || fail write
+            cp "$file" "$file.1" && mv "$temp" "$file" || fail write
+        fi
+        if [ "$action" = apply ];then "$init" restart >/dev/null 2>&1 || fail restart; fi
+    fi
+    json_add_string revision "$(rev)"
+    ;;
+ service)
+    check
+    [ -x "$init" ] || fail missing
+    case "$action" in
+      start|stop)
+        enable=0; [ "$action" = start ] && enable=1
+        uci set "${role}_admin.main.enabled=$enable" && uci commit "${role}_admin" || fail write
+        if [ "$enable" = 1 ];then "$init" enable;else "$init" disable;fi
+        ;;
+      restart) ;;
+      *) exit 1;;
+    esac
+    "$init" "$action" >/dev/null 2>&1 || fail restart
+    ;;
+ *) exit 1;;
+esac
+json_dump
