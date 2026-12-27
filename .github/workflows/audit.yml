@@ -51,6 +51,35 @@ jobs:
             )
           done
           diff -u original.assets enhanced.assets
+      - name: Verify published router inventory and asset digests
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, urllib.request, hashlib, tarfile, os
+          assets = {x["name"]: x for x in json.load(open("enhanced.json"))["assets"] if not x["name"].startswith("frp_")}
+          if not assets:
+              assert os.environ["TAG"] in {"v0.72.1", "v0.72.1-admin.1", "v0.72.1-admin.2", "v0.72.1-admin.3"}
+              print("Legacy release without router assets")
+              raise SystemExit(0)
+          def fetch(name):
+              with urllib.request.urlopen(assets[name]["browser_download_url"], timeout=120) as response:
+                  return response.read()
+          checks = dict(line.split()[::-1] for line in fetch("router-sha256.txt").decode().splitlines())
+          assert set(checks) == set(assets) - {"router-sha256.txt"}
+          for name, digest in checks.items():
+              assert assets[name]["digest"] == "sha256:" + digest, name
+          assert sum(n.endswith(".deb") for n in checks) == 16
+          assert sum(n.endswith(".tar") for n in checks) >= 30
+          name = "openwrt-x86_64.tar"
+          data = fetch(name)
+          assert hashlib.sha256(data).hexdigest() == checks[name]
+          pathlib.Path(name).write_bytes(data)
+          with tarfile.open(name) as archive:
+              names = archive.getnames()
+              for fmt in ("apk", "ipk"):
+                  for package in ("frpc-admin", "frps-admin", "luci-app-frp-admin"):
+                      assert any(n.startswith(fmt+"/x86_64/"+package) and n.endswith("."+fmt) for n in names)
+          print("Verified", len(checks), "published router assets")
+          PY
       - name: Check both directions of upstream compatibility and device custody
         run: python3 tests/compatibility.py
       - name: Run browser and protocol acceptance on the downloaded release
