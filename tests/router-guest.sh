@@ -1,6 +1,6 @@
 #!/bin/sh
 exec >/dev/ttyS0 2>&1
-set -ex
+set -e
 trap 'echo FRP_GUEST_FAIL' EXIT
 ip addr
 if [ -e /sys/class/net/br-lan ]; then net=br-lan;else net=eth0;fi
