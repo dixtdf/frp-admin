@@ -1,0 +1,1018 @@
+diff --git a/web/frps/src/AdminRoot.vue b/web/frps/src/AdminRoot.vue
+index f609131..2de912c 100644
+--- a/web/frps/src/AdminRoot.vue
++++ b/web/frps/src/AdminRoot.vue
+@@ -4,12 +4,15 @@
+   <main v-else class="sign-in">
+     <form v-if="ready" @submit.prevent="login">
+       <div class="mark"><Logo/>frp <span>Admin</span></div>
+-      <h1>登录管理后台</h1>
+-      <label>用户名<input v-model="user" autocomplete="username" required autofocus maxlength="256"></label>
+-      <label>密码<input v-model="password" type="password" autocomplete="current-password" required maxlength="2048"></label>
+-      <label class="remember"><input type="checkbox" v-model="remember">保持登录（最长 7 天，闲置 2 小时后退出）</label>
++      <a href="#" style="float:right" @click.prevent="language">{{t('English','中文')}}</a>
++      <h1>{{t('登录管理后台','Sign in')}}</h1>
++      <label>{{t('用户名','Username')}}<input v-model="user" autocomplete="username" required autofocus maxlength="256"></label>
++      <label>{{t('密码','Password')}}<input v-model="password" type="password" autocomplete="current-password" required maxlength="2048"></label>
++      <label>{{t('动态口令（如已启用）','TOTP code (if enabled)')}}<input v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
++      <label class="remember"><input type="checkbox" v-model="remember">{{t('保持登录（最长 7 天，闲置 2 小时后退出）','Remember me for 7 days, 2 hours idle')}}</label>
+       <p v-if="error" role="alert">{{error}}</p>
+-      <button :disabled="busy">{{busy?'正在验证…':'登录'}}</button>
++      <button :disabled="busy">{{busy?t('正在验证…','Signing in…'):t('登录','Sign in')}}</button>
++      <p v-if="oidc"><a href="/admin/oidc">{{t('使用 OIDC 登录','Sign in with OIDC')}}</a></p>
+     </form>
+   </main>
+ </template>
+@@ -18,12 +21,14 @@ import {ref,onMounted} from 'vue'
+ import {useRouter} from 'vue-router'
+ import App from './App.vue'
+ import Logo from './assets/icons/logo.svg?component'
+-import {request,signedIn,authError} from './api/admin'
++import {request,signedIn,authError,identity,t,language} from './api/admin'
+ const router=useRouter()
++const code=ref(''),oidc=ref(false)
+ const user=ref(''),password=ref(''),error=ref('')
+ const remember=ref(false),ready=ref(false),busy=ref(false)
+ onMounted(async()=>{
+-  try{await request('session');signedIn.value=true}
++  request<{oidc:boolean}>('options').then(o=>oidc.value=o.oidc).catch(()=>{})
++  try{identity.value=await request('session');signedIn.value=true}
+   catch{signedIn.value=false}
+   finally{ready.value=true}
+ })
+@@ -31,12 +36,12 @@ async function login(){
+   busy.value=true
+   error.value=''
+   try{
+-    await request('session','POST',{user:user.value,password:password.value,remember:remember.value})
++    identity.value=await request('session','POST',{code:code.value,user:user.value,password:password.value,remember:remember.value})
+     if(router.currentRoute.value.path==='/')await router.replace('/manage')
+     signedIn.value=true
+     authError.value=''
+   }catch(e){error.value=e instanceof Error?e.message:'登录失败'}
+-  finally{password.value='';busy.value=false}
++  finally{code.value='';password.value='';busy.value=false}
+ }
+ </script>
+ <style scoped>
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index f230955..1566080 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -20,7 +20,8 @@
+         </div>
+ 
+         <div class="header-controls">
+-          <el-button text @click="logout">退出登录</el-button>
++          <button class="lang" @click="language">{{t('EN','中')}}</button>
++          <el-button text @click="logout">{{t('退出登录','Sign out')}}</el-button>
+           <a
+             class="github-link"
+             href="https://github.com/dixtdf/frp-admin"
+@@ -53,14 +54,14 @@
+         :class="{ 'mobile-open': isMobile && sidebarOpen }"
+       >
+         <nav class="sidebar-nav">
+-          <router-link to="/manage" class="sidebar-link" :class="{ active: route.path === '/manage' }" @click="closeSidebar">设备管理</router-link>
++          <router-link to="/manage" class="sidebar-link" :class="{ active: route.path === '/manage' }" @click="closeSidebar">{{t('设备管理','Devices')}}</router-link>
+           <router-link
+             to="/"
+             class="sidebar-link"
+             :class="{ active: route.path === '/' }"
+             @click="closeSidebar"
+           >
+-            服务概览
++            {{t('服务概览','Overview')}}
+           </router-link>
+           <router-link
+             to="/clients"
+@@ -68,7 +69,7 @@
+             :class="{ active: route.path.startsWith('/clients') }"
+             @click="closeSidebar"
+           >
+-            全部客户端
++            {{t('全部客户端','Clients')}}
+           </router-link>
+           <router-link
+             to="/proxies"
+@@ -80,7 +81,7 @@
+             }"
+             @click="closeSidebar"
+           >
+-            映射监控
++            {{t('映射监控','Proxies')}}
+           </router-link>
+         </nav>
+       </aside>
+@@ -94,7 +95,7 @@
+ 
+ <script setup lang="ts">
+ import { ref, watch } from 'vue'
+-import { logout } from './api/admin'
++import { logout,t,language } from './api/admin'
+ import { useRoute } from 'vue-router'
+ import { useDark } from '@vueuse/core'
+ import { Moon, Sunny } from '@element-plus/icons-vue'
+@@ -128,6 +129,8 @@ watch(
+ </script>
+ 
+ <style>
++.lang{background:none;border:none;color:var(--text-primary);cursor:pointer;padding:3px}
++@media(max-width:540px){.header .header-controls{gap:4px}.header .github-link,.header .divider,.header .server-badge{display:none}.header .header-controls .el-button{padding:4px}}
+ :root {
+   --header-height: 50px;
+   --sidebar-width: 200px;
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index 4edafb7..0bd2785 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -13,9 +13,9 @@ export async function request<T>(path:string,method='GET',body?:unknown,poll=fal
+   const res=await sessionFetch('../admin/'+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},poll)
+   const data=await res.json()
+   if(!res.ok){
+-    if(res.status===409)throw new Error('配置已在其他窗口修改，请重新载入后再编辑。')
+-    if(res.status===429)throw new Error('登录尝试过多，请稍后再试。')
+-    if(res.status===401)throw new Error('请检查用户名和密码。')
++    if(res.status===409)throw new Error(data.error||t('版本冲突','Revision conflict'))
++    if(res.status===429)throw new Error(t('登录尝试过多，请稍后再试。','Too many attempts. Try later.'))
++    if(res.status===401)throw new Error(t('请检查用户名和密码或动态口令。','Check your credentials or verification code.'))
+     throw new Error(data.error||res.statusText)
+   }
+   return data as T
+@@ -24,3 +24,18 @@ export async function logout(){
+   try{await request('session','DELETE');signedIn.value=false}
+   catch{authError.value='退出登录失败，请检查网络后重试。'}
+ }
++export const english=ref(localStorage.getItem('frp.language')==='en')
++export function t(zh:string,en:string){return english.value?en:zh}
++export function language(){
++ english.value=!english.value
++ localStorage.setItem('frp.language',t('zh','en'))
++ document.documentElement.lang=t('zh-CN','en')
++}
++export const identity=ref({user:'',role:'viewer'})
++export const stamp=(n:number)=>new Date(n*1000).toLocaleString()
++export function download(data:string,filename:string){
++ const url=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}))
++ const a=document.createElement('a')
++ a.href=url;a.download=filename;a.click()
++ setTimeout(()=>URL.revokeObjectURL(url),2000)
++}
+diff --git a/web/frps/src/views/AccessDesk.vue b/web/frps/src/views/AccessDesk.vue
+new file mode 100644
+index 0000000..8277faa
+--- /dev/null
++++ b/web/frps/src/views/AccessDesk.vue
+@@ -0,0 +1,76 @@
++<template>
++ <div class="desk">
++  <p role="status">{{message}}</p>
++  <h3>{{identity.user}} · {{identity.role}}</h3>
++  <button v-if="!directory.OTP&&!secret" @click="run(enroll)">{{t('设置动态口令','Set up TOTP')}}</button>
++  <form v-else @submit.prevent="run(otp)">
++   <p v-if="secret">{{t('在验证器中添加此密钥，输入当前口令确认','Enter this key in an authenticator and verify the current code')}}</p>
++   <code>{{secret}}</code>
++   <div class="fields">
++    <label>{{t('当前密码','Current password')}}<input type="password" v-model="password" required></label>
++    <label>{{t('六位动态口令','Six digit code')}}<input v-model="code" inputmode="numeric" pattern="[0-9]{6}" required></label>
++   </div>
++   <button>{{directory.OTP?t('关闭动态口令','Disable TOTP'):t('启用动态口令','Enable TOTP')}}</button>
++  </form>
++  <template v-if="identity.role==='admin'">
++   <h3>{{t('用户与 API 令牌','Users and API tokens')}}</h3>
++   <form @submit.prevent="run(create)">
++    <div class="fields">
++     <label>{{t('类型','Type')}}<select v-model="kind"><option value="user">{{t('账号','Account')}}</option><option value="token">API Token</option></select></label>
++     <label>{{t('标识','Name')}}<input v-model.trim="form.Name" required></label>
++     <label>{{t('角色','Role')}}<select v-model="form.Role"><option>viewer</option><option>operator</option></select></label>
++     <template v-if="kind==='user'">
++      <label>{{t('本地密码（12–72 字节）','Local password (12–72 bytes)')}}<input type="password" v-model="form.Password" autocomplete="new-password"></label>
++      <label>OIDC subject<input v-model.trim="form.Subject"></label>
++     </template>
++     <label v-else>{{t('有效天数','Valid days')}}<input type="number" v-model.number="form.Days" min="1" max="365"></label>
++    </div>
++    <button class="active">{{t('创建或替换同名项','Create or replace by name')}}</button>
++   </form>
++   <p v-if="token">{{t('仅显示一次','Shown once')}} <code>{{token}}</code></p>
++   <div class="row" v-for="(u,name) in directory.Users" :key="name">
++    <b>{{name}}</b><span>{{u.Role}} {{u.OTP?'· TOTP':''}} {{u.Subject}}</span>
++    <el-popconfirm :title="t('确认删除？','Delete account?')" @confirm="run(()=>drop('remove',String(name)))"><template #reference><button>{{t('删除','Delete')}}</button></template></el-popconfirm>
++   </div>
++   <div class="row" v-for="(u,name) in directory.Tokens" :key="name">
++    <b>API · {{name}}</b><span>{{u.Role}} · {{stamp(u.Until)}}</span><button @click="run(()=>drop('revoke',String(name)))">{{t('撤销','Revoke')}}</button>
++   </div>
++   <div class="bar"><h3>{{t('操作审计','Audit log')}}</h3><button @click="run(refresh)">{{t('刷新','Refresh')}}</button>
++    <button @click="download(JSON.stringify(audit),'audit.json')">{{t('导出','Export')}}</button>
++   </div>
++   <div class="scroll"><div class="row" v-for="(e,i) in audit" :key="i">
++    <time>{{stamp(e.At)}}</time><b>{{e.User}}</b><span>{{e.Method}} {{e.Path}} {{e.Op}} {{e.Device.slice(0,8)}} · {{e.Status}}</span>
++   </div></div>
++  </template>
++ </div>
++</template>
++<script setup lang="ts">
++import {ref} from 'vue'
++import {t,identity,download,stamp,request} from '../api/admin'
++type Row=Record<string,any>
++const message=ref(''),kind=ref('user'),token=ref(''),password=ref(''),secret=ref(''),code=ref('')
++const form=ref({Name:'',Password:'',Subject:'',Role:'viewer',Days:30})
++const directory=ref<Row>({}),audit=ref<Row[]>([])
++async function refresh(){
++ directory.value=await request('access')
++ if(identity.value.role==='admin')audit.value=(await request<Row[]>('audit')).reverse()
++}
++async function run(fn:()=>Promise<void>){
++ message.value='';token.value=''
++ try{await fn()}catch(e){message.value=String(e)}
++}
++run(refresh)
++async function enroll(){secret.value=await request('access?op=otp','POST',{Secret:'new'})}
++async function otp(){
++ await request('access?op=otp','POST',{Secret:secret.value,Code:code.value,Password:password.value})
++ secret.value='';password.value='';code.value=''
++ await refresh()
++}
++async function create(){
++ const value=await request<string>('access?op='+kind.value,'POST',form.value)
++ if(kind.value==='token')token.value=value
++ form.value.Password='';form.value.Name='';form.value.Subject=''
++ await refresh()
++}
++async function drop(op:string,Name:string){await request('access?op='+op,'POST',{Name});await refresh()}
++</script>
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+new file mode 100644
+index 0000000..f96ec1f
+--- /dev/null
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -0,0 +1,141 @@
++<template>
++ <div class="desk">
++  <div class="bar">
++   <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="choose(key)">{{label}}</button>
++  </div>
++  <template v-if="mode==='source'||mode==='template'">
++   <p v-if="mode==='template'">{{t('模板将替换勾选设备的受管配置，可使用 {clientID}。','Replace selected configurations. Use {clientID} as a placeholder.')}}</p>
++   <div class="bar">
++    <select :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
++    <button @click="download(source,'frp-template.'+format)">{{t('导出模板','Save template')}}</button>
++    <input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile">
++   </div>
++   <textarea v-model="source" rows="13" spellcheck="false" aria-label="Configuration"></textarea>
++   <div v-if="mode==='template'" class="bar"><label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.ClientID}}</label></div>
++  </template>
++  <template v-if="mode==='history'">
++   <p v-if="!history.length">{{t('尚无历史版本','No earlier versions')}}</p>
++   <button v-for="item in history" :key="item.Revision" @click="run(()=>preview([{...base,Label:item.Label,Group:item.Group,Tags:item.Tags||[],Config:item.Config}]))">
++    v{{item.Revision}} · {{stamp(item.At)}} · {{t('预览回滚','Preview rollback')}}
++   </button>
++  </template>
++  <template v-if="mode==='pair'">
++   <p>{{device.ClientID}} → {{t('选择接入端，在两端追加配置','Select the visitor device to append both entries')}}</p>
++   <div class="fields">
++    <label>Visitor<select v-model="peer"><option v-for="d in devices.filter(x=>x.ID!==device.ID)" :key="d.ID" :value="d.ID">{{d.User}} / {{d.ClientID}}</option></select></label>
++    <label>{{t('协议','Protocol')}}<select v-model="link.type"><option>stcp</option><option>sudp</option><option>xtcp</option></select></label>
++    <label>{{t('代理名称','Proxy name')}}<input v-model.trim="link.name"></label>
++    <label>{{t('本地地址','Local IP')}}<input v-model.trim="link.localIP"></label>
++    <label>{{t('本地端口','Local port')}}<input v-model.number="link.localPort" type="number"></label>
++    <label>{{t('共享密钥','Shared key')}}<input v-model="link.secretKey" type="password" autocomplete="new-password"></label>
++    <label>{{t('监听地址','Bind address')}}<input v-model.trim="bindAddr"></label>
++    <label>{{t('监听端口','Bind port')}}<input v-model.number="bindPort" type="number"></label>
++   </div>
++  </template>
++  <template v-if="mode==='backup'">
++   <p>{{t('包含设备配置、标签和密钥，请离线妥善保管。仅恢复已绑定的同一设备。','Contains configurations, tags and secrets. Keep offline. Only bound devices can be restored.')}}</p>
++   <button @click="run(backup)">{{t('下载备份','Download backup')}}</button>
++   <input type="file" accept=".json" @change="loadFile">
++  </template>
++  <div class="bar">
++   <button v-if="mode!=='history'" @click="run(build)" :disabled="busy">{{t('校验并预览','Validate and preview')}}</button>
++   <button v-if="pending.length" class="active" :disabled="busy" @click="run(apply)">{{t('确认应用','Apply changes')}} · {{pending.length}}</button>
++  </div>
++  <p v-if="error" role="alert">{{error}}</p>
++  <section v-for="change in changes" :key="change.id">
++   <strong>{{change.name}} · v{{change.rev}} → v{{change.rev+1}}</strong>
++   <pre>{{change.diff||t('无差异','No changes')}}</pre>
++  </section>
++ </div>
++</template>
++<script setup lang="ts">
++import {computed,ref,watch} from 'vue'
++import {request,identity,t,download,stamp} from '../api/admin'
++type Data=Record<string,any>
++const props=defineProps<{device:Data,config:Data,devices:Data[]}>()
++const emit=defineEmits(['saved'])
++const mode=ref('source'),format=ref('json'),error=ref(''),busy=ref(false)
++const source=ref(''),history=ref<Data[]>([]),selected=ref<string[]>([]),peer=ref('')
++const link=ref({type:'stcp',name:'',localIP:'127.0.0.1',localPort:80,secretKey:''}),bindAddr=ref('127.0.0.1'),bindPort=ref(6000)
++const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff:string}[]>([])
++const modes=computed<Record<string,string>>(()=>({
++ source:t('配置文件','Editor'),history:t('版本历史','History'),template:t('模板与批量','Templates'),pair:t('双端向导','Visitor wizard'),
++ ...(identity.value.role==='admin'?{backup:t('备份与恢复','Backups')}:{})} as Record<string,string>))
++function baseOf(d:Data,config:Data){return {ID:d.ID,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
++const base=ref<Data>(baseOf(props.device,props.config))
++function invalidate(){pending.value=[];changes.value=[]}
++watch([source,link,selected,peer,bindAddr,bindPort],invalidate,{deep:true})
++async function run(fn:()=>Promise<void>){
++ if(busy.value)return
++ busy.value=true;error.value=''
++ try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}
++}
++function choose(next:string){
++ mode.value=next;format.value='json';error.value='';invalidate()
++ base.value=baseOf(props.device,props.config)
++ source.value=next==='backup'?'':JSON.stringify(base.value.Config,null,2)
++ if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
++}
++choose('source')
++function parse(){return request<string>('tools?op=convert','POST',{Format:format.value,Text:source.value})}
++function changeFormat(f:string){run(async()=>{
++ const Config=JSON.parse(await parse())
++ source.value=await request('tools?op=convert','POST',{Format:f,Config})
++ format.value=f
++})}
++function loadFile(e:Event){
++ const file=(e.target as HTMLInputElement).files?.[0];if(!file)return
++ run(async()=>{source.value=await file.text();format.value=(file.name.split('.').pop()||'json').replace('yml','yaml')})
++}
++async function backup(){
++ const data=await request('tools?op=backup')
++ download(JSON.stringify(data,null,2),'frp-devices-'+Date.now()+'.json')
++}
++async function current(id:string){const [d]=await request<Data[]>('devices?id='+id+'&config=1');return d}
++function diff(a:any,b:any,path=''):string[]{
++ if(a===b)return []
++ if(/password|secret|token|key|headers|metadata/i.test(path))return JSON.stringify(a)===JSON.stringify(b)?[]:[path+' •••']
++ if(a&&b&&typeof a==='object'&&typeof b==='object'){
++ return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>diff(a[k],b[k],path+'/'+k))
++ }
++ if(typeof a==='object'||typeof b==='object')return [path+' '+(a==null?'+':b==null?'−':'~')]
++ return [path+'  '+JSON.stringify(a)+' → '+JSON.stringify(b)]
++}
++async function preview(items:Data[]){
++ invalidate()
++ const edits=await request<Data[]>('tools?op=preview','POST',items)
++ const rows=[]
++ for(const edit of edits){
++ const d=await current(edit.ID)
++ const before=baseOf(d,d.Config)
++ const after=baseOf(edit,edit.Config)
++ rows.push({id:d.ID,name:d.ClientID,rev:edit.Revision,diff:diff(before,after).join('\n')})
++ }
++ changes.value=rows;pending.value=JSON.parse(JSON.stringify(edits))
++}
++async function build(){
++ let edits:Data[]=[]
++ if(mode.value==='backup'){
++ const rows=JSON.parse(source.value) as Data[]
++ edits=rows.map(row=>({...row,Revision:props.devices.find(d=>d.ID===row.ID)?.Revision}))
++ }else if(mode.value==='pair'){
++ if(!peer.value||!link.value.secretKey||!link.value.name)throw Error(t('请选择另一设备并填写名称和密钥','Enter a peer, name and shared key'))
++ const d=await current(peer.value)
++ if(!props.device.User&&d.User)throw Error(t('请使用同一用户或具名服务端用户','Use the same user or a named proxy owner'))
++ const a=JSON.parse(JSON.stringify(base.value)),b=baseOf(d,d.Config)
++ const {type,name,secretKey}=link.value
++ a.Config.proxies=[...(a.Config.proxies||[]),{...link.value,...(d.User!==props.device.User?{allowUsers:[d.User]}:{})}]
++ b.Config.visitors=[...(b.Config.visitors||[]),{type,name:name+'-visitor',serverName:name,serverUser:props.device.User,secretKey,bindAddr:bindAddr.value,bindPort:bindPort.value}]
++ edits=[a,b]
++ }else{
++ const data=await parse()
++ if(mode.value==='source')edits=[{...base.value,Config:JSON.parse(data)}]
++ else edits=props.devices.filter(d=>selected.value.includes(d.ID)).map(d=>baseOf(d,JSON.parse(data,(_k,v)=>typeof v==='string'?v.replaceAll('{clientID}',()=>d.ClientID):v)))
++ }
++ await preview(edits)
++}
++async function apply(){
++ await request('tools?op=apply','POST',pending.value)
++ invalidate();emit('saved')
++}
++</script>
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index acce1f5..a88aabe 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -2,72 +2,92 @@
+   <section class="manage">
+     <div class="top">
+       <div>
+-        <h1>设备管理</h1>
+-        <small>{{list.filter(d=>d.Online).length}} 台在线 · {{list.length}} 台已注册</small>
++        <h1>{{t('设备管理','Device management')}}</h1>
++        <small>{{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</small>
+       </div>
+-      <el-button :loading="loading" @click="refresh(true)">刷新状态</el-button>
++      <el-button :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+     </div>
+     <el-alert v-if="error" type="error" :title="error" @close="error=''"/>
+-    <div v-if="!list.length&&!loading" class="panel empty">
+-      <h2>等待客户端注册</h2>
+-      <p>为 frpc 设置唯一 clientID，并通过 trustedCaFile 或 useSystemCa 验证 frps 证书。</p>
+-      <p>设备密钥文件需要可写并持久保存。未启用管理的客户端可在 <router-link to="/clients">全部客户端</router-link> 查看。</p>
++    <nav class="tabs">
++ <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" :disabled="!device&&['editor','monitor'].includes(key)" @click="tab=key">{{label}}</button>
++ </nav>
++ <AccessDesk v-if="tab==='access'" class="panel"/>
++ <div v-else-if="!list.length&&!loading" class="panel empty">
++      <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
++      <p>{{t('为 frpc 设置唯一 clientID，并通过 trustedCaFile 或 useSystemCa 验证 frps 证书。','Set a unique clientID and verify the frps certificate with trustedCaFile or useSystemCa.')}}</p>
++      <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
+     </div>
+-    <div v-if="list.length" class="grid">
++    <PolicyDesk v-if="tab==='policy'&&!list.length" id="" :config="config" class="panel"/>
++    <div v-if="list.length&&tab!=='access'" class="grid">
+       <aside class="panel">
+-        <el-input v-model="search" clearable placeholder="名称、分组、地址或系统" />
++        <el-input v-model="search" clearable :placeholder="t('名称、分组、地址或系统','Name, tag, group, address or OS')" />
+         <button v-for="d in filtered" :key="d.ID" :class="{chosen:d.ID===id}" @click="select(d.ID)">
+           <strong><i :class="{online:d.Online}"/>{{d.Label||d.ClientID}}</strong>
+-          <small>{{d.Group||d.User||'未分组'}} · {{d.OS}} / {{d.Arch}}</small>
++          <small v-if="d.Tags?.length">{{d.Tags.join(' · ')}}</small>
++          <small>{{d.Group||d.User||t('未分组','Ungrouped')}} · {{d.OS}} / {{d.Arch}}</small>
+         </button>
+-        <p v-if="!filtered.length">没有匹配项</p>
++        <p v-if="!filtered.length">{{t('没有匹配项','No matches')}}</p>
+       </aside>
+       <article v-if="device">
++ <template v-if="tab!=='device'">
++  <div class="panel">
++   <h2>{{device.Label||device.ClientID}}</h2>
++   <MonitorDesk v-if="tab==='monitor'" :key="id" :id="id" :config="config"/>
++   <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
++   <PolicyDesk v-if="tab==='policy'" :key="id" :id="id" :config="config"/>
++  </div>
++ </template>
++ <template v-else>
+         <div class="panel">
+           <div class="top">
+             <h2>{{device.Label||device.Host||device.ClientID}}</h2>
+-            <el-tag :type="device.Online?'success':'info'">{{device.Online?'在线':'离线'}}</el-tag>
++            <el-tag :type="device.Online?'success':'info'">{{device.Online?t('在线','Online'):t('离线','Offline')}}</el-tag>
+             <el-tag :type="device.Error||device.Revision!==device.Applied?'warning':'success'">{{sync}}</el-tag>
+-            <el-tag v-if="stale" type="warning">上报延迟</el-tag>
+-            <router-link :to="'/clients/'+encodeURIComponent(clientKey(device))">连接与流量 ↗</router-link>
++            <el-tag v-if="stale" type="warning">{{t('上报延迟','Report delayed')}}</el-tag>
++            <router-link :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
+           </div>
+-          <p>{{device.User||'默认用户'}} / {{device.ClientID}} · 来源 {{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
++          <p>{{device.User||t('默认用户','Default user')}} / {{device.ClientID}}{{t(' · 来源 ',' · From ')}}{{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
+           <div class="metrics">
+-            <div><small>连接（客户端上报）</small>{{stats?.Transport||'—'}} {{stats?.Verified?'· TLS 已验证':''}}</div>
+-            <div><small>CPU 使用率（/proc）</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
+-            <div><small>CPU 核数 / 1 分钟负载</small>{{stats?.CPUs||'—'}} / {{stats?.HostUptime?stats.Load:'—'}}</div>
+-            <div><small>可用 / 总内存 {{stats?.MemoryScope}}</small>{{bytes(stats?.Available)}} / {{bytes(stats?.Total)}}</div>
+-            <div><small>活跃连接（frps）</small>{{device.Connections}}</div>
+-            <div><small>今日中转流入 / 流出</small>{{(device.TodayIn/1048576).toFixed(2)}} / {{(device.TodayOut/1048576).toFixed(2)}} MiB</div>
+-            <div><small>Go 堆 / Goroutines</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
++            <div><small>{{t('连接（客户端上报）','Transport (client)')}}</small>{{stats?.Transport||'—'}} {{stats?.Verified?t('· TLS 已验证','· Verified TLS'):''}}</div>
++            <div><small>{{t('CPU 使用率（/proc）','CPU usage (/proc)')}}</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
++            <div><small>{{t('CPU 核数 / 1 分钟负载','CPU cores / load (1m)')}}</small>{{stats?.CPUs||'—'}} / {{stats?.HostUptime?stats.Load:'—'}}</div>
++            <div><small>{{t('可用 / 总内存 ','Free / total memory ')}}{{stats?.MemoryScope}}</small>{{bytes(stats?.Available)}} / {{bytes(stats?.Total)}}</div>
++            <div><small>{{t('活跃连接（frps）','Active connections (frps)')}}</small>{{device.Connections}}</div>
++            <div><small>{{t('今日中转流入 / 流出','Relay in / out today')}}</small>{{(device.TodayIn/1048576).toFixed(2)}} / {{(device.TodayOut/1048576).toFixed(2)}} MiB</div>
++            <div><small>{{t('Go 堆 / Goroutines','Go heap / goroutines')}}</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
+           </div>
+-          <p>上报 {{stamp(device.Last)}} · {{device.Online?'当前':'离线前'}}运行状态 {{device.States?.length||0}} 条 · 已应用 v{{device.Applied}} / 目标 v{{device.Revision}}</p>
++          <p>{{t('上报 ','Report ')}}{{stamp(device.Last)}} · {{device.Online?t('当前','Current'):t('离线前','Last')}}{{t('运行状态 ',' states ')}}{{device.States?.length||0}}{{t(' 条 · 已应用 v',' · Applied v')}}{{device.Applied}}{{t(' / 目标 v',' / Desired v')}}{{device.Revision}}</p>
+           <el-alert v-if="device.Error" :title="device.Error" type="error" :closable="false"/>
+           <details>
+-            <summary>系统、网络与注册信息</summary>
++            <summary>{{t('系统、网络与注册信息','System, network and registration')}}</summary>
+             <dl>
+-              <dt>主机</dt><dd>{{device.Host}} · {{stats?.Release}} {{stats?.Kernel}}</dd>
+-              <dt>CPU 型号</dt><dd>{{stats?.CPUModel||'—'}}</dd>
+-              <dt>运行环境</dt><dd>{{stats?.Go||'—'}} · 连接池 {{stats?.Pool??'—'}} · 多路复用 {{stats?(stats.Mux?'开启':'关闭'):'—'}}</dd>
+-              <dt>网络地址</dt><dd>{{stats?.Addresses?.join(' · ')||'—'}}</dd>
+-              <dt>进程 / 系统运行</dt><dd>{{duration(stats?.Uptime)}} / {{duration(stats?.HostUptime)}}</dd>
+-              <dt>首次注册</dt><dd>{{stamp(device.Registered)}}</dd>
+-              <dt>最近连接</dt><dd>{{stamp(device.Connected)}}</dd>
+-              <dt>最后断线</dt><dd>{{stamp(device.Disconnected)}}</dd>
++              <dt>{{t('控制往返','Control RTT')}}</dt><dd>{{device.RTT||'—'}} ms</dd>
++ <dt>{{t('低资源模式','Low power')}}</dt><dd>{{stats?String(stats.LowPower):'—'}}</dd>
++ <dt>{{t('磁盘可用 / 总量','Disk free / total')}}</dt><dd>{{bytes(stats?.DiskFree)}} / {{bytes(stats?.DiskTotal)}}</dd>
++ <dt>{{t('温度','Temperature')}}</dt><dd>{{stats?.Temperature??'—'}} °C</dd>
++ <dt>cpu.max</dt><dd>{{stats?.CPULimit||'—'}}</dd>
++ <dt>{{t('主机','Host')}}</dt><dd>{{device.Host}} · {{stats?.Release}} {{stats?.Kernel}}</dd>
++              <dt>{{t('CPU 型号','CPU model')}}</dt><dd>{{stats?.CPUModel||'—'}}</dd>
++              <dt>{{t('运行环境','Runtime')}}</dt><dd>{{stats?.Go||'—'}}{{t(' · 连接池 ',' · Pool ')}}{{stats?.Pool??'—'}}{{t(' · 多路复用 ',' · Multiplexing ')}}{{stats?(stats.Mux?t('开启','on'):t('关闭','off')):'—'}}</dd>
++              <dt>{{t('网络地址','Network addresses')}}</dt><dd>{{stats?.Addresses?.join(' · ')||'—'}}</dd>
++              <dt>{{t('进程 / 系统运行','Process / system uptime')}}</dt><dd>{{duration(stats?.Uptime)}} / {{duration(stats?.HostUptime)}}</dd>
++              <dt>{{t('首次注册','First registered')}}</dt><dd>{{stamp(device.Registered)}}</dd>
++              <dt>{{t('最近连接','Last connected')}}</dt><dd>{{stamp(device.Connected)}}</dd>
++              <dt>{{t('最后断线','Last disconnected')}}</dt><dd>{{stamp(device.Disconnected)}}</dd>
+             </dl>
+           </details>
+         </div>
+-        <div class="panel">
++        <div v-if="canEdit" class="panel">
+           <div class="top">
+-            <h2>受管配置</h2>
+-            <el-button @click="settings()">配置与备注</el-button>
+-            <el-button :disabled="!device.CanUndo||saving" @click="confirmChange('恢复上一个配置版本？',undefined,true)">回滚</el-button>
++            <h2>{{t('受管配置','Managed configuration')}}</h2>
++            <el-button @click="settings()">{{t('配置与备注','Settings and labels')}}</el-button>
++            <el-button :disabled="!device.CanUndo||saving" @click="confirmChange(t('恢复上一个配置版本？','Restore the previous revision?'),undefined,true)">{{t('回滚','Undo')}}</el-button>
+           </div>
+-          <p v-if="!device.Online">设备离线。保存的配置将在下次认证成功后同步。</p>
++          <p v-if="!device.Online">{{t('设备离线。保存的配置将在下次认证成功后同步。','Offline. Changes will sync on the next authenticated connection.')}}</p>
+           <div v-for="kind in kinds" :key="kind">
+             <div class="top">
+-              <strong>{{kind==='proxies'?'代理映射':'Visitor'}} · {{config[kind]?.length||0}}</strong>
+-              <el-button type="primary" plain size="small" @click="edit(kind,-1)">添加{{kind==='proxies'?'映射':' Visitor'}}</el-button>
++              <strong>{{kind==='proxies'?t('代理映射','Proxies'):'Visitor'}} · {{config[kind]?.length||0}}</strong>
++              <el-button type="primary" plain size="small" @click="edit(kind,-1)">{{t('添加','Add ')}}{{kind==='proxies'?t('映射','proxy'):' Visitor'}}</el-button>
+             </div>
+             <div class="line" v-for="(entry,index) in config[kind]" :key="entry.name">
+               <div><b>{{entry.name}}</b> · {{entry.type.toUpperCase()}}
+@@ -75,53 +95,58 @@
+               </div>
+               <span>{{phase(entry,kind)}}</span>
+               <div>
+-                <el-button link type="primary" @click="edit(kind,index)">编辑</el-button>
+-                <el-button link @click="toggle(kind,index)">{{entry.enabled===false?'启用':'停用'}}</el-button>
+-                <el-button link type="danger" @click="remove(kind,index)">删除</el-button>
++                <el-button link type="primary" @click="edit(kind,index)">{{t('编辑','Edit')}}</el-button>
++                <el-button link @click="toggle(kind,index)">{{entry.enabled===false?t('启用','Enable'):t('停用','Disable')}}</el-button>
++                <el-button link type="danger" @click="remove(kind,index)">{{t('删除','Delete')}}</el-button>
+               </div>
+             </div>
+           </div>
+           <details v-if="device.States?.length">
+-            <summary>全部运行记录（含本地代理）</summary>
++            <summary>{{t('全部运行记录（含本地代理）','All states including local proxies')}}</summary>
+             <div v-for="s in device.States" :key="s.Type+s.Name" class="line">{{s.Name}} · {{s.Type}} · {{s.Phase}} {{s.Remote}} {{s.Error}}</div>
+           </details>
+         </div>
++      </template>
+       </article>
+     </div>
+     <el-dialog v-model="open" :title="title" width="min(600px,94vw)" :close-on-click-modal="false" destroy-on-close>
+       <div v-if="mode==='settings'" class="fields">
+-        <label>名称<input v-model="label" maxlength="64"></label>
+-        <label>分组<input v-model="group" maxlength="64"></label>
+-        <label>状态上报周期（秒）<input v-model.number="interval" type="number" min="5" max="300"></label>
++        <label>{{t('名称','Name')}}<input v-model="label" maxlength="64"></label>
++        <label>{{t('分组','Group')}}<input v-model="group" maxlength="64"></label>
++        <label>{{t('标签（逗号分隔）','Tags (comma separated)')}}<input v-model="tags"></label>
++ <label>{{t('状态上报周期（秒）','Report interval (seconds)')}}<input v-model.number="interval" type="number" min="5" max="300"></label>
+       </div>
+       <div v-else-if="mode==='edit'">
+         <div class="fields">
+-          <label>名称<input v-model.trim="form.name"></label>
+-          <label>协议<select v-model="form.type" :disabled="index>=0" @change="changeType">
++          <label>{{t('名称','Name')}}<input v-model.trim="form.name"></label>
++          <label>{{t('协议','Protocol')}}<select v-model="form.type" :disabled="index>=0" @change="changeType">
+             <option v-for="t in protocols" :key="t" :value="t">{{t.toUpperCase()}}</option>
+           </select></label>
+           <template v-if="kind==='proxies'">
+-            <label>本地地址<input v-model.trim="form.localIP"></label>
+-            <label>本地端口<input type="number" v-model.number="form.localPort"></label>
+-            <label v-if="['tcp','udp'].includes(form.type)">远程端口（0 自动）<input type="number" v-model.number="form.remotePort"></label>
+-            <label v-if="['http','https','tcpmux'].includes(form.type)">域名（逗号分隔）<input v-model.trim="domains"></label>
++            <label>{{t('本地地址','Local address')}}<input v-model.trim="form.localIP"></label>
++            <label>{{t('本地端口','Local port')}}<input type="number" v-model.number="form.localPort"></label>
++            <label v-if="['tcp','udp'].includes(form.type)">{{t('远程端口（0 自动）','Remote port (0 auto)')}}<input type="number" v-model.number="form.remotePort"></label>
++            <label v-if="['http','https','tcpmux'].includes(form.type)">{{t('域名（逗号分隔）','Domains (comma separated)')}}<input v-model.trim="domains"></label>
+           </template>
+           <template v-else>
+-            <label>监听地址<input v-model.trim="form.bindAddr"></label>
+-            <label>监听端口<input type="number" v-model.number="form.bindPort"></label>
+-            <label>目标代理名<input v-model.trim="form.serverName"></label>
++            <label>{{t('监听地址','Bind address')}}<input v-model.trim="form.bindAddr"></label>
++            <label>{{t('监听端口','Bind port')}}<input type="number" v-model.number="form.bindPort"></label>
++            <label>{{t('目标代理名','Server name')}}<input v-model.trim="form.serverName"></label>
+           </template>
+-          <label v-if="privateTypes.includes(form.type)">共享密钥<input v-model="form.secretKey" type="password" autocomplete="new-password"></label>
++          <label v-if="privateTypes.includes(form.type)">{{t('共享密钥','Shared key')}}<input v-model="form.secretKey" type="password" autocomplete="new-password"></label>
+         </div>
+-        <p>高级字段（JSON 对象）</p>
+-        <textarea spellcheck="false" v-model="advanced" aria-label="高级字段"></textarea>
+-        <small>支持 transport、healthCheck、plugin 等官方字段。插件需在客户端 adminPlugins 允许列表内。</small>
++        <details><summary>{{t('更多配置字段','All options')}}</summary>
++ <OptionFields v-if="extra" :schema="schema" :fields="fields" :kind="kind" :value="extra" root @change="advanced=JSON.stringify($event,null,2)"/>
++ </details>
++ <p>{{t('高级字段（JSON 对象）','Advanced fields (JSON object)')}}</p>
++        <textarea spellcheck="false" v-model="advanced" :aria-label="t('高级字段','Advanced fields')"></textarea>
++        <small>{{t('支持 transport、healthCheck、plugin 等官方字段。插件需在客户端 adminPlugins 允许列表内。','Supports transport, healthCheck, plugin and other official fields. Plugins require local approval in adminPlugins.')}}</small>
+       </div>
+       <p v-else>{{question}}</p>
+       <el-alert v-if="problem" :title="problem" type="error" :closable="false"/>
+       <template #footer>
+-        <el-button :disabled="saving" @click="open=false">取消</el-button>
+-        <el-button type="primary" :loading="saving" @click="save">确认保存</el-button>
++        <el-button :disabled="saving" @click="open=false">{{t('取消','Cancel')}}</el-button>
++        <el-button type="primary" :loading="saving" @click="save">{{t('确认保存','Save changes')}}</el-button>
+       </template>
+     </el-dialog>
+   </section>
+@@ -130,19 +155,42 @@
+ <script setup lang="ts">
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {useRoute} from 'vue-router'
+-import {request} from '../api/admin'
++import {request,t,identity} from '../api/admin'
++import ConfigDesk from './ConfigDesk.vue'
++import AccessDesk from './AccessDesk.vue'
++import MonitorDesk from './MonitorDesk.vue'
++import PolicyDesk from './PolicyDesk.vue'
++import OptionFields from './OptionFields.vue'
++const canEdit=computed(()=>identity.value.role!=='viewer')
++const tags=ref(''),tab=ref('device')
++const tabs=computed<Record<string,string>>(()=>{
++ const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
++ if(canEdit.value)out.editor=t('配置中心','Configuration')
++ if(identity.value.role==='admin')out.policy=t('资源与服务端','Resources')
++ out.access=t('账号与安全','Access')
++ return out
++})
++const schema=ref<Record<string,any>>({})
++const extra=computed(()=>{try{return JSON.parse(advanced.value)}catch{return null}})
++const fields=computed(()=>{
++ const f={...schema.value[kind.value+'/'+form.value.type]}
++ for(const k of ['name','type','localIP','localPort','remotePort','customDomains','bindAddr','bindPort','serverName','secretKey'])delete f[k]
++ return f
++})
++function afterBatch(){tab.value='device';refresh(true)}
+ 
+ const kinds=['proxies','visitors'] as const
+ type Kind=typeof kinds[number]
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+ type Config={proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
++ Tags?:string[]; RTT:number
+  ID:string; Label:string; Group:string; ClientID:string; User:string; IP:string; Host:string; OS:string; Arch:string
+  Version:string; Wire:string; Online:boolean; Registered:number; Connected:number; Last:number; Disconnected:number
+  Applied:number; Revision:number; Error:string; Config?:Config; CanUndo:boolean; Interval:number
+  States?:{Name:string; Type:string; Phase:string; Error:string; Remote:string}[]
+    Connections:number; TodayIn:number; TodayOut:number
+-  Stats?:{CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
++  Stats?:{DiskTotal:number;DiskFree:number;Temperature:number;LowPower:boolean;CPULimit:string;CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
+ }
+ const route=useRoute()
+ const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
+@@ -151,25 +199,25 @@ const loading=ref(false),saving=ref(false),open=ref(false)
+ const blank=():Config=>({proxies:[],visitors:[],interval:15})
+ const config=ref<Config>(blank())
+ const stats=computed(()=>device.value?.Stats)
+-const filtered=computed(()=>list.value.filter(d=>[d.Label,d.Group,d.Host,d.User,d.ClientID,d.IP,d.OS,d.Arch].join(' ').toLowerCase().includes(search.value.toLowerCase())))
++const filtered=computed(()=>list.value.filter(d=>[d.Label,d.Group,d.Host,d.User,d.ClientID,d.IP,d.OS,d.Arch,...(d.Tags||[])].join(' ').toLowerCase().includes(search.value.toLowerCase())))
+ const clientKey=(d:Device)=>[d.User,d.ClientID].filter(Boolean).join('.')
+-const stale=computed(()=>device.value?.Online&&Date.now()/1000-device.value.Last>(device.value.Interval||15)*3)
+-const sync=computed(()=>device.value?.Error?'应用失败':device.value?.Revision!==device.value?.Applied?'待同步':'配置已同步')
++const stale=computed(()=>device.value?.Online&&Date.now()/1000-device.value.Last>Math.max(device.value.Interval||15,stats.value?.LowPower?60:15)*3)
++const sync=computed(()=>device.value?.Error?t('应用失败','Apply failed'):device.value?.Revision!==device.value?.Applied?t('待同步','Pending'):t('配置已同步','Synced'))
+ const bytes=(v?:number)=>v===undefined||!v?'—':(v/1048576).toFixed(1)+' MiB'
+ const stamp=(v:number)=>v?new Date(v*1000).toLocaleString():'—'
+ const duration=(v?:number)=>v?Math.floor(v/3600)+'h '+Math.floor(v%3600/60)+'m':'—'
+ function address(e:Entry,k:Kind){
+   if(k==='visitors')return (e.bindAddr||'127.0.0.1')+':'+e.bindPort+' → '+e.serverName
+-  return (e.localIP||'127.0.0.1')+':'+(e.localPort||'插件')+' → '+(e.customDomains?.join(', ')||e.subdomain||e.remotePort||'自动')
++  return (e.localIP||'127.0.0.1')+':'+(e.localPort||t('插件','Plugin'))+' → '+(e.customDomains?.join(', ')||e.subdomain||e.remotePort||t('自动','Auto'))
+ }
+ function phase(e:Entry,k:Kind){
+   const d=device.value
+-  if(!d?.Online)return '离线'
+-  if(d.Revision!==d.Applied)return d.Error?'未应用':'待同步'
+-  if(e.enabled===false)return '已停用'
++  if(!d?.Online)return t('离线','Offline')
++  if(d.Revision!==d.Applied)return d.Error?t('未应用','Not applied'):t('待同步','Pending')
++  if(e.enabled===false)return t('已停用','Disabled')
+   const state=d.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&s.Name===e.name)
+-  const phases:Record<string,string>={new:'启动中',running:'运行中','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败'}
+-  return state?.Error||(state&&(phases[state.Phase]||state.Phase))||'等待上报'
++  const phases:Record<string,string>={new:t('启动中','Starting'),running:t('运行中','Running'),'start error':t('启动失败','Start failed'),'wait start':t('等待注册','Registering'),'check failed':t('健康检查失败','Health check failed')}
++  return state?.Error||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')
+ }
+ let generation=0,timer:number|undefined
+ async function select(key:string){
+@@ -190,7 +238,7 @@ async function refresh(force=false){
+     const withConfig=force||device.value?.Revision!==rows.find(d=>d.ID===id.value)?.Revision
+     const [current]=await request<Device[]>('devices?id='+id.value+(withConfig?'&config=1':''),'GET',undefined,!force)
+     if(n!==generation||open.value||!current)return
+-    if(!current.Config&&current.Revision!==device.value?.Revision)return
++    if(canEdit.value&&!current.Config&&current.Revision!==device.value?.Revision)return
+     if(current.Config){
+       config.value={proxies:current.Config.proxies||[],visitors:current.Config.visitors||[],interval:current.Config.interval||15}
+       delete current.Config
+@@ -200,7 +248,9 @@ async function refresh(force=false){
+   }catch(e){if(n===generation)error.value=String(e)}
+   finally{if(n===generation)loading.value=false}
+ }
+-onMounted(()=>{refresh(true);timer=window.setInterval(()=>refresh(),4000)})
++onMounted(()=>{
++ if(canEdit.value)request<Record<string,any>>('tools?op=schema').then(v=>schema.value=v).catch(e=>error.value=String(e))
++ refresh(true);timer=window.setInterval(()=>refresh(),4000)})
+ onUnmounted(()=>{generation++;clearInterval(timer)})
+ 
+ const privateTypes=['stcp','sudp','xtcp']
+@@ -213,35 +263,36 @@ const copy=():Config=>JSON.parse(JSON.stringify(config.value))
+ function show(m:string,t:string){
+   mode.value=m;title.value=t;problem.value='';open.value=true
+   label.value=device.value?.Label||'';group.value=device.value?.Group||''
+-  interval.value=config.value.interval
++  tags.value=(device.value?.Tags||[]).join(', ')
++ interval.value=config.value.interval
+   undo=false;pending=undefined
+ }
+-function settings(){show('settings','设备配置')}
+-function confirmChange(q:string,c?:Config,u=false){show('confirm','确认变更');pending=c;undo=u;question.value=q}
++function settings(){show('settings',t('设备配置','Device settings'))}
++function confirmChange(q:string,c?:Config,u=false){show('confirm',t('确认变更','Confirm change'));pending=c;undo=u;question.value=q}
+ function toggle(k:Kind,i:number){
+   const c=copy(),e=c[k][i]
+   e.enabled=e.enabled===false
+-  confirmChange((e.enabled?'启用 ':'停用 ')+e.name+'？',c)
++  confirmChange((e.enabled?t('启用 ','Enable '):t('停用 ','Disable '))+e.name+'？',c)
+ }
+ function remove(k:Kind,i:number){
+   const c=copy(),[e]=c[k].splice(i,1)
+-  confirmChange('删除 '+e.name+'？现有连接可能中断。',c)
++  confirmChange(t('删除 ','Delete ')+e.name+t('？现有连接可能中断。','? Existing connections may be interrupted.'),c)
+ }
+ function changeType(){
+   const {name,type}=form.value
+   form.value=kind.value==='proxies'?{name,type,localIP:'127.0.0.1'}:{name,type,bindAddr:'127.0.0.1'}
+   if(type==='tcpmux')form.value.multiplexer='httpconnect'
+-  domains.value=''
++  domains.value='';advanced.value='{}'
+ }
+ function edit(k:Kind,i:number){
+-  show('edit',(i<0?'新增':'编辑')+(k==='proxies'?'代理映射':' Visitor'))
++  show('edit',(i<0?t('新增','New '):t('编辑','Edit'))+(k==='proxies'?t('代理映射','Proxies'):' Visitor'))
+   kind.value=k;index.value=i
+   form.value={name:'',type:protocols.value[0]}
+   changeType()
+   advanced.value='{}'
+   if(i<0)return
+-  const {name,type,localIP,localPort,remotePort,customDomains,bindAddr,bindPort,serverName,secretKey,multiplexer,...rest}=copy()[k][i]
+-  form.value={name,type,localIP,localPort,remotePort,bindAddr,bindPort,serverName,secretKey,multiplexer}
++  const {name,type,localIP,localPort,remotePort,customDomains,bindAddr,bindPort,serverName,secretKey,...rest}=copy()[k][i]
++  form.value={name,type,localIP,localPort,remotePort,bindAddr,bindPort,serverName,secretKey}
+   domains.value=customDomains?.join(', ')||''
+   advanced.value=JSON.stringify(rest,null,2)
+ }
+@@ -253,13 +304,13 @@ async function save(){
+     if(mode.value==='settings')c.interval=interval.value
+     if(mode.value==='edit'){
+       const extra=JSON.parse(advanced.value)
+-      if(!extra||typeof extra!=='object'||Array.isArray(extra))throw Error('高级字段需要 JSON 对象')
++      if(!extra||typeof extra!=='object'||Array.isArray(extra))throw Error(t('高级字段需要 JSON 对象','Advanced fields require a JSON object'))
+       const entry={...extra,...form.value}
+       if(domains.value)entry.customDomains=domains.value.split(',').map(d=>d.trim()).filter(Boolean)
+       if(index.value<0)c[kind.value].push(entry)
+       else c[kind.value][index.value]=entry
+     }
+-    await request('devices?id='+id.value,'PUT',{Revision:device.value.Revision,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value})
++    await request('devices?id='+id.value,'PUT',{Revision:device.value.Revision,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value,Tags:tags.value.split(',').map(k=>k.trim()).filter(Boolean)})
+     open.value=false
+     await refresh(true)
+   }catch(e){problem.value=String(e)}
+@@ -293,3 +344,19 @@ input,textarea,select{width:100%;box-sizing:border-box;border-radius:6px;border:
+ textarea{min-height:130px;resize:vertical;font-family:monospace}
+ @media(max-width:850px){.grid{grid-template-columns:1fr;gap:0}aside.panel{max-height:205px}.panel{padding:12px}.line span{max-width:100%}}
+ </style>
++<style>
++.manage .tabs,.desk .bar,.desk .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
++.manage .tabs button,.desk button,.desk input:not([type=checkbox]),.desk select,.desk textarea{border:1px solid var(--header-border);border-radius:8px;color:inherit;background:var(--header-bg);padding:9px;min-width:0;max-width:100%;font:inherit;box-sizing:border-box}
++.manage .tabs button,.desk button{cursor:pointer}
++.manage .tabs .active,.desk button.active{background:#2066ce;color:white;border-color:#2066ce}
++.manage .tabs button:disabled,.desk button:disabled{opacity:.5;cursor:default}
++.desk .row{justify-content:space-between;border-top:1px solid var(--header-border);padding-top:8px}
++.desk .fields,.desk .columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:14px;margin:16px 0}
++.desk .fields input,.desk .fields select,.desk textarea{display:block;width:100%;margin-top:5px;background:var(--content-bg)}
++.desk textarea,.desk pre,.desk code{font:13px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
++.desk .scroll{overflow:auto;max-height:280px;font-size:13px}
++.desk .warning,.desk [role=alert]{color:#e15f47}
++.desk time{color:var(--text-secondary)}
++.desk h3{font-size:15px;margin:22px 0 8px}
++.desk pre{background:var(--content-bg);border-radius:8px;padding:12px}
++</style>
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+new file mode 100644
+index 0000000..e1630d6
+--- /dev/null
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -0,0 +1,68 @@
++<template>
++ <div class="desk">
++  <div class="bar"><strong>{{t('实时状态日志','Live events')}}</strong>
++   <button @click="download(JSON.stringify(data,null,2),'frp-events.json')">{{t('导出记录','Export records')}}</button>
++  </div>
++  <p v-if="error" role="alert">{{error}}</p>
++  <div class="columns">
++   <div>
++    <div class="scroll"><div class="row" v-for="(e,i) in [...(data.Events||[])].reverse()" :key="i"><time>{{stamp(e.At)}}</time><span>{{label(e.Kind)}} {{e.Value||''}}</span></div></div>
++   </div>
++   <div><strong>{{t('告警和恢复','Alerts and recovery')}}</strong>
++    <p v-if="!data.Alerts?.length">—</p>
++    <div class="row" v-for="a in data.Alerts" :key="a.Kind">
++     <b :class="{warning:!a.Resolved}">{{label(a.Kind)}} × {{a.Count}}</b>
++     <span>{{stamp(a.First)}} → {{a.Resolved?stamp(a.Resolved):t('持续中','Active')}}</span>
++    </div>
++   </div>
++  </div>
++  <h3>{{t('中转流量 · 今日','Relay traffic today')}} · {{total}} MiB</h3>
++  <div v-for="(u,name) in data.Usage" :key="name" class="row">
++   <b>{{name}}</b><span>↓ {{u.In}} B　↑ {{u.Out}} B</span><b v-if="data.Paused?.[name]||data.Paused?.['*']" class="warning">{{t('超额暂停','Paused')}}</b>
++  </div>
++  <h3>{{t('资源历史 · 每 5 分钟','Resource history · 5 minute intervals')}}</h3>
++  <svg v-if="data.History?.length" viewBox="0 0 600 90" role="img" aria-label="CPU" width="100%">
++   <rect v-for="(p,i) in data.History" :key="p.At" :x="Number(i)*600/data.History.length" :y="88-p.CPU*.85" :width="Math.max(1,600/data.History.length-1)" :height="p.CPUSamples?Math.max(1,p.CPU*.85):0" rx="1" fill="#418be8"><title>{{stamp(p.At)}} · {{p.CPU.toFixed(1)}}%</title></rect>
++  </svg>
++  <div class="scroll"><div class="row" v-for="p in [...(data.History||[])].reverse()" :key="p.At">
++   <time>{{stamp(p.At)}}</time><span>CPU {{p.CPUSamples?p.CPU.toFixed(1)+'% / '+p.Peak.toFixed(1)+'%':'—'}} · RTT {{p.RTT?p.RTT.toFixed(1)+' ms':'—'}} · {{t('可用内存','Available')}} {{p.Available?Math.round(p.Available/1048576)+' MiB':'—'}} · {{t('堆峰值','Heap peak')}} {{Math.round(p.Heap/1048576)}} MiB</span>
++  </div></div>
++  <h3>{{t('映射诊断','Mapping diagnostics')}}</h3>
++  <div class="bar">
++   <select v-model="target"><option v-for="o in targets" :key="o" :value="o">{{o}}</option></select>
++   <button :disabled="!target" @click="diagnose">{{t('检查状态','Inspect status')}}</button>
++  </div>
++  <p v-if="result">{{label(result.State)}} · v{{result.Applied}} / v{{result.Desired}} · {{stamp(result.Last)}} · RTT {{result.RTT||'—'}} ms</p>
++ </div>
++</template>
++<script setup lang="ts">
++import {ref,computed,onUnmounted} from 'vue'
++import {t,stamp,download,request,sessionFetch} from '../api/admin'
++type Data=Record<string,any>
++const props=defineProps<{id:string,config:Data}>()
++const data=ref<Data>({}),target=ref(''),result=ref<Data>(),error=ref('')
++const total=computed(()=>((Object.values(data.value.Usage||{}) as Data[]).reduce((s,u)=>s+u.In+u.Out,0)/1048576).toFixed(3))
++const targets=computed(()=>['proxies','visitors'].flatMap(k=>(props.config[k]||[]).map((e:Data)=>k+'/'+e.name)))
++function label(s:string){
++ const labels:Record<string,string>={offline:'离线',connected:'已连接',stale:'延迟',mapping:'映射异常',quota:'超额',configuration:'配置异常',report:'上报',desired:'目标版本',applied:'已应用','mapping ready':'映射就绪','mapping removed':'映射移除','mapping unavailable':'映射不可用','apply failed':'应用失败','quota pause count':'配额暂停数',running:'运行中',disabled:'已停用',pending:'待同步','no report':'无上报','health check failed':'健康检查失败'}
++ return t(labels[s]||s,s)
++}
++const url='observe?id='+props.id
++async function diagnose(){
++ const [k,...rest]=target.value.split('/')
++ try{result.value=await request(url+'&op=diagnose&kind='+k+'&name='+encodeURIComponent(rest.join('/')))}catch(e){error.value=String(e)}
++}
++const controller=new AbortController()
++async function watchEvents(){
++ while(!controller.signal.aborted){
++ try{
++ const response=await sessionFetch('../admin/'+url+'&op=watch&after='+(data.value.Cursor??''),{signal:controller.signal},true)
++ if(!response.ok)throw Error(response.statusText)
++ data.value=await response.json();error.value=''
++ }catch(e){if(!controller.signal.aborted)error.value=String(e)}
++ await new Promise(resolve=>setTimeout(resolve,error.value?4000:750))
++ }
++}
++watchEvents()
++onUnmounted(()=>controller.abort())
++</script>
+diff --git a/web/frps/src/views/OptionFields.vue b/web/frps/src/views/OptionFields.vue
+new file mode 100644
+index 0000000..a7b778f
+--- /dev/null
++++ b/web/frps/src/views/OptionFields.vue
+@@ -0,0 +1,88 @@
++<template>
++ <div class="options">
++  <template v-for="(type,key) in fields" :key="key">
++   <details v-if="key==='plugin'&&root">
++    <summary>plugin · {{value[key]?.type||'—'}}</summary>
++    <select :value="value[key]?.type||''" @change="setPlugin(($event.target as HTMLSelectElement).value)">
++     <option value="">—</option><option v-for="p in plugins" :key="p">{{p}}</option>
++    </select>
++    <OptionFields v-if="value[key]?.type" :schema="schema" :kind="kind" :fields="pluginFields" :value="value[key]" @change="update(key,$event)"/>
++   </details>
++   <details v-else-if="Array.isArray(type)||type==='map'">
++    <summary>{{key}} · {{Object.keys(value[key]||{}).length}}</summary>
++    <template v-if="type==='map'">
++     <div v-for="(_,name) in value[key]" :key="name" class="pair">
++      <span>{{name}}</span><input :value="value[key][name]" @input="pair(key,String(name),text($event))">
++      <button @click="pair(key,String(name),undefined)">−</button>
++     </div>
++     <div class="pair"><input v-model.trim="newKeys[key]" placeholder="key"><button @click="pair(key,newKeys[key],'')">＋</button></div>
++    </template>
++    <template v-else>
++     <div v-for="(item,i) in value[key]" :key="i" class="pair">
++      <OptionFields v-if="typeof type[0]==='object'" :fields="type[0]" :schema="schema" :kind="kind" :value="item" @change="itemAt(key,Number(i),$event)"/>
++      <input v-else :type="type[0]==='number'?'number':'text'" :value="item" @input="itemAt(key,Number(i),type[0]==='number'?Number(text($event)):text($event))">
++      <button @click="itemAt(key,Number(i),undefined)">−</button>
++     </div>
++     <button @click="update(key,[...(value[key]||[]),typeof type[0]==='object'?{}:type[0]==='number'?0:''])">＋ {{key}}</button>
++    </template>
++   </details>
++   <details v-else-if="typeof type==='object'">
++    <summary>{{key}}</summary>
++    <OptionFields :fields="type" :schema="schema" :kind="kind" :value="value[key]||{}" @change="update(key,$event)"/>
++   </details>
++   <label v-else-if="type==='boolean'">{{key}}
++    <select :value="String(value[key])" @change="update(key,text($event)==='undefined'?undefined:text($event)==='true')">
++     <option value="undefined">—</option><option>true</option><option>false</option>
++    </select>
++   </label>
++   <label v-else>{{key}}
++    <input :type="type==='number'?'number':/key|password|token/i.test(key)?'password':'text'" :value="value[key]" autocomplete="off" @input="update(key,!text($event)?undefined:type==='number'?Number(text($event)):text($event))">
++   </label>
++  </template>
++ </div>
++</template>
++<script setup lang="ts">
++import {computed,ref} from 'vue'
++type Bag=Record<string,any>
++const props=defineProps<{value:Bag,fields:Bag,schema:Bag,kind:string,root?:boolean}>()
++const emit=defineEmits<{change:[value:Bag]}>()
++const newKeys=ref<Record<string,string>>({})
++const prefix=computed(()=>props.kind+'/plugin/')
++const plugins=computed(()=>Object.keys(props.schema).filter(k=>k.startsWith(prefix.value)).map(k=>k.slice(prefix.value.length)))
++const pluginFields=computed(()=>{
++ const f={...props.schema[prefix.value+props.value.plugin?.type]}
++ delete f.type
++ return f
++})
++function text(e:Event){return (e.target as HTMLInputElement).value}
++function update(k:string,v:any){
++ const out={...props.value}
++ if(v===undefined||typeof v==='object'&&!Object.keys(v).length)delete out[k]
++ else out[k]=v
++ emit('change',out)
++}
++function setPlugin(type:string){update('plugin',type?{type}:undefined)}
++function pair(k:string,name:string,v?:string){
++ if(!name||['__proto__','constructor','prototype'].includes(name))return
++ const items={...props.value[k]}
++ if(v===undefined)delete items[name]
++ else items[name]=v
++ newKeys.value[k]=''
++ update(k,items)
++}
++function itemAt(k:string,i:number,v:any){
++ const items=[...props.value[k]]
++ if(v===undefined)items.splice(i,1)
++ else items[i]=v
++ update(k,items)
++}
++</script>
++<style scoped>
++.options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr));gap:10px;margin:12px 0}
++details{grid-column:1/-1;border-left:2px solid var(--header-border);padding-left:12px}
++summary,button{cursor:pointer;color:var(--el-color-primary)}
++.pair{display:flex;align-items:center;gap:8px;margin:5px 0}
++.pair>:first-child{flex:1}
++input,select,button{border:1px solid var(--header-border);border-radius:5px;background:var(--content-bg);padding:8px;min-width:0}
++input,select{width:100%;color:inherit;box-sizing:border-box}
++</style>
+diff --git a/web/frps/src/views/PolicyDesk.vue b/web/frps/src/views/PolicyDesk.vue
+new file mode 100644
+index 0000000..2fe0ddf
+--- /dev/null
++++ b/web/frps/src/views/PolicyDesk.vue
+@@ -0,0 +1,56 @@
++<template>
++ <div class="desk">
++  <p v-if="message" role="status">{{message}}</p>
++  <form v-if="id" @submit.prevent="run(save)">
++   <h3>{{t('资源预留','Reservations')}}</h3>
++   <div class="fields">
++    <label>{{t('TCP / UDP 端口（逗号分隔）','TCP / UDP ports (comma separated)')}}<input v-model="ports" placeholder="8001,8002"></label>
++    <label>{{t('域名（逗号分隔）','Domains (comma separated)')}}<input v-model="domains" placeholder="app.example.org"></label>
++   </div>
++   <h3>{{t('每日中转配额 · 字节，0 不限','Daily relay quota · bytes, 0 for unlimited')}}</h3>
++   <div class="fields">
++    <label>{{t('设备总计','Device total')}}<input type="number" min="0" v-model.number="bytes"></label>
++    <label v-for="name in names" :key="name">{{name}}<input type="number" min="0" v-model.number="quotas[name]"></label>
++   </div>
++   <button class="active">{{t('保存策略','Save policy')}}</button>
++  </form>
++  <form v-if="limits" @submit.prevent="run(stage)">
++   <h3>{{t('服务端配置 · 重启生效','Server settings · restart required')}}</h3>
++   <p>{{t('告警 Webhook','Alert webhook')}} · {{hook?t('已配置','Configured'):t('未配置','Not configured')}}</p>
++   <div class="fields">
++    <label v-for="(_,k) in limits" :key="k">{{k}} · {{t('当前','Active')}} {{active[k]}}
++     <input type="number" v-model.number="limits[k]" required>
++    </label>
++   </div>
++   <button>{{t('保存服务端配置','Stage settings')}}</button>
++  </form>
++ </div>
++</template>
++<script setup lang="ts">
++import {ref,computed} from 'vue'
++import {t,request} from '../api/admin'
++const props=defineProps<{id:string,config:Record<string,any>}>()
++const message=ref(''),ports=ref(''),domains=ref(''),bytes=ref(0),quotas=ref<Record<string,number>>({})
++const limits=ref<Record<string,number>>(),active=ref<Record<string,number>>({}),hook=ref(false)
++const names=computed(()=>[...new Set<string>([...props.config.proxies.map((p:{name:string})=>p.name),...Object.keys(quotas.value)])])
++const url='policy?id='+props.id
++async function run(fn:()=>Promise<void>){
++ message.value=''
++ try{await fn()}catch(e){message.value=String(e)}
++}
++run(async()=>{
++ const v=await request<Record<string,any>>(url)
++ ports.value=(v.Rule.Ports||[]).join(',');domains.value=(v.Rule.Domains||[]).join(',')
++ bytes.value=v.Rule.Bytes;quotas.value=v.Rule.Proxies||{}
++ limits.value=v.Limits;active.value=v.Active;hook.value=v.Hook
++})
++function split(s:string){return s.split(',').map(p=>p.trim()).filter(Boolean)}
++async function save(){
++ await request(url+'&op=policy','POST',{Ports:split(ports.value).map(Number),Domains:split(domains.value),Bytes:bytes.value,Proxies:quotas.value})
++ message.value=t('策略已保存','Policy saved')
++}
++async function stage(){
++ await request(url+'&op=server','POST',limits.value)
++ message.value=t('配置已保存，重启 frps 后生效','Restart frps to apply')
++}
++</script>
