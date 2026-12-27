@@ -9,7 +9,7 @@ fi
 [ "$1" = call ] || exit 1
 IFS= read -r input
 json_load "$input"
-json_get_vars role source action text revision
+for key in role source action text revision; do json_get_var "$key" "$key"; done
 json_init
 fail() { json_add_string error "$1"; json_dump; exit 0; }
 check() { [ "$role" = frpc ] || [ "$role" = frps ] || exit 1; }
@@ -18,7 +18,8 @@ exe=/usr/bin/$role-admin
 init=/etc/init.d/$role-admin
 rev() { sha256sum "$file" | cut -d' ' -f1; }
 summary() {
-    local pid enable
+    local pid enable exe
+    exe=/usr/bin/$role-admin
     json_add_object "$role"
     if [ -x "$exe" ];then
         json_add_boolean installed 1

@@ -48,6 +48,7 @@ write(out/'keys/keyid',keyid+'\n')
 
 def stage(root,role,target,deb):
     name=role+'-admin'
+    write(root/('usr/share/frp-admin/'+role+'.version'),version+'\n')
     copy(root/'usr/bin'/name,bin_dir/(role+'_linux_'+target),0o755)
     copy(root/('usr/share/frp-admin/'+role+'.toml'),base/(role+'.toml'))
     def templ(path,src):
@@ -77,6 +78,7 @@ WantedBy=multi-user.target
 """,0o755)
 
 def luci(root):
+    write(root/"usr/share/frp-admin/luci.version",version+"\n")
     copy(root/'www/luci-static/resources/view/frp-admin.js',base/'ui.js')
     copy(root/'usr/libexec/rpcd/frp-admin',base/'rpc',0o755)
     write(root/'usr/share/luci/menu.d/luci-app-frp-admin.json',json.dumps({

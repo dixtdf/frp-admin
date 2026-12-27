@@ -1,0 +1,195 @@
+diff --git a/server/admin.go b/server/admin.go
+index 9532648..221e19f 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -33,6 +33,7 @@ type deviceInfo struct {
+ 	Interval                                                            int
+ }
+ type record struct {
++	Draft       *admin.Config
+ 	Local       *admin.Config
+ 	BaseDigest  string
+ 	History     []revision
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 6eeb5e2..a7f4965 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -263,6 +263,35 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	q := r.URL.Query()
+ 	switch q.Get("op") {
++	case "draft":
++		var config admin.Config
++		if r.Method == "POST" {
++			if !parseBody(w, r, &config, 96<<10) {
++				return
++			}
++			if _, _, e := config.Decode(); e != nil {
++				fail(w, 422, "invalid draft")
++				return
++			}
++		}
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		d := h.items[q.Get("id")]
++		if d == nil {
++			fail(w, 404, "unknown device")
++			return
++		}
++		if r.Method == "POST" {
++			v := d.disk
++			v.Draft = &config
++			if h.store(v) != nil {
++				fail(w, 500, "cannot save draft")
++				return
++			}
++			d.disk = v
++		}
++		reply(w, 200, d.disk.Draft)
++		return
+ 	case "schema":
+ 		reply(w, 200, v1.AdminSchema())
+ 		return
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index b123bbb..feb5ba8 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -4,6 +4,17 @@
+    <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="choose(key)">{{label}}</button>
+   </div>
+   <template v-if="mode==='source'||mode==='template'">
++   <template v-if="mode==='source'">
++    <p v-if="device.Platform?.Mode==='full'">{{t('完全托管 · common 为运行参数。本地身份、证书、文件路径和密钥受保护。更改连接设置会重启并验证连接。','Full mode · common controls runtime settings. Identity, TLS trust and paths stay local. Connection changes trigger a verified restart.')}}</p>
++    <div class="bar">
++     <button v-if="device.Local" @click="loadConfig(device.Local)">{{t('载入客户端快照','Load client snapshot')}}</button>
++     <button @click="loadConfig(config)">{{t('载入期望配置','Load desired')}}</button>
++     <button @click="run(saveDraft)">{{t('仅保存草稿','Save draft only')}}</button>
++     <button @click="run(loadDraft)">{{t('载入草稿','Load draft')}}</button>
++     <span>{{notice}}</span>
++    </div>
++    <pre v-if="device.Local&&device.Drift">{{t('本地变更','Local changes')}}{{'\n'+diff(config,device.Local).join('\n')}}</pre>
++   </template>
+    <p v-if="mode==='template'">{{t('模板将替换勾选设备的受管配置，可使用 {clientID}。','Replace selected configurations. Use {clientID} as a placeholder.')}}</p>
+    <div class="bar">
+     <select :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
+@@ -61,7 +72,7 @@ const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff
+ const modes=computed<Record<string,string>>(()=>({
+  source:t('配置文件','Editor'),history:t('版本历史','History'),template:t('模板与批量','Templates'),pair:t('双端向导','Visitor wizard'),
+  ...(identity.value.role==='admin'?{backup:t('备份与恢复','Backups')}:{})} as Record<string,string>))
+-function baseOf(d:Data,config:Data){return {ID:d.ID,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
++function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
+ const base=ref<Data>(baseOf(props.device,props.config))
+ function invalidate(){pending.value=[];changes.value=[]}
+ watch([source,link,selected,peer,bindAddr,bindPort],invalidate,{deep:true})
+@@ -77,6 +88,21 @@ function choose(next:string){
+  if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
+ }
+ choose('source')
++const notice=ref('')
++function loadConfig(data:Data){
++ format.value='json'
++ source.value=JSON.stringify(data,null,2)
++ notice.value=''
++}
++async function saveDraft(){
++ await request('tools?op=draft&id='+props.device.ID,'POST',JSON.parse(await parse()))
++ notice.value=t('已暂存，未下发','Draft saved without applying')
++}
++async function loadDraft(){
++ const cfg=await request<Data>('tools?op=draft&id='+props.device.ID)
++ if(!cfg)throw Error(t('暂无草稿','No draft'))
++ loadConfig(cfg)
++}
+ function parse(){return request<string>('tools?op=convert','POST',{Format:format.value,Text:source.value})}
+ function changeFormat(f:string){run(async()=>{
+  const Config=JSON.parse(await parse())
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 2bbca6d..6818d27 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -8,7 +8,13 @@
+       <el-button :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+     </div>
+     <el-alert v-if="error" type="error" :title="error" @close="error=''"/>
+-    <nav class="tabs">
++    <details v-if="canEdit" class="panel">
++ <summary>{{t('新设备注册模板','New device template')}}</summary>
++ <p>{{t('每台设备使用独立 ID。填写实际地址、Token 和 TLS 信任设置后再启用。','Use a distinct ID per device. Set the actual endpoint, token and TLS trust before enabling.') }}</p>
++ <textarea readonly ref="bootstrap" :value="example"></textarea>
++ <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
++ </details>
++ <nav class="tabs">
+  <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" :disabled="!device&&['editor','monitor'].includes(key)" @click="tab=key">{{label}}</button>
+  </nav>
+  <AccessDesk v-if="tab==='access'" class="panel"/>
+@@ -47,6 +53,9 @@
+             <router-link v-if="canEdit" :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
+           </div>
+           <p>{{device.User||t('默认用户','Default user')}} / {{device.ClientID}}{{t(' · 来源 ',' · From ')}}{{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
++          <p v-if="device.Platform">{{[device.Platform.Distribution,device.Platform.Firmware,device.Platform.Model,device.Platform.Target,device.Platform.Architecture,device.Platform.Manager,device.Platform.Package,device.Platform.LuCI?'LuCI '+device.Platform.LuCI:'',device.Platform.Mode==='full'?t('完全托管','Full'):t('合并模式','Merge')].filter(Boolean).join(' · ')}}</p>
++          <el-alert v-if="device.Drift" :title="t('设备本地配置已变更，请在配置中心核对后同步。','Local changes detected. Review the snapshot before synchronizing.')" type="warning" :closable="false"/>
++          <el-tag v-if="serverVersion&&device.Version!==serverVersion" type="warning">{{t('版本与服务端不同','Version differs from server')}} · {{serverVersion}}</el-tag>
+           <div class="metrics">
+             <div><small>{{t('连接（客户端上报）','Transport (client)')}}</small>{{stats?.Transport||'—'}} {{stats?.Verified?t('· TLS 已验证','· Verified TLS'):''}}</div>
+             <div><small>{{t('CPU 使用率（/proc）','CPU usage (/proc)')}}</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
+@@ -182,9 +191,9 @@ function afterBatch(){tab.value='device';refresh(true)}
+ const kinds=['proxies','visitors'] as const
+ type Kind=typeof kinds[number]
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+-type Config={proxies:Entry[],visitors:Entry[],interval:number}
++type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
+- Tags?:string[]; RTT:number
++ Tags?:string[]; RTT:number; Platform?:Record<string,string>; Local?:Config; Drift?:boolean; Digest?:string
+  ID:string; Label:string; Group:string; ClientID:string; User:string; IP:string; Host:string; OS:string; Arch:string
+  Version:string; Wire:string; Online:boolean; Registered:number; Connected:number; Last:number; Disconnected:number
+  Applied:number; Revision:number; Error:string; Config?:Config; CanUndo:boolean; Interval:number
+@@ -192,6 +201,21 @@ interface Device {
+    Connections:number; TodayIn:number; TodayOut:number
+   Stats?:{DiskTotal:number;DiskFree:number;Temperature:number;LowPower:boolean;CPULimit:string;CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
+ }
++import { getServerInfo } from '../api/server'
++const serverVersion=ref(''),port=ref(7000),bootstrap=ref<HTMLTextAreaElement>()
++onMounted(async()=>{if(canEdit.value)try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
++const example=computed(()=>[
++ 'serverAddr = '+JSON.stringify(location.hostname),'serverPort = '+port.value,
++ 'clientID = "OpenWrt-'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16)+'"',
++ 'loginFailExit = false','adminMode = "full"','adminLowPower = true',
++ 'auth.token = ""','transport.tls.enable = true','transport.tls.useSystemCa = true',
++ '# transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"'
++].join('\n'))
++function copyTemplate(){
++ bootstrap.value?.select()
++ if(navigator.clipboard)navigator.clipboard.writeText(example.value).catch(()=>bootstrap.value?.select())
++ else document.execCommand('copy')
++}
+ const route=useRoute()
+ const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
+ const list=ref<Device[]>([]),device=ref<Device>()
+@@ -235,14 +259,15 @@ async function refresh(force=false){
+     list.value=rows
+     if(!id.value)id.value=rows.find(d=>clientKey(d)===route.query.key)?.ID||rows[0]?.ID||''
+     if(!id.value)return
+-    const withConfig=force||device.value?.Revision!==rows.find(d=>d.ID===id.value)?.Revision
++    const withConfig=force||device.value?.Digest!==rows.find(d=>d.ID===id.value)?.Digest||device.value?.Revision!==rows.find(d=>d.ID===id.value)?.Revision
+     const [current]=await request<Device[]>('devices?id='+id.value+(withConfig?'&config=1':''),'GET',undefined,!force)
+     if(n!==generation||open.value||!current)return
+     if(canEdit.value&&!current.Config&&current.Revision!==device.value?.Revision)return
+     if(current.Config){
+-      config.value={proxies:current.Config.proxies||[],visitors:current.Config.visitors||[],interval:current.Config.interval||15}
++      config.value={common:current.Config.common,proxies:current.Config.proxies||[],visitors:current.Config.visitors||[],interval:current.Config.interval||15}
+       delete current.Config
+     }
++    if(!current.Local&&current.Digest===device.value?.Digest)current.Local=device.value?.Local
+     device.value=current
+     error.value=''
+   }catch(e){if(n===generation)error.value=String(e)}
+@@ -310,7 +335,7 @@ async function save(){
+       if(index.value<0)c[kind.value].push(entry)
+       else c[kind.value][index.value]=entry
+     }
+-    await request('devices?id='+id.value,'PUT',{Revision:device.value.Revision,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value,Tags:tags.value.split(',').map(k=>k.trim()).filter(Boolean)})
++    await request('devices?id='+id.value,'PUT',{Revision:device.value.Revision,Digest:device.value.Digest,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value,Tags:tags.value.split(',').map(k=>k.trim()).filter(Boolean)})
+     open.value=false
+     await refresh(true)
+   }catch(e){problem.value=String(e)}

@@ -1,0 +1,15 @@
+serverAddr = "127.0.0.1"
+serverPort = 17000
+clientID = "router-fixture"
+adminMode = "full"
+adminLowPower = true
+adminKeyFile = "/etc/frp-admin/device.key"
+loginFailExit = false
+auth.token = "fixture"
+transport.tls.enable = true
+transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"
+[[proxies]]
+name = "web"
+type = "tcp"
+localPort = 80
+remotePort = 18111

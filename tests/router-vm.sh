@@ -19,6 +19,8 @@ if [[ $v = 24* ]];then fmt=ipk;else fmt=apk;fi
 sudo cp -r work/feed/$fmt/x86_64 "$root/packages"
 sudo cp tests/router-guest.sh "$root/etc/rc.local"
 sudo chmod 755 "$root/etc/rc.local"
+sudo mkdir -p "$root/etc/frp-admin"
+sudo openssl req -x509 -nodes -newkey rsa:2048 -keyout "$root/etc/frp-admin/server.key" -out "$root/etc/frp-admin/ca.crt" -subj '/CN=localhost' -addext 'subjectAltName=IP:127.0.0.1' -days 2 2>/dev/null
 truncate -s 384M "$disk"
 sudo mkfs.ext4 -q -F -d "$root" "$disk"
 qemu-system-x86_64 -m 512 -smp 2 -cpu max -nographic -no-reboot \
@@ -38,3 +40,9 @@ done
 tail -32 work/serial-$v.log
 grep -q FRP_GUEST_OK work/serial-$v.log
 guest 'if command -v opkg;then opkg list-installed;else apk list --installed;fi' |grep -E 'rpcd|luci|uhttpd|apk|opkg' || { tail -60 work/serial-$v.log;exit 1; }
+if ! python3 tests/router-browser.py "$v";then
+ guest 'ubus call frp-admin status; logread | grep -E "frp|rpcd" | tail -20'
+ exit 1
+fi
+guest 'wget -qO- http://127.0.0.1:18111/ | head -c 100' |grep -i html
+guest 'test -s /etc/frp-admin/device.key && /etc/init.d/frpc-admin restart && sleep 2 && ubus call frp-admin status'

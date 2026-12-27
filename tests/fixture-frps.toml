@@ -1,0 +1,11 @@
+bindAddr = "127.0.0.1"
+bindPort = 17000
+auth.token = "fixture"
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp-admin/ca.crt"
+transport.tls.keyFile = "/etc/frp-admin/server.key"
+webServer.addr = "127.0.0.1"
+webServer.port = 17500
+webServer.user = "example"
+webServer.password = "example-only"
+adminStore = "/etc/frp-admin/devices"
