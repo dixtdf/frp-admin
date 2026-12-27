@@ -1,0 +1,17 @@
+name: Router packages
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash packaging/openwrt/tools.sh
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-user
+      - run: bash tests/router-vm.sh 24.10.0
+      - run: bash tests/router-vm.sh 25.12.0
