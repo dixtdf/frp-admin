@@ -3,11 +3,11 @@
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载发行包](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.2](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.2) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
 这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“全部客户端”查看。
 
-[新版管理指南](docs/operations.md) · [验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png)
+[新版管理指南](docs/operations.md) · [验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png) · [监控页面](docs/monitor.png)
 
 ![两台 frpc 的集中管理页面](docs/devices.png)
 
