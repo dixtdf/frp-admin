@@ -13,6 +13,10 @@ else
  cp /keys/frp-admin.pem /etc/apk/keys/
  apk --no-network add /packages/*.apk
 fi
+# The stock image protects LuCI with the root account.  Set a disposable
+# credential inside this isolated CI guest so the browser test exercises the
+# plugin instead of stopping at the login form.
+printf 'root:integration-only\n' | chpasswd
 frpc-admin -v
 frps-admin -v
 ls /etc/frp-admin

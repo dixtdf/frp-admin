@@ -11,7 +11,11 @@ with sync_playwright() as pw:
     page.on('console',lambda msg: print("LuCI console",msg.text[:180]) if msg.type=="error" else None)
     try:
         page.goto("http://127.0.0.1:8080/cgi-bin/luci/admin/services/frp-admin")
-        if page.locator("input[name=luci_password]").count():
+        if page.locator("input[type=password]").count():
+            password=page.locator("input[type=password]").first
+            password.fill("integration-only")
+            if page.locator("input[name=username]").count():
+                page.locator("input[name=username]").first.fill("root")
             page.locator("input[type=submit],button[type=submit]").first.click()
         page.locator(".frp-panel").first.wait_for()
         assert page.locator(".frp-panel").count()==2
