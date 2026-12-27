@@ -22,20 +22,23 @@ jobs:
       - name: Fetch and verify public release archives
         run: |
           set -euo pipefail
-          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-admin\.[1-9][0-9]*)?$ ]]
+          base=${TAG%%-admin.*}
+          echo "BASE=$base" >> "$GITHUB_ENV"
           mkdir enhanced original
-          archive=frp_${TAG#v}_linux_amd64.tar.gz
+          archive=frp_${base#v}_linux_amd64.tar.gz
           for kind in enhanced original; do
             repo=$GITHUB_REPOSITORY
-            if [[ $kind = original ]]; then repo=fatedier/frp; fi
-            curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$TAG" -o "$kind.json"
+            version=$TAG
+            if [[ $kind = original ]]; then repo=fatedier/frp; version=$base; fi
+            curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$version" -o "$kind.json"
             jq -r '.assets[].name' "$kind.json" | sort > "$kind.assets"
             (
               cd "$kind"
               while read -r name; do
                 [[ "$name" =~ ^frp_[a-z0-9._]+$ ]]
                 if [[ $kind = original && $name != "$archive" && $name != frp_sha256_checksums.txt ]]; then continue; fi
-                curl --retry 3 -fsSL "https://github.com/$repo/releases/download/$TAG/$name" -o "$name"
+                curl --retry 3 -fsSL "https://github.com/$repo/releases/download/$version/$name" -o "$name"
               done < "../$kind.assets"
               if [[ $kind = enhanced ]]; then
                 sha256sum -c frp_sha256_checksums.txt
@@ -43,8 +46,8 @@ jobs:
                 grep -F "$archive" frp_sha256_checksums.txt | sha256sum -c -
               fi
               tar -xzf "$archive" --strip-components=1
-              test "$(./frps --version)" = "${TAG#v}"
-              test "$(./frpc --version)" = "${TAG#v}"
+              test "$(./frps --version)" = "${base#v}"
+              test "$(./frpc --version)" = "${base#v}"
             )
           done
           diff -u original.assets enhanced.assets
@@ -74,7 +77,7 @@ jobs:
               docker rm "$id"
               file "$RUNNER_TEMP/executable"
               if [[ "$arch" != ppc64le ]]; then
-                dir=frp_${TAG#v}_linux_${arch/arm\/v7/arm_hf}
+                dir=frp_${BASE#v}_linux_${arch/arm\/v7/arm_hf}
                 tar -xOzf "enhanced/$dir.tar.gz" "$dir/$program" | cmp - "$RUNNER_TEMP/executable"
               fi
             done

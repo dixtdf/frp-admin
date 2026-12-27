@@ -84,7 +84,7 @@ def browser_check():
         browser = pw.chromium.launch(channel="chrome", headless=True)
         page = browser.new_page(viewport={"width": 1366, "height": 900})
         page.set_default_timeout(10000)
-        page.on("pageerror", lambda e: print("Dashboard error:", e))
+        page.on("pageerror", lambda e: issues.append(str(e)))
         issues = []
         page.on("dialog", lambda d: (issues.append(d.type), d.dismiss()))
         page.on("response", lambda r: issues.append("Basic challenge") if "www-authenticate" in r.headers else None)
@@ -161,17 +161,116 @@ def browser_check():
         page.get_by_role("button", name="配置与备注").click()
         form.get_by_label("名称").fill("UI node")
         form.get_by_label("分组").fill("lab")
+        form.get_by_label("标签", exact=False).fill("qa,canary")
         form.get_by_label("状态上报周期", exact=False).fill("10")
         save()
         page.get_by_role("heading", name="UI node").wait_for()
         page.get_by_placeholder("名称、分组、地址或系统").fill("lab")
         assert page.locator("aside.panel button").count() == 1
         print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
+        def button(name):
+            page.get_by_role("button", name=name, exact=True).click()
+
+        page.get_by_placeholder("名称、分组、地址或系统").fill("canary")
+        assert page.locator("aside.panel button").count() == 1
+        button("配置中心")
+        editor = page.locator(".desk textarea")
+        for fmt in ["toml", "yaml", "json"]:
+            with page.expect_response(lambda r: "op=convert" in r.url) as resp:
+                page.locator(".desk select").select_option(fmt)
+            assert resp.value.ok, resp.value.text()
+            page.wait_for_function("() => document.querySelector('.desk textarea').value.includes('interval')")
+            page.wait_for_timeout(250)
+        assert json.loads(editor.input_value())["interval"] == 10
+        button("版本历史")
+        page.get_by_text("预览回滚", exact=False).first.click()
+        page.get_by_role("button", name="确认应用", exact=False).wait_for()
+        button("双端向导")
+        panel = page.locator(".desk")
+        panel.locator("select").first.select_option(index=0)
+        panel.get_by_label("代理名称").fill("pair-demo")
+        panel.get_by_label("本地端口").fill("18080")
+        panel.get_by_label("共享密钥").fill("pair-only")
+        panel.get_by_label("监听端口").fill("18199")
+        button("校验并预览")
+        page.get_by_role("button", name="确认应用", exact=False).click()
+        wait(lambda: echo(18199))
+        button("监控与诊断")
+        panel.get_by_text("实时状态日志").wait_for()
+        panel.locator("select").select_option(label="proxies/pair-demo")
+        button("检查状态")
+        panel.get_by_text("RTT", exact=False).first.wait_for()
+        page.screenshot(path=str(BIN.parent.parent / "dashboard-monitor.png"), full_page=True)
+        for tab in ["配置中心", "资源与服务端", "账号与安全"]:
+            button(tab)
+            page.set_viewport_size({"width":390, "height":900})
+            page.wait_for_timeout(200)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
+        button("EN")
+        button("Summary")
+        page.get_by_role("button", name="Add proxy", exact=True).wait_for()
+        button("中")
+        print("OK: Chrome three formats, history, paired STCP forwarding, diagnostics, mobile tabs, language")
         page.get_by_role("button", name="退出登录").click()
         page.get_by_label("用户名").wait_for()
         assert not issues, issues
         browser.close()
         print("OK: Chrome login, failed credentials, add mapping, desktop/mobile layout, logout")
+
+
+def operations(a, b):
+    aid, bid = a.split("=")[-1], b.split("=")[-1]
+    policy = "/admin/policy?id=" + aid
+    watch = "/admin/observe?op=watch&id=" + aid
+    assert "canary" in call(a)[0]["Tags"]
+    assert call("/admin/tools?op=history&id=" + aid)
+    records = call(watch)
+    assert records["History"] and records["Events"]
+    assert "pair-only" not in json.dumps(records)
+    call("/admin/observe?op=diagnose&id="+aid+"&kind=proxies&name=unknown", status=404)
+    snapshot = call("/admin/tools?op=backup")
+    edits = [dict(row, Label="batch") for row in snapshot]
+    assert len(call("/admin/tools?op=preview", edits)) == 2
+    assert call(a)[0]["Label"] == "UI node"
+    call("/admin/tools?op=apply", edits)
+    assert all(row["Label"] == "batch" for row in call("/admin/devices"))
+    call("/admin/tools?op=apply", snapshot, status=409)
+    for row in snapshot:
+        row["Revision"] += 1
+    call("/admin/tools?op=apply", snapshot)
+    assert call(a)[0]["Label"] == "UI node"
+    rule = dict(Ports=[18200], Domains=["*.reserved.example"])
+    call(policy, rule)
+    call("/admin/policy?id="+bid, dict(Domains=["host.reserved.example"]), status=409)
+    call(b, dict(Revision=call(b)[0]["Revision"], Config={"proxies":[dict(name="conflict",type="tcp",localPort=80,remotePort=18200)]}),"PUT",409)
+    wait(lambda: echo(18199))
+    call(policy, dict(rule, Bytes=1))
+    wait(lambda: (call(watch)["Paused"] or {}).get("*"))
+    wait(lambda: any(i["Kind"]=="quota" and not i["Resolved"] for i in call(watch)["Alerts"]))
+    call(policy, rule)
+    wait(lambda: echo(18199))
+    wait(lambda: any(i["Kind"]=="quota" and i["Resolved"] for i in call(watch)["Alerts"]))
+    print("OK: history, live events, tags, batch preview/apply, restore, conflict, reservations, quota and recovery")
+    call("/admin/access?op=user",dict(Name="observer",Role="viewer",Password="fixture-only-secret"))
+    token=call("/admin/access?op=token",dict(Name="monitor",Role="viewer",Days=1))
+
+    def bearer(path, status):
+        req=urllib.request.Request(ROOT+path, headers={"Authorization":"Bearer "+token})
+        try:
+            res=urllib.request.urlopen(req,timeout=3)
+        except HTTPError as exc:
+            res=exc
+        assert res.status==status,(path,res.status)
+        return json.load(res)
+
+    assert "Config" not in bearer(a+"&config=1",200)[0]
+    bearer("/admin/tools?op=backup",403)
+    bearer("/admin/audit",403)
+    call("/admin/access?op=revoke",dict(Name="monitor"))
+    bearer(a,401)
+    audit=json.dumps(call("/admin/audit"))
+    assert "observer" not in audit and "fixture-only-secret" not in audit and token not in audit and "revoke" in audit
+    print("OK: account creation, token issuance, role boundaries, revocation, redacted audit")
 
 
 class WSSEdge(socketserver.BaseRequestHandler):
@@ -287,6 +386,7 @@ transport.wireProtocol = "{wire}"
     wait(lambda: read()["Applied"] == 5 and echo(18084))
     print("OK: sessions, v1/v2, isolated forwarding, revisions, rollback, offline edits, restart")
     browser_check()
+    operations(a, b)
     for i, proto in enumerate(["kcp", "quic", "websocket", "wss"], start=2):
         port = {"kcp": 17001, "quic": 17002, "wss": 17006}.get(proto, 17000)
         conf = f"c{i}.toml"

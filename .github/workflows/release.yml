@@ -4,6 +4,10 @@ on:
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
+      revision:
+        description: Optional positive frp-admin revision for an already released upstream tag
+        type: string
+        default: ''
       candidate:
         description: Build and verify all packages without publishing
         type: boolean
@@ -21,6 +25,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.version.outputs.sha }}
+      publish_tag: ${{ steps.version.outputs.publish_tag }}
       build: ${{ steps.version.outputs.build }}
     steps:
       - uses: actions/checkout@v6
@@ -29,6 +34,7 @@ jobs:
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision }}
           CANDIDATE: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
@@ -42,8 +48,15 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          if [[ $CANDIDATE != true ]] && gh release view "$tag" >/dev/null 2>&1; then
-            echo "Already published $tag"
+          publish_tag=$tag
+          if [[ -n $REVISION ]]; then
+            [[ $REVISION =~ ^[1-9][0-9]{0,5}$ ]]
+            gh release view "$tag" > /dev/null
+            publish_tag="$tag-admin.$REVISION"
+          fi
+          echo "publish_tag=$publish_tag" >> "$GITHUB_OUTPUT"
+          if [[ $CANDIDATE != true ]] && gh release view "$publish_tag" >/dev/null 2>&1; then
+            echo "Already published $publish_tag"
           else
             echo "build=yes" >> "$GITHUB_OUTPUT"
           fi
@@ -104,6 +117,7 @@ jobs:
       contents: write
       packages: write
     env:
+      PUBLISH_TAG: ${{ needs.resolve.outputs.publish_tag }}
       TAG: ${{ needs.resolve.outputs.tag }}
       SHA: ${{ needs.resolve.outputs.sha }}
     steps:
@@ -154,11 +168,11 @@ jobs:
             if [[ $CANDIDATE == true ]]; then out=(--output "type=oci,dest=$RUNNER_TEMP/$p.tar"); fi
             docker buildx build upstream/images --file upstream/dockerfiles/Dockerfile-admin \
               --target "$p" --build-arg "PROGRAM=$p" --platform linux/amd64,linux/arm64,linux/arm/v7,linux/ppc64le \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image:$TAG" "${out[@]}"
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image:$PUBLISH_TAG" "${out[@]}"
             if [[ $CANDIDATE != true ]]; then
-              docker buildx imagetools inspect "$image:$TAG" --raw | jq -e \
+              docker buildx imagetools inspect "$image:$PUBLISH_TAG" --raw | jq -e \
                 '[.manifests[].platform|select(.os=="linux")|.architecture + (if .architecture=="arm" then "/"+.variant else "" end)]|sort==["amd64","arm/v7","arm64","ppc64le"]'
-              test "$(docker run --rm "$image:$TAG" --version)" = "${TAG#v}"
+              test "$(docker run --rm "$image:$PUBLISH_TAG" --version)" = "${TAG#v}"
             fi
           done
       - name: Release validated assets and update stable images
@@ -168,9 +182,9 @@ jobs:
         run: |
           set -euo pipefail
           printf '基于 [fatedier/frp %s](https://github.com/fatedier/frp/commit/%s) 的独立增强版。\n\n补丁版本 [%s](https://github.com/%s/commit/%s) · [部署和兼容说明](https://github.com/%s/blob/%s/README.md)\n\n镜像 ghcr.io/%s/frpc:%s 和 ghcr.io/%s/frps:%s。\n' \
-            "$TAG" "$SHA" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${GITHUB_REPOSITORY_OWNER,,}" "$TAG" "${GITHUB_REPOSITORY_OWNER,,}" "$TAG" > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "frp-admin $TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/*
+            "$TAG" "$SHA" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" > "$RUNNER_TEMP/notes.md"
+          gh release create "$PUBLISH_TAG" --latest --target "$GITHUB_SHA" --title "frp-admin $PUBLISH_TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/*
           for p in frpc frps; do
             image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$p
-            docker buildx imagetools create --tag "$image:latest" "$image:$TAG"
+            docker buildx imagetools create --tag "$image:latest" "$image:$PUBLISH_TAG"
           done

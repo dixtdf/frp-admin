@@ -39,6 +39,21 @@ jobs:
           make build
           ./bin/frps --version
           ./bin/frpc --version
+      - name: Verify interoperation with unmodified upstream binaries
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          archive=frp_${TAG#v}_linux_amd64.tar.gz
+          mkdir original
+          ln -s "$PWD/upstream/bin" enhanced
+          for name in "$archive" frp_sha256_checksums.txt; do
+            curl -fsSL --retry 3 "https://github.com/fatedier/frp/releases/download/$TAG/$name" -o "$name"
+          done
+          grep -F "$archive" frp_sha256_checksums.txt | sha256sum -c -
+          tar xzf "$archive" -C original --strip-components=1
+          python3 tests/compatibility.py
       - name: Exercise trusted registration and real forwarding
         run: |
           sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei || echo "Preview fonts unavailable"
