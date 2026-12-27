@@ -562,6 +562,11 @@ localPort = 18080
     wait(lambda: state()["Applied"]==rev or state()["Error"])
     assert not state()["Error"],state()["Error"]
     wait(lambda: echo(18233))
+    check="/admin/check?id="+row["ID"]
+    call(check,dict(Name="unknown"),status=404)
+    call(check,dict(Name="router-web",Address="localhost"),status=400)
+    report=call(check,dict(Name="router-web"))
+    assert report["TCP"]=="ok" and report["DNS"]=="ok" and report["HTTP"]=="n/a"
     assert "fixture-local-key" in path.read_text() and "router-web" in path.read_text()
     cfg["common"]["transport"]["poolCount"]=2
     cfg["common"]["adminCredential"]="next"

@@ -1,0 +1,725 @@
+diff --git a/client/admin.go b/client/admin.go
+index 9077887..e9176a5 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -231,6 +231,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 		interval = max(interval, 60*time.Second)
+ 	}
+ 	tick := time.NewTicker(period)
++	var lastCheck int64
+ 	defer tick.Stop()
+ 	for {
+ 		now := time.Now()
+@@ -305,6 +306,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 			s.reportState(registered, r, states, event)
+ 			event = ""
+ 			r.Identity = ""
++			r.Check = nil
+ 			r.Local = nil
+ 			r.Platform = nil
+ 			r.Echo = 0
+@@ -348,6 +350,11 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 				r.Echo = cmd.Probe
+ 				resources = time.Time{}
+ 			}
++			if cmd.Check != nil && registered && cmd.Check.ID != lastCheck {
++				lastCheck = cmd.Check.ID
++				r.Check = ctl.diagnose(*cmd.Check)
++				next = time.Time{}
++			}
+ 			if cmd.Action == "rotate" && cmd.PendingKey != "" && cmd.Version >= r.Attempt {
+ 				candidate, e := os.ReadFile(path + ".next")
+ 				if e == nil && digest(candidate) == cmd.PendingKey && admin.Replace(path, candidate) == nil {
+diff --git a/client/admin_diagnose.go b/client/admin_diagnose.go
+new file mode 100644
+index 0000000..5d0a339
+--- /dev/null
++++ b/client/admin_diagnose.go
+@@ -0,0 +1,64 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/url"
++	"strconv"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++// Resolve only a running configured proxy. No URL, headers, address, port,
++// redirect target or response body crosses the management protocol.
++func (ctl *Control) diagnose(probe admin.Diagnostic) *admin.Diagnostic {
++	out := &admin.Diagnostic{ID: probe.ID, Name: probe.Name, DNS: "n/a", TCP: "n/a", HTTP: "n/a"}
++	for _, p := range ctl.pm.GetAllProxyStatus() {
++		if p.Name != probe.Name || p.Cfg == nil {
++			continue
++		}
++		b := p.Cfg.GetBaseConfig()
++		if b.Plugin.Type != "" || b.LocalPort < 1 || p.Type == "udp" || p.Type == "sudp" {
++			return out
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
++		defer cancel()
++		started := time.Now()
++		defer func() { out.Millis = time.Since(started).Milliseconds() }()
++		ips, e := net.DefaultResolver.LookupIPAddr(ctx, b.LocalIP)
++		if e != nil || len(ips) == 0 {
++			out.DNS = "failed"
++			return out
++		}
++		out.DNS = "ok"
++		address := net.JoinHostPort(ips[0].String(), strconv.Itoa(b.LocalPort))
++		dialer := net.Dialer{}
++		conn, e := dialer.DialContext(ctx, "tcp", address)
++		if e != nil {
++			out.TCP = "failed"
++			return out
++		}
++		_ = conn.Close()
++		out.TCP = "ok"
++		if p.Type == "http" || b.HealthCheck.Type == "http" {
++			u := url.URL{Scheme: "http", Host: address, Path: b.HealthCheck.Path}
++			req, e := http.NewRequestWithContext(ctx, "HEAD", u.String(), nil)
++			if e != nil {
++				return out
++			}
++			transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16384}
++			resp, e := transport.RoundTrip(req)
++			if e != nil {
++				out.HTTP = "failed"
++				return out
++			}
++			_ = resp.Body.Close()
++			out.HTTP = strconv.Itoa(resp.StatusCode)
++		}
++		return out
++	}
++	return out
++}
+diff --git a/client/admin_stats.go b/client/admin_stats.go
+index 51aafe6..9791cdb 100644
+--- a/client/admin_stats.go
++++ b/client/admin_stats.go
+@@ -24,9 +24,6 @@ func (cpu *cpuSample) sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
+ 	runtime.ReadMemStats(&mem)
+ 	s := &admin.Stats{Go: runtime.Version(), CPUs: runtime.NumCPU(), Goroutines: runtime.NumGoroutine(), Heap: mem.HeapAlloc, Sys: mem.Sys, Pool: c.Transport.PoolCount, Transport: c.Transport.Protocol, Verified: true, Mux: c.Transport.TCPMux != nil && *c.Transport.TCPMux, Uptime: int64(time.Since(adminStart).Seconds())}
+ 	s.LowPower = c.AdminLowPower
+-	if s.LowPower {
+-		return s
+-	}
+ 	addrs, _ := net.InterfaceAddrs()
+ 	for _, addr := range addrs {
+ 		if ip, _, err := net.ParseCIDR(addr.String()); err == nil && ip.IsGlobalUnicast() {
+@@ -40,6 +37,27 @@ func (cpu *cpuSample) sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
+ 		return s
+ 	}
+ 	read := func(p string) string { b, _ := os.ReadFile(p); return strings.TrimSpace(string(b)) }
++	for line := range strings.SplitSeq(read("/proc/self/status"), "\n") {
++		f := strings.Fields(line)
++		if len(f) > 1 && f[0] == "VmRSS:" {
++			n, _ := strconv.ParseUint(f[1], 10, 64)
++			s.RSS = n * 1024
++			break
++		}
++	}
++	for line := range strings.SplitSeq(read("/proc/net/dev"), "\n") {
++		name, row, ok := strings.Cut(line, ":")
++		if !ok || strings.TrimSpace(name) == "lo" {
++			continue
++		}
++		f := strings.Fields(row)
++		if len(f) >= 9 {
++			rx, _ := strconv.ParseUint(f[0], 10, 64)
++			tx, _ := strconv.ParseUint(f[8], 10, 64)
++			s.RX += rx
++			s.TX += tx
++		}
++	}
+ 	sampleDisk(s)
+ 	s.CPULimit = read("/sys/fs/cgroup/cpu.max")
+ 	if t, e := strconv.ParseFloat(read("/sys/class/thermal/thermal_zone0/temp"), 64); e == nil && t > -100000 && t < 250000 {
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index e0df18b..68901ee 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -15,7 +15,13 @@ type Config struct {
+ 	Visitors []json.RawMessage `json:"visitors"`
+ 	Interval int               `json:"interval"`
+ }
++type Diagnostic struct {
++	ID                   int64
++	Name, DNS, TCP, HTTP string
++	Millis               int64
++}
+ type Command struct {
++	Check              *Diagnostic `json:",omitempty"`
+ 	Action, PendingKey string
+ 	Label              string
+ 	Accepted           bool
+@@ -32,6 +38,7 @@ type Status struct {
+ 	Name, Type, Phase, Error, Remote string
+ }
+ type Stats struct {
++	RSS, RX, TX                                 uint64
+ 	LowPower                                    bool
+ 	DiskTotal, DiskFree                         uint64
+ 	Temperature                                 *float64
+@@ -47,6 +54,7 @@ type Stats struct {
+ 	Addresses                                   []string
+ }
+ type Report struct {
++	Check                      *Diagnostic `json:",omitempty"`
+ 	Stage, Rotation            string
+ 	Label                      string    `json:"-"`
+ 	RunningDigest              string    `json:",omitempty"`
+diff --git a/server/admin.go b/server/admin.go
+index 07e5c10..3ba6cba 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -60,16 +60,18 @@ type runtimeInfo struct {
+ 	States             []admin.Status
+ }
+ type device struct {
+-	inflight uint64
+-	events   []adminEvent
+-	changed  chan struct{}
+-	series   []bucket
+-	watched  time.Time
+-	disk     record
+-	live     runtimeInfo
+-	owner    *Control
+-	wake     chan struct{}
+-	viewed   time.Time
++	check     *checkRequest
++	lastCheck time.Time
++	inflight  uint64
++	events    []adminEvent
++	changed   chan struct{}
++	series    []bucket
++	watched   time.Time
++	disk      record
++	live      runtimeInfo
++	owner     *Control
++	wake      chan struct{}
++	viewed    time.Time
+ }
+ type adminHub struct {
+ 	serverPin string
+@@ -284,6 +286,13 @@ func (h *adminHub) serveControl(c *Control) {
+ 		wake = d.wake
+ 		if r.Sequence > 0 {
+ 			d.live.Last = time.Now().Unix()
++			if c := d.check; c != nil && r.Check != nil && c.probe.ID == r.Check.ID {
++				select {
++				case c.result <- *r.Check:
++				default:
++				}
++				d.event("diagnostic", 0)
++			}
+ 			if r.Platform != nil || r.Local != nil {
+ 				v := d.disk
+ 				if r.Platform != nil {
+@@ -331,6 +340,9 @@ func (h *adminHub) serveControl(c *Control) {
+ 			}
+ 		}
+ 		var cmd admin.Command
++		if d.check != nil {
++			cmd.Check = &d.check.probe
++		}
+ 		cmd.Label = d.disk.Info.Label
+ 		cmd.Accepted = r.Sequence == 1
+ 		low := d.live.Stats != nil && d.live.Stats.LowPower
+@@ -361,7 +373,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 			cmd.Version = d.disk.Info.Revision
+ 		}
+ 		h.mu.Unlock()
+-		if cmd.Accepted || cmd.Poll || cmd.Config != nil {
++		if cmd.Accepted || cmd.Poll || cmd.Config != nil || cmd.Check != nil {
+ 			if c.msgDispatcher.SendAdmin(cmd) != nil {
+ 				return
+ 			}
+diff --git a/server/admin_diagnose.go b/server/admin_diagnose.go
+new file mode 100644
+index 0000000..0e172d3
+--- /dev/null
++++ b/server/admin_diagnose.go
+@@ -0,0 +1,101 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++type checkRequest struct {
++	probe  admin.Diagnostic
++	result chan admin.Diagnostic
++}
++
++func (h *adminHub) check(w http.ResponseWriter, r *http.Request) {
++	var body struct{ Name string }
++	if !parseBody(w, r, &body, 512) {
++		return
++	}
++	h.mu.Lock()
++	d := h.items[r.URL.Query().Get("id")]
++	if d == nil || d.diagnose("proxies", body.Name) == nil {
++		h.mu.Unlock()
++		fail(w, 404, "unknown mapping")
++		return
++	}
++	if !d.live.Online || d.disk.Info.Platform == nil || d.disk.Info.Platform.Protocol < 2 || d.live.Applied != d.disk.Info.Revision {
++		h.mu.Unlock()
++		fail(w, 409, "online synchronized device required")
++		return
++	}
++	if d.check != nil || time.Since(d.lastCheck) < 3*time.Second {
++		h.mu.Unlock()
++		fail(w, 409, "diagnostic busy")
++		return
++	}
++	d.lastCheck = time.Now()
++	c := &checkRequest{probe: admin.Diagnostic{ID: d.lastCheck.UnixNano(), Name: body.Name}, result: make(chan admin.Diagnostic, 1)}
++	d.check = c
++	select {
++	case d.wake <- struct{}{}:
++	default:
++	}
++	h.mu.Unlock()
++	defer func() { h.mu.Lock(); d.check = nil; h.mu.Unlock() }()
++	select {
++	case <-r.Context().Done():
++		return
++	case result := <-c.result:
++		reply(w, 200, result)
++	case <-time.After(9 * time.Second):
++		fail(w, 504, "diagnostic timeout")
++	}
++}
++
++func window(series []bucket, start, end string) []bucket {
++	now := time.Now().Unix()
++	from, _ := strconv.ParseInt(start, 10, 64)
++	to, _ := strconv.ParseInt(end, 10, 64)
++	if to == 0 || to > now {
++		to = now
++	}
++	if from == 0 {
++		from = to - 86400
++	}
++	from = max(from, now-30*86400)
++	step := int64(300)
++	if to-from > 86400 {
++		step = 3600
++	}
++	if to-from > 7*86400 {
++		step = 10800
++	}
++	out := []bucket{}
++	for _, p := range series {
++		if p.At+300 <= from || p.At > to {
++			continue
++		}
++		at := p.At / step * step
++		if len(out) == 0 || out[len(out)-1].At != at {
++			out = append(out, bucket{At: at, Available: p.Available})
++		}
++		v := &out[len(out)-1]
++		v.Count += p.Count
++		v.CPUSamples += p.CPUSamples
++		v.Load += (p.Load - v.Load) * float64(p.Count) / float64(max(1, v.Count))
++		v.CPU += (p.CPU - v.CPU) * float64(p.CPUSamples) / float64(max(1, v.CPUSamples))
++		v.RTT += (p.RTT - v.RTT) * float64(p.Count) / float64(max(1, v.Count))
++		v.Peak = max(v.Peak, p.Peak)
++		v.Available = min(v.Available, p.Available)
++		v.Heap = max(v.Heap, p.Heap)
++		v.RSS = max(v.RSS, p.RSS)
++		v.RX, v.TX = p.RX, p.TX
++		v.In += p.In
++		v.Out += p.Out
++		v.Proxies = max(v.Proxies, p.Proxies)
++	}
++	return out
++}
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 8921e6d..1ca2ec7 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -107,13 +107,16 @@ func (h *adminHub) monitor(ctx context.Context) {
+ func (h *adminHub) checkpoint() {
+ 	h.mu.Lock()
+ 	h.Series = map[string][]bucket{}
++	h.Logs = map[string][]adminEvent{}
+ 	for id, d := range h.items {
++		h.Logs[id] = d.events
+ 		if len(d.series) > 0 {
+ 			h.Series[id] = d.series
+ 		}
+ 	}
+ 	b, e := json.Marshal(h.snapshot)
+ 	h.Series = nil
++	h.Logs = nil
+ 	h.mu.Unlock()
+ 	if e == nil {
+ 		_ = h.write("measurements.json", json.RawMessage(b))
+@@ -152,6 +155,10 @@ func (h *adminHub) collect() {
+ 		current := identity(d.disk.Info.User, d.disk.Info.ClientID)
+ 		for name, v := range counts[current] {
+ 			prev := h.previous[id][name]
++			if n := len(d.series); n > 0 && d.live.Online && h.previous[id] != nil {
++				d.series[n-1].In += delta(v.In, prev.In)
++				d.series[n-1].Out += delta(v.Out, prev.Out)
++			}
+ 			u := h.Usage[id][name]
+ 			u.In += delta(v.In, prev.In)
+ 			u.Out += delta(v.Out, prev.Out)
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index b89cea7..bd02873 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -12,15 +12,19 @@ import (
+ )
+ 
+ type bucket struct {
++	RSS, RX, TX          uint64
++	In, Out              int64
++	Proxies              int
+ 	At                   int64
+ 	Count, CPUSamples    int
+ 	CPU, Peak, Load, RTT float64
+ 	Heap, Available      uint64
+ }
+ type adminEvent struct {
+-	At    int64
+-	Kind  string
+-	Value int
++	Source, Level, Mapping string
++	At                     int64
++	Kind                   string
++	Value                  int
+ }
+ type observation struct {
+ 	Targets []string
+@@ -41,9 +45,22 @@ func (d *device) signal() {
+ }
+ func (d *device) event(kind string, value int) {
+ 	d.signal()
+-	d.events = append(d.events, adminEvent{time.Now().Unix(), kind, value})
+-	if len(d.events) > 128 {
+-		d.events = d.events[len(d.events)-128:]
++	level, source := "info", "frps"
++	switch kind {
++	case "offline", "mapping unavailable", "rollback", "cancelled":
++		level = "warn"
++	case "failed", "apply failed":
++		level = "error"
++	case "report":
++		level = "debug"
++	}
++	switch kind {
++	case "received", "validating", "applying", "reconnecting", "applied", "apply failed", "report", "mapping unavailable", "mapping ready", "mapping removed", "diagnostic":
++		source = "frpc"
++	}
++	d.events = append(d.events, adminEvent{At: time.Now().Unix(), Kind: kind, Value: value, Source: source, Level: level})
++	if len(d.events) > 500 {
++		d.events = d.events[len(d.events)-500:]
+ 	}
+ }
+ func (d *device) sample(s *admin.Stats) {
+@@ -52,11 +69,14 @@ func (d *device) sample(s *admin.Stats) {
+ 	if n == 0 || d.series[n-1].At != at {
+ 		d.series = append(d.series, bucket{At: at})
+ 	}
+-	for len(d.series) > 288 || len(d.series) > 1 && d.series[0].At <= at-86400 {
++	for len(d.series) > 8640 || len(d.series) > 1 && d.series[0].At <= at-30*86400 {
+ 		d.series = d.series[1:]
+ 	}
+ 	b := &d.series[len(d.series)-1]
+ 	b.Count++
++	b.RSS = max(b.RSS, s.RSS)
++	b.RX, b.TX = s.RX, s.TX
++	b.Proxies = len(d.live.States)
+ 	b.Load += (s.Load - b.Load) / float64(b.Count)
+ 	b.RTT += (d.live.RTT - b.RTT) / float64(b.Count)
+ 	b.Heap = max(b.Heap, s.Heap)
+@@ -82,6 +102,7 @@ func (d *device) stateEvents(states []admin.Status) {
+ 				kind = "mapping ready"
+ 			}
+ 			d.event(kind, i+1)
++			d.events[len(d.events)-1].Mapping = s.Name
+ 		}
+ 		delete(old, k)
+ 	}
+@@ -160,6 +181,7 @@ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 	watch := q.Get("op") == "watch"
+ 	if watch {
+ 		d.watched = time.Now()
++		d.viewed = d.watched
+ 	}
+ 	if cursor, err := strconv.ParseUint(q.Get("after"), 10, 64); err == nil && cursor == d.live.Cursor {
+ 		if d.changed == nil {
+@@ -196,7 +218,7 @@ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 		}
+ 		out.Events = append([]adminEvent{}, d.events...)
+-		out.History = append([]bucket{}, d.series...)
++		out.History = window(d.series, q.Get("from"), q.Get("to"))
+ 	}
+ 	h.mu.Unlock()
+ 	reply(w, 200, out)
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+index 9facf33..d752c5e 100644
+--- a/server/admin_policy.go
++++ b/server/admin_policy.go
+@@ -45,6 +45,7 @@ func applyServerOverrides(c *v1.ServerConfig) {
+ 
+ type usage struct{ In, Out int64 }
+ type snapshot struct {
++	Logs   map[string][]adminEvent
+ 	Day    string
+ 	Usage  map[string]map[string]usage
+ 	Series map[string][]bucket
+@@ -94,8 +95,9 @@ func (h *adminHub) rollDay() {
+ }
+ func (h *adminHub) restoreSeries(d *device) {
+ 	id := d.disk.Info.ID
++	d.events = h.Logs[id]
+ 	for _, b := range h.Series[id] {
+-		if b.At > time.Now().Unix()-86400 {
++		if b.At > time.Now().Unix()-30*86400 {
+ 			d.series = append(d.series, b)
+ 		}
+ 	}
+diff --git a/server/admin_window_test.go b/server/admin_window_test.go
+new file mode 100644
+index 0000000..f060804
+--- /dev/null
++++ b/server/admin_window_test.go
+@@ -0,0 +1,29 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"strconv"
++	"testing"
++	"time"
++)
++
++func TestHistoryRanges(t *testing.T) {
++	now := time.Now().Unix() / 300 * 300
++	series := []bucket{}
++	for i := 0; i < 31*288; i++ {
++		series = append(series, bucket{At: now - int64(31*288-i)*300, Count: 1, CPUSamples: 1, CPU: 40, In: 100, Peak: 85})
++	}
++	for _, n := range []int64{300, 3600, 86400, 7 * 86400, 30 * 86400} {
++		v := window(series, strconv.FormatInt(now-n, 10), strconv.FormatInt(now, 10))
++		var sum int64
++		for _, b := range v {
++			sum += b.In
++			if b.CPU != 40 || b.Peak != 85 {
++				t.Fatal(b)
++			}
++		}
++		if sum != n/300*100 || len(v) > 289 {
++			t.Fatal(n, sum, len(v))
++		}
++	}
++}
+diff --git a/server/api_router.go b/server/api_router.go
+index 2795b82..5bf145e 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -45,6 +45,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 		subRouter.HandleFunc("/admin/fleet", svr.admin.fleet).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
++		subRouter.HandleFunc("/admin/check", svr.admin.check).Methods("POST")
+ 		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/devices", svr.admin.devices).Methods("GET", "PUT")
+ 	}
+diff --git a/web/frps/src/api/fleet.ts b/web/frps/src/api/fleet.ts
+index 0c52f69..b08369c 100644
+--- a/web/frps/src/api/fleet.ts
++++ b/web/frps/src/api/fleet.ts
+@@ -1,7 +1,7 @@
+ import {ref,onMounted,onUnmounted} from 'vue'
+ import {request,t} from './admin'
+ 
+-export type Row={ID:string,User:string,ClientID:string,Label:string,Group:string,Tags?:string[],Online:boolean,Drift:boolean,Error:string,Revision:number,Applied:number,Unbound?:boolean,Banned?:boolean,Paused?:boolean}
++export type Row={ID:string,User:string,ClientID:string,Label:string,Group:string,Tags?:string[],Online:boolean,Drift?:boolean,Error:string,Revision:number,Applied:number,Unbound?:boolean,Banned?:boolean,Paused?:boolean}
+ export const devices=ref<Row[]>([])
+ let loading=false
+ export async function syncFleet(){
+diff --git a/web/frps/src/views/AccessDesk.vue b/web/frps/src/views/AccessDesk.vue
+index a456b30..b3bb68c 100644
+--- a/web/frps/src/views/AccessDesk.vue
++++ b/web/frps/src/views/AccessDesk.vue
+@@ -40,12 +40,14 @@
+     <button @click="download(JSON.stringify(audit),'audit.json')">{{t('导出','Export')}}</button>
+    </div>
+    <div class="scroll"><div class="row" v-for="(e,i) in audit" :key="i">
+-    <time>{{stamp(e.At)}}</time><b>{{e.User}}</b><span>{{e.Method}} {{e.Path}} {{e.Op}} {{e.Device.slice(0,8)}} · {{e.Status}}</span>
++    <time>{{stamp(e.At)}}</time><b>{{e.User}}</b><span>{{e.Method}} {{e.Path}} {{e.Op}} {{devices.find(d=>d.ID===e.Device)?.Label}} {{e.Device.slice(0,8)}} · {{e.Status}}</span>
+    </div></div>
+   </template>
+  </div>
+ </template>
+ <script setup lang="ts">
++import {devices,useFleet} from '../api/fleet'
++useFleet()
+ import {ref} from 'vue'
+ import {t,identity,download,stamp,request} from '../api/admin'
+ type Row=Record<string,any>
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 11f24e0..f516190 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -43,7 +43,7 @@
+  <template v-if="tab!=='device'">
+   <div class="panel">
+    <h2>{{device.Label||device.ClientID}}</h2>
+-   <MonitorDesk v-if="tab==='monitor'" :key="id" :id="id" :config="config"/>
++   <MonitorDesk v-if="tab==='monitor'" :key="id" :id="id" :config="config" :mapping="mapping"/>
+    <TaskDesk v-if="tab==='tasks'&&identity.role==='admin'" :key="id" :device="device" @saved="refresh(true)"/>
+    <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
+    <PolicyDesk v-if="tab==='policy'" :key="id" :id="id" :config="config"/>
+@@ -114,7 +114,7 @@
+                 <el-button link type="primary" @click="edit(kind,index)">{{t('编辑','Edit')}}</el-button>
+                 <el-button link @click="duplicate(kind,index)">{{t('复制','Copy')}}</el-button>
+                 <el-button v-if="list.length>1" link @click="transfer(kind,index)">{{t('迁移','Move')}}</el-button>
+-                <el-button link @click="tab='monitor'">{{t('诊断与日志','Diagnostics and logs')}}</el-button>
++                <el-button link @click="mapping=kind+'/'+entry.name;tab='monitor'">{{t('诊断与日志','Diagnostics and logs')}}</el-button>
+                 <el-button link @click="toggle(kind,index)">{{entry.enabled===false?t('启用','Enable'):t('停用','Disable')}}</el-button>
+                 <el-button link type="danger" @click="remove(kind,index)">{{t('删除','Delete')}}</el-button>
+               </div>
+@@ -191,6 +191,7 @@ import ServerDesk from './ServerDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+ const tags=ref(''),tab=ref('device')
++const mapping=ref('')
+ const tabs=computed<Record<string,string>>(()=>{
+  const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
+  if(canEdit.value)out.editor=t('配置中心','Configuration')
+@@ -274,6 +275,7 @@ function phase(e:Entry,k:Kind){
+ }
+ let generation=0,timer:number|undefined
+ async function select(key:string){
++  mapping.value=''
+   deepLink=false
+   id.value=key
+   device.value=undefined
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+index 82f81cf..9d7d68e 100644
+--- a/web/frps/src/views/MonitorDesk.vue
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -1,12 +1,16 @@
+ <template>
+  <div class="desk">
+   <div class="bar"><strong>{{t('实时状态日志','Live events')}}</strong>
+-   <button @click="download(JSON.stringify(data,null,2),'frp-events.json')">{{t('导出记录','Export records')}}</button>
++   <button @click="download(JSON.stringify(events,null,2),'frp-events.json')">{{t('导出记录','Export records')}}</button>
++   <button @click="paused=!paused">{{paused?t('继续订阅','Resume'):t('暂停订阅','Pause')}}</button>
++   <label><input type="checkbox" v-model="follow">{{t('自动滚动','Auto-scroll')}}</label>
++   <input v-model="term" :placeholder="t('搜索事件或映射','Search events or mappings')">
++   <button v-for="l in ['all','error','warn','info','debug']" :key="l" :class="{active:level===l}" @click="level=l">{{label(l)}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
+   <div class="columns">
+    <div>
+-    <div class="scroll"><div class="row" v-for="(e,i) in [...(data.Events||[])].reverse()" :key="i"><time>{{stamp(e.At)}}</time><span>{{label(e.Kind)}} {{e.Value||''}}</span></div></div>
++    <div class="scroll" ref="log"><div class="row" v-for="(e,i) in events" :key="i"><time>{{stamp(e.At)}}</time><span :class="{warning:e.Level==='error'}">{{e.Source}} · {{label(e.Level)}} · {{label(e.Kind)}} {{e.Mapping||e.Value||''}}</span></div></div>
+    </div>
+    <div><strong>{{t('告警和恢复','Alerts and recovery')}}</strong>
+     <p v-if="!data.Alerts?.length">—</p>
+@@ -20,31 +24,44 @@
+   <div v-for="(u,name) in data.Usage" :key="name" class="row">
+    <b>{{name}}</b><span>↓ {{u.In}} B　↑ {{u.Out}} B</span><b v-if="data.Paused?.[name]||data.Paused?.['*']" class="warning">{{t('超额暂停','Paused')}}</b>
+   </div>
+-  <h3>{{t('资源历史 · 每 5 分钟','Resource history · 5 minute intervals')}}</h3>
++  <h3>{{t('资源历史 · 按区间聚合','Resource history · Aggregated by range')}}</h3>
++  <div class="bar">
++   <button v-for="(n,i) in [300,3600,86400,604800,2592000,0]" :key="n" :class="{active:range===n}" @click="range=n">{{[t('5 分钟','5 min'),t('1 小时','1 hour'),t('24 小时','24 hours'),t('7 天','7 days'),t('30 天','30 days'),t('自定义','Custom')][i]}}</button>
++   <template v-if="!range"><input v-model="from" type="datetime-local"><input v-model="to" type="datetime-local"></template>
++  </div>
+   <svg v-if="data.History?.length" viewBox="0 0 600 90" role="img" aria-label="CPU" width="100%">
+    <rect v-for="(p,i) in data.History" :key="p.At" :x="Number(i)*600/data.History.length" :y="88-p.CPU*.85" :width="Math.max(1,600/data.History.length-1)" :height="p.CPUSamples?Math.max(1,p.CPU*.85):0" rx="1" fill="#418be8"><title>{{stamp(p.At)}} · {{p.CPU.toFixed(1)}}%</title></rect>
+   </svg>
+   <div class="scroll"><div class="row" v-for="p in [...(data.History||[])].reverse()" :key="p.At">
+    <time>{{stamp(p.At)}}</time><span>CPU {{p.CPUSamples?p.CPU.toFixed(1)+'% / '+p.Peak.toFixed(1)+'%':'—'}} · RTT {{p.RTT?p.RTT.toFixed(1)+' ms':'—'}} · {{t('可用内存','Available')}} {{p.Available?Math.round(p.Available/1048576)+' MiB':'—'}} · {{t('堆峰值','Heap peak')}} {{Math.round(p.Heap/1048576)}} MiB</span>
++   <small>RSS {{Math.round(p.RSS/1048576)}} MiB · {{t('网卡累计','Interface totals')}} ↓{{Math.round(p.RX/1048576)}} ↑{{Math.round(p.TX/1048576)}} MiB · {{t('映射','Mappings')}} {{p.Proxies}} · {{t('中转','Relay')}} ↓{{p.In}} ↑{{p.Out}} B</small>
+   </div></div>
+   <h3>{{t('映射诊断','Mapping diagnostics')}}</h3>
+   <div class="bar">
+    <select v-model="target"><option v-for="o in targets" :key="o" :value="o">{{o}}</option></select>
+    <button :disabled="!target" @click="diagnose">{{t('检查状态','Inspect status')}}</button>
++   <button v-if="identity.role==='admin'&&target.startsWith('proxies/')" :disabled="busy" @click="check">{{t('检测本地服务','Check local service')}}</button>
+   </div>
+   <p v-if="result">{{label(result.State)}} · v{{result.Applied}} / v{{result.Desired}} · {{stamp(result.Last)}} · RTT {{result.RTT||'—'}} ms</p>
++  <p v-if="probe">DNS {{label(probe.DNS)}} · TCP {{label(probe.TCP)}} · HTTP {{label(probe.HTTP)}} · {{probe.Millis}} ms</p>
++  <small>{{t('远程监听以 frps 注册与运行状态为准，不代表外网可达。仅探测已配置的 TCP 后端，HTTP 使用 HEAD，不读取响应正文。UDP、插件和 Visitor 只报告运行状态。','Listener status reflects registration, not public reachability. Only configured TCP backends are probed. HTTP uses HEAD without reading the body. UDP, plugins and visitors report runtime state only.')}}</small>
+  </div>
+ </template>
+ <script setup lang="ts">
+-import {ref,computed,onUnmounted} from 'vue'
+-import {t,stamp,download,request,sessionFetch} from '../api/admin'
++import {ref,computed,onUnmounted,nextTick,watch} from 'vue'
++import {t,stamp,download,request,sessionFetch,identity} from '../api/admin'
+ type Data=Record<string,any>
+-const props=defineProps<{id:string,config:Data}>()
+-const data=ref<Data>({}),target=ref(''),result=ref<Data>(),error=ref('')
++const props=defineProps<{id:string,config:Data,mapping?:string}>()
++const data=ref<Data>({}),target=ref(props.mapping||''),result=ref<Data>(),error=ref('')
++const range=ref(86400),from=ref(''),to=ref(''),term=ref(props.mapping?.split('/').slice(1).join('/')||''),level=ref('all')
++const paused=ref(false),follow=ref(true),log=ref<HTMLDivElement>(),probe=ref<Data>(),busy=ref(false)
++const events=computed(()=>(data.value.Events||[]).filter((e:Data)=>(level.value==='all'||e.Level===level.value)&&[e.Source,e.Mapping,e.Kind,label(e.Kind)].join(' ').toLowerCase().includes(term.value.toLowerCase())))
++watch(target,()=>{probe.value=undefined;result.value=undefined})
+ const total=computed(()=>((Object.values(data.value.Usage||{}) as Data[]).reduce((s,u)=>s+u.In+u.Out,0)/1048576).toFixed(3))
+ const targets=computed<string[]>(()=>data.value.Targets||['proxies','visitors'].flatMap(k=>(props.config[k]||[]).map((e:Data)=>k+'/'+e.name)))
+ function label(s:string){
+  const labels:Record<string,string>={offline:'离线',connected:'已连接',stale:'延迟',mapping:'映射异常',quota:'超额',configuration:'配置异常',report:'上报',desired:'目标版本',applied:'已应用','mapping ready':'映射就绪','mapping removed':'映射移除','mapping unavailable':'映射不可用','apply failed':'应用失败','quota pause count':'配额暂停数',running:'运行中',disabled:'已停用',pending:'待同步','no report':'无上报','health check failed':'健康检查失败'}
++ Object.assign(labels,{all:'全部',debug:'调试',info:'信息',warn:'警告',error:'错误',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'回滚',cancelled:'已取消',diagnostic:'服务探测',ok:'正常','n/a':'不适用',pause:'暂停',resume:'恢复',restart:'重启',reload:'重载',rotate:'密钥轮换',ban:'禁止接入',unban:'解除禁止',bind:'绑定',unbind:'解绑',disconnect:'断开',cancel:'取消',retry:'重试'})
+  return t(labels[s]||s,s)
+ }
+ const url='observe?id='+props.id
+@@ -52,14 +69,28 @@ async function diagnose(){
+  const [k,...rest]=target.value.split('/')
+  try{result.value=await request(url+'&op=diagnose&kind='+k+'&name='+encodeURIComponent(rest.join('/')))}catch(e){error.value=String(e)}
+ }
+-const controller=new AbortController()
++async function check(){
++ busy.value=true
++ const entry=target.value
++ try{const response=await request<Data>('check?id='+props.id,'POST',{Name:entry.slice(8)});if(target.value===entry)probe.value=response}
++ catch(e){error.value=String(e)}finally{busy.value=false}
++}
++let controller=new AbortController()
++watch([range,from,to,paused],()=>{controller.abort();controller=new AbortController();if(!paused.value)watchEvents()})
+ async function watchEvents(){
+- while(!controller.signal.aborted){
++ const {signal}=controller
++ let cursor=''
++ while(!signal.aborted){
+  try{
+- const response=await sessionFetch('../admin/'+url+'&op=watch&after='+(data.value.Cursor??''),{signal:controller.signal},true)
++ const until=range.value||!to.value?Date.now()/1000:Date.parse(to.value)/1000
++ const since=range.value?until-range.value:Date.parse(from.value)/1000
++ const response=await sessionFetch('../admin/'+url+'&op=watch&after='+cursor+'&from='+Math.floor(since)+'&to='+Math.floor(until),{signal},true)
+  if(!response.ok)throw Error(response.statusText)
+- data.value=await response.json();error.value=''
+- }catch(e){if(!controller.signal.aborted)error.value=String(e)}
++ const result=await response.json()
++ if(signal.aborted)return
++ data.value=result;cursor=String(result.Cursor);error.value=''
++ await nextTick();if(log.value&&follow.value)log.value.scrollTop=log.value.scrollHeight
++ }catch(e){if(!signal.aborted)error.value=String(e)}
+  await new Promise(resolve=>setTimeout(resolve,error.value?4000:750))
+  }
+ }
