@@ -14,19 +14,27 @@ uci set network.lan.netmask=255.255.255.0
 uci set network.lan.gateway=10.0.2.2
 uci commit network
 EOF
+sudo cp -r work/feed/keys "$root/keys"
+if [[ $v = 24* ]];then fmt=ipk;else fmt=apk;fi
+sudo cp -r work/feed/$fmt/x86_64 "$root/packages"
+sudo cp tests/router-guest.sh "$root/etc/rc.local"
+sudo chmod 755 "$root/etc/rc.local"
 truncate -s 384M "$disk"
 sudo mkfs.ext4 -q -F -d "$root" "$disk"
 qemu-system-x86_64 -m 512 -smp 2 -cpu max -nographic -no-reboot \
  -kernel work/openwrt-$v-*kernel.bin -append 'root=/dev/sda rootwait rw console=ttyS0' \
  -drive file="$disk",format=raw,if=ide \
- -nic user,model=e1000,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:80 \
+ -nic user,model=virtio-net-pci,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:80 \
  >work/serial-$v.log 2>&1 </dev/null &
 pid=$!
 trap 'kill "$pid" || true' EXIT
 sshargs=(-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o BatchMode=yes -i "work/key-$v" root@127.0.0.1)
 guest(){ timeout 6 ssh "${sshargs[@]}" "$@"; }
-for i in {1..19};do
- if guest "ubus call system board && ls /www && ls /usr/libexec/rpcd" 2>/dev/null;then break;fi
+for i in {1..40};do
+ if grep -q FRP_GUEST_FAIL work/serial-$v.log;then tail -60 work/serial-$v.log;exit 1;fi
+ if grep -q FRP_GUEST_OK work/serial-$v.log && guest "ubus call system board && ls /www && ls /usr/libexec/rpcd" 2>/dev/null;then break;fi
  sleep 2
 done
+tail -32 work/serial-$v.log
+grep -q FRP_GUEST_OK work/serial-$v.log
 guest 'if command -v opkg;then opkg list-installed;else apk list --installed;fi' |grep -E 'rpcd|luci|uhttpd|apk|opkg' || { tail -60 work/serial-$v.log;exit 1; }

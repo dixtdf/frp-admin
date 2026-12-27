@@ -136,7 +136,9 @@ fi
                 if v: args+=['--info',k+':'+v]
             for k,v in [('post-install','postinst'),('post-upgrade','postinst'),('pre-deinstall','prerm')]:
                 args+=['--script',k+':'+str(tmp/v)]
-            run('fakeroot',apk,'mkpkg',*args,'--files',root,'--sign',keys/'apk.pem','--output',dest)
+            run('sudo','chown','-R','0:0',root)
+            run('sudo',apk,'mkpkg',*args,'--files',root,'--sign',keys/'apk.pem','--output',dest)
+            run('sudo','chown','-R',f'{os.getuid()}:{os.getgid()}',root,dest)
             return
         ver=version.replace('-r','-') if kind=='deb' else version
         control=f"""Package: {name}
@@ -190,7 +192,7 @@ for kind in ['apk','ipk']:
             for role in ['frpc','frps']:
                 headers[role]=package(folder,kind,arch,role,target)
             if kind=='apk':
-                run(apk,'mkndx','--sign',keys/'apk.pem','--output','packages.adb',*[p.name for p in folder.glob('*.apk')],cwd=folder)
+                run(apk,'mkndx','--keys-dir',out/'keys','--sign',keys/'apk.pem','--output','packages.adb',*[p.name for p in folder.glob('*.apk')],cwd=folder)
             else:
                 index=''
                 for file in sorted(folder.glob('*.ipk')):
