@@ -1,0 +1,209 @@
+diff --git a/server/admin.go b/server/admin.go
+index 53dbe5f..695a287 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -59,12 +59,13 @@ type device struct {
+ }
+ type adminHub struct {
+ 	operations
+-	mu      sync.Mutex
+-	dir     string
+-	enabled bool
+-	pending []record
+-	gate    *adminGate
+-	items   map[string]*device
++	mu          sync.Mutex
++	dir         string
++	enabled     bool
++	quarantined map[string]bool
++	pending     []record
++	gate        *adminGate
++	items       map[string]*device
+ }
+ 
+ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+@@ -86,6 +87,7 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	if err := h.gate.load(h, cfg); err != nil {
+ 		return nil, err
+ 	}
++	h.quarantined = map[string]bool{}
+ 	files, err := os.ReadDir(h.dir)
+ 	if errors.Is(err, os.ErrNotExist) {
+ 		return h, nil
+@@ -98,12 +100,11 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 			continue
+ 		}
+ 		buf, err := os.ReadFile(filepath.Join(h.dir, f.Name()))
+-		if err != nil {
+-			return nil, err
+-		}
+ 		var v record
+-		if json.Unmarshal(buf, &v) != nil || v.Info.ID+".device.json" != f.Name() || v.Fingerprint == "" {
+-			return nil, fmt.Errorf("invalid admin record %s", f.Name())
++		id := strings.TrimSuffix(f.Name(), ".device.json")
++		if err != nil || json.Unmarshal(buf, &v) != nil || v.Info.ID != id || identity(v.Info.User, v.Info.ClientID) != id || v.Fingerprint == "" {
++			h.quarantined[id] = true
++			continue
+ 		}
+ 		d := &device{disk: v}
+ 		h.items[v.Info.ID] = d
+@@ -166,6 +167,9 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 	now := time.Now().Unix()
++	if h.quarantined[id] {
++		return nil, errors.New("device record requires repair")
++	}
+ 	d := h.items[id]
+ 	if d == nil {
+ 		d = &device{disk: record{Fingerprint: fp, Info: deviceInfo{ID: id, Registered: now}}}
+diff --git a/server/admin_access.go b/server/admin_access.go
+index f8edfa6..5305a20 100644
+--- a/server/admin_access.go
++++ b/server/admin_access.go
+@@ -171,7 +171,7 @@ func (g *adminGate) access(w http.ResponseWriter, r *http.Request) {
+ 				tokens[k] = map[string]any{"Role": v.Role, "Until": v.Until}
+ 			}
+ 		}
+-		reply(w, 200, map[string]any{"Users": users, "Tokens": tokens, "OTP": g.accounts.OTP[a.User] != ""})
++		reply(w, 200, map[string]any{"Quarantined": len(g.hub.quarantined), "Users": users, "Tokens": tokens, "OTP": g.accounts.OTP[a.User] != ""})
+ 		return
+ 	}
+ 	var q struct {
+diff --git a/server/admin_identity_test.go b/server/admin_identity_test.go
+new file mode 100644
+index 0000000..f230c4e
+--- /dev/null
++++ b/server/admin_identity_test.go
+@@ -0,0 +1,119 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++	"time"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	jose "github.com/go-jose/go-jose/v4"
++	"golang.org/x/oauth2"
++)
++
++func TestAdminOIDC(t *testing.T) {
++	key, e := rsa.GenerateKey(rand.Reader, 2048)
++	if e != nil {
++		t.Fatal(e)
++	}
++	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
++	if e != nil {
++		t.Fatal(e)
++	}
++	var issuer, nonce, challenge string
++	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/.well-known/openid-configuration":
++			reply(w, 200, map[string]string{"issuer": issuer, "authorization_endpoint": issuer + "/auth", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys"})
++		case "/keys":
++			reply(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, Use: "sig", Algorithm: "RS256"}}})
++		case "/token":
++			digest := sha256.Sum256([]byte(r.FormValue("code_verifier")))
++			if r.FormValue("code") != "fixture" || base64.RawURLEncoding.EncodeToString(digest[:]) != challenge {
++				fail(w, 400, "bad PKCE")
++				return
++			}
++			claims, _ := json.Marshal(map[string]any{"iss": issuer, "sub": "alice", "aud": "console", "iat": time.Now().Unix(), "exp": time.Now().Unix() + 300, "nonce": nonce})
++			signed, err := signer.Sign(claims)
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			raw, _ := signed.CompactSerialize()
++			reply(w, 200, map[string]string{"id_token": raw, "access_token": "example", "token_type": "Bearer"})
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	defer idp.Close()
++	issuer = idp.URL
++	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, idp.Client())
++	g := newAdminGate(v1.WebServerConfig{User: "admin"})
++	g.idp = idProvider{issuer, "console", "secret", "https://console.test/admin/callback"}
++	g.accounts.Users = map[string]account{"local": {Role: "viewer", Subject: "alice"}}
++	w := httptest.NewRecorder()
++	g.signOn(w, httptest.NewRequestWithContext(ctx, "GET", "https://console.test/admin/oidc", nil))
++	if w.Code != 302 {
++		t.Fatal(w.Body.String())
++	}
++	u, _ := url.Parse(w.Header().Get("Location"))
++	nonce = u.Query().Get("nonce")
++	challenge = u.Query().Get("code_challenge")
++	if nonce == "" || challenge == "" {
++		t.Fatal("missing nonce or PKCE")
++	}
++	callback := httptest.NewRequestWithContext(ctx, "GET", g.idp.callback+"?code=fixture&state="+u.Query().Get("state"), nil)
++	callback.AddCookie(w.Result().Cookies()[0])
++	w = httptest.NewRecorder()
++	g.signOn(w, callback)
++	if w.Code != 303 || len(g.sessions) != 1 {
++		t.Fatal(w.Body.String())
++	}
++	for _, session := range g.sessions {
++		if session.Role != "viewer" || session.User != "local" {
++			t.Fatal("incorrect identity")
++		}
++	}
++	w = httptest.NewRecorder()
++	g.signOn(w, callback)
++	if w.Code != 403 {
++		t.Fatal("replayed callback")
++	}
++}
++
++func TestAdminRecoveryNotification(t *testing.T) {
++	received := make(chan []incident, 1)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var payload []incident
++		if json.NewDecoder(r.Body).Decode(&payload) != nil {
++			t.Error("invalid payload")
++		}
++		received <- payload
++		w.WriteHeader(204)
++	}))
++	defer server.Close()
++	h := &adminHub{dir: t.TempDir()}
++	if err := h.openOperations(&v1.ServerConfig{AdminWebhook: server.URL}); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	go h.notify(ctx)
++	h.notifications <- []incident{{Kind: "offline", Count: 1}, {Kind: "offline", Resolved: time.Now().Unix(), Count: 3}}
++	select {
++	case events := <-received:
++		if len(events) != 2 || events[1].Resolved == 0 {
++			t.Fatal(events)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("webhook timed out")
++	}
++}
+diff --git a/web/frps/src/views/AccessDesk.vue b/web/frps/src/views/AccessDesk.vue
+index 8277faa..a456b30 100644
+--- a/web/frps/src/views/AccessDesk.vue
++++ b/web/frps/src/views/AccessDesk.vue
+@@ -1,6 +1,7 @@
+ <template>
+  <div class="desk">
+   <p role="status">{{message}}</p>
++  <p v-if="directory.Quarantined" class="warning">{{t('隔离的异常设备记录','Quarantined device records')}} · {{directory.Quarantined}}</p>
+   <h3>{{identity.user}} · {{identity.role}}</h3>
+   <button v-if="!directory.OTP&&!secret" @click="run(enroll)">{{t('设置动态口令','Set up TOTP')}}</button>
+   <form v-else @submit.prevent="run(otp)">

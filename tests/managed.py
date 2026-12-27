@@ -380,10 +380,19 @@ transport.wireProtocol = "{wire}"
     wait(lambda: read(b)["Applied"] == 2 and not read(b)["States"])
     call("/admin/session", method="DELETE")
     call(a, status=401)
+    staged = dict(MaxPortsPerClient=100, UserConnTimeout=12, VhostHTTPTimeout=65)
+    url = "/admin/policy?op=server"
+    call("/admin/session", login)
+    call(url, staged)
+    assert call(url)["Active"] != staged
+    Path("frp-admin-data", "b"*64+".device.json").write_text("corrupt")
     stop(server)
     start("frps", "s.toml")
     wait(lambda: call("/admin/session", login))
     wait(lambda: read()["Applied"] == 5 and echo(18084))
+    assert call(url)["Active"] == staged
+    assert call("/admin/access")["Quarantined"] == 1
+    print("OK: staged limits after restart, damaged record isolation")
     print("OK: sessions, v1/v2, isolated forwarding, revisions, rollback, offline edits, restart")
     browser_check()
     operations(a, b)
@@ -391,11 +400,12 @@ transport.wireProtocol = "{wire}"
         port = {"kcp": 17001, "quic": 17002, "wss": 17006}.get(proto, 17000)
         conf = f"c{i}.toml"
         Path(conf).write_text(Path("c0.toml").read_text().replace("node0", f"node{i}").replace(
-            "17000", str(port)) + f'transport.protocol = "{proto}"\n')
+            "17000", str(port)) + f'transport.protocol = "{proto}"\nadminLowPower = {str(i == 2).lower()}\n')
         clients[i] = start("frpc", conf)
     wait(lambda: len(call("/admin/devices")) == 6)
     for i, row in enumerate(call("/admin/devices")[2:], start=2):
         path = "/admin/devices?id=" + row["ID"]
+        assert read(path)["Stats"]["LowPower"] == (i == 2)
         put(path, 0, 18100+i)
         wait(lambda: echo(18100+i))
         print("OK: managed forwarding over", read(path)["Stats"]["Transport"])
