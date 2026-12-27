@@ -1,6 +1,11 @@
 name: Router packages
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -14,14 +19,58 @@ jobs:
       - run: bash packaging/openwrt/tools.sh
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-user fakeroot
       - uses: ./.github/actions/prepare
+        if: inputs.tag == ''
+      - uses: actions/download-artifact@v7
+        if: inputs.tag != ''
+        with:
+          pattern: bin-*
+          path: work/bin
+          merge-multiple: true
+      - run: python3 -m pip install --quiet playwright==1.56.0
       - name: Smoke test native packages
+        if: inputs.tag == ''
         run: |
-          python3 -m pip install --quiet playwright==1.56.0
           mkdir -p work/bin
           for p in frpc frps; do (cd upstream;CGO_ENABLED=0 go build -tags noweb -o ../work/bin/${p}_linux_amd64 ./cmd/$p); done
           SMOKE=1 python3 packaging/openwrt/build.py work/bin v0.72.1-admin.4
+      - name: Build signed feeds from release binaries
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          chmod +x work/bin/frp*
+          for pair in arm:arm arm_hf:arm arm64:aarch64 mips:mips mipsle:mipsel mips64:mips64 mips64le:mips64el 386:i386 riscv64:riscv64 loong64:loongarch64; do
+            for role in frpc frps; do
+              qemu-${pair#*:} work/bin/${role}_linux_${pair%:*} -v
+            done
+          done
+          python3 packaging/openwrt/build.py work/bin "$TAG"
+      - name: Install both Debian services
+        run: |
+          sudo dpkg -i work/feed/deb/*_amd64.deb
+          frpc-admin -v
+          frps-admin -v
+          sudo dpkg -r frpc-admin frps-admin
       - run: bash tests/router-vm.sh 24.10.0
       - run: bash tests/router-vm.sh 25.12.0
+      - if: inputs.tag != ''
+        run: |
+          mkdir router-assets
+          cp work/feed/deb/*.deb router-assets/
+          for dir in work/feed/ipk/*; do
+            arch=${dir##*/}
+            [[ $arch != common ]] || continue
+            tar -cf "router-assets/openwrt-$arch.tar" -C work/feed keys version "ipk/$arch" "apk/$arch"
+          done
+          cd router-assets
+          sha256sum *.tar *.deb > router-sha256.txt
+      - uses: actions/upload-artifact@v6
+        if: inputs.tag != ''
+        with:
+          name: router-assets
+          path: router-assets/
+          compression-level: 0
+          retention-days: 2
       - uses: actions/upload-artifact@v6
         if: always()
         with:

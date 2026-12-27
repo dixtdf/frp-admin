@@ -76,6 +76,7 @@ jobs:
       matrix:
         include:
           - { name: linux, archs: 'linux:amd64 linux:arm64' }
+          - { name: router386, archs: 'linux:386' }
           - { name: arm, archs: 'linux:arm:7 linux:arm:5' }
           - { name: windows, archs: 'windows:amd64 windows:arm64' }
           - { name: apple, archs: 'darwin:amd64 darwin:arm64' }
@@ -100,7 +101,7 @@ jobs:
         run: |
           test -s web/frps/dist/index.html
           test -s web/frpc/dist/index.html
-          make -f Makefile.cross-compiles os-archs="${{ matrix.archs }}"
+          GO386=softfloat make -f Makefile.cross-compiles os-archs="${{ matrix.archs }}"
       - uses: actions/upload-artifact@v6
         with:
           name: bin-${{ matrix.name }}
@@ -109,8 +110,14 @@ jobs:
           compression-level: 1
           retention-days: 1
 
-  publish:
+  routers:
     needs: [resolve, cross]
+    uses: ./.github/workflows/openwrt.yml
+    with:
+      tag: ${{ needs.resolve.outputs.publish_tag }}
+
+  publish:
+    needs: [resolve, cross, routers]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -130,6 +137,10 @@ jobs:
           pattern: bin-*
           path: upstream/release
           merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: router-assets
+          path: router-assets
       - name: Verify binaries and official archive inventory
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,6 +149,7 @@ jobs:
           gh api "repos/fatedier/frp/releases/tags/$TAG" > "$RUNNER_TEMP/official.json"
           cd upstream
           chmod +x release/frp*
+          mv release/frp{c,s}_linux_386 "$RUNNER_TEMP/"
           mkdir images
           for p in frpc frps; do
             test "$(release/${p}_linux_amd64 --version)" = "${TAG#v}"
@@ -183,7 +195,8 @@ jobs:
           set -euo pipefail
           printf '基于 [fatedier/frp %s](https://github.com/fatedier/frp/commit/%s) 的独立增强版。\n\n补丁版本 [%s](https://github.com/%s/commit/%s) · [部署和兼容说明](https://github.com/%s/blob/%s/README.md)\n\n镜像 ghcr.io/%s/frpc:%s 和 ghcr.io/%s/frps:%s。\n' \
             "$TAG" "$SHA" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" > "$RUNNER_TEMP/notes.md"
-          gh release create "$PUBLISH_TAG" --latest --target "$GITHUB_SHA" --title "frp-admin $PUBLISH_TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/*
+          echo 'OpenWrt signed feeds and Debian packages: https://github.com/dixtdf/frp-admin/blob/main/docs/openwrt.md' >> "$RUNNER_TEMP/notes.md"
+          gh release create "$PUBLISH_TAG" --latest --target "$GITHUB_SHA" --title "frp-admin $PUBLISH_TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/* router-assets/*
           for p in frpc frps; do
             image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$p
             docker buildx imagetools create --tag "$image:latest" "$image:$PUBLISH_TAG"

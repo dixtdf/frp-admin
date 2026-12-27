@@ -32,7 +32,7 @@ jobs:
             version=$TAG
             if [[ $kind = original ]]; then repo=fatedier/frp; version=$base; fi
             curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$version" -o "$kind.json"
-            jq -r '.assets[].name' "$kind.json" | sort > "$kind.assets"
+            jq -r '.assets[].name' "$kind.json" | grep '^frp_' | sort > "$kind.assets"
             (
               cd "$kind"
               while read -r name; do
