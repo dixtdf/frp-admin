@@ -1,0 +1,207 @@
+diff --git a/client/admin.go b/client/admin.go
+index 108ec99..e30b401 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -206,9 +206,15 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 		now := time.Now()
+ 		states := []admin.Status{}
+ 		for _, p := range ctl.pm.GetAllProxyStatus() {
+-			reason := p.Err
+-			if len(reason) > 200 {
++			reason := ""
++			if p.Err != "" {
+ 				reason = "proxy failed"
++				for _, hint := range []string{"port already used", "port not allowed", "port unavailable", "already exists", "reserved resource or quota reached", "connection refused", "timeout", "health check"} {
++					if strings.Contains(strings.ToLower(p.Err), hint) {
++						reason = hint
++						break
++					}
++				}
+ 			}
+ 			states = append(states, admin.Status{Name: p.Name, Type: p.Type, Phase: p.Phase, Error: reason, Remote: p.RemoteAddr})
+ 		}
+diff --git a/server/admin_access.go b/server/admin_access.go
+index 5305a20..94dcdf9 100644
+--- a/server/admin_access.go
++++ b/server/admin_access.go
+@@ -40,7 +40,7 @@ func (a Principal) allowed(r *http.Request) bool {
+ 	}
+ 	p := r.URL.Path
+ 	if strings.HasPrefix(p, "/api/") {
+-		return r.Method == "GET"
++		return a.Role == "operator" && r.Method == "GET"
+ 	}
+ 	switch p {
+ 	case "/admin/devices":
+@@ -159,6 +159,14 @@ var accountName = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
+ 
+ func (g *adminGate) access(w http.ResponseWriter, r *http.Request) {
+ 	a := actor(r)
++	var q struct {
++		Name, Role, Password, Subject, Secret, Code string
++		Days                                        int
++	}
++	if r.Method != "GET" && !parseBody(w, r, &q, 4096) {
++		return
++	}
++
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
+ 	if r.Method == "GET" {
+@@ -174,13 +182,6 @@ func (g *adminGate) access(w http.ResponseWriter, r *http.Request) {
+ 		reply(w, 200, map[string]any{"Quarantined": len(g.hub.quarantined), "Users": users, "Tokens": tokens, "OTP": g.accounts.OTP[a.User] != ""})
+ 		return
+ 	}
+-	var q struct {
+-		Name, Role, Password, Subject, Secret, Code string
+-		Days                                        int
+-	}
+-	if !parseBody(w, r, &q, 4096) {
+-		return
+-	}
+ 	op := r.URL.Query().Get("op")
+ 	if op != "otp" && (a.Role != "admin" || !accountName.MatchString(q.Name) || q.Name == g.cfg.User) {
+ 		fail(w, 403, "not permitted")
+diff --git a/server/admin_auth.go b/server/admin_auth.go
+index 5c076b5..103a716 100644
+--- a/server/admin_auth.go
++++ b/server/admin_auth.go
+@@ -204,6 +204,11 @@ func (g *adminGate) issue(w http.ResponseWriter, r *http.Request, a Principal, r
+ 	now := time.Now()
+ 	cookie := &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: r.TLS != nil || r.URL.Path == "/admin/callback", SameSite: http.SameSiteStrictMode}
+ 	delete(g.sessions, sessionID(r))
++	for id, s := range g.sessions {
++		if now.After(s.Expiry) || now.After(s.Idle) {
++			delete(g.sessions, id)
++		}
++	}
+ 	if len(g.sessions) >= 1024 {
+ 		fail(w, 429, "too many sessions")
+ 		return
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index b14374d..b89cea7 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -23,6 +23,7 @@ type adminEvent struct {
+ 	Value int
+ }
+ type observation struct {
++	Targets []string
+ 	Alerts  []incident
+ 	Usage   map[string]usage
+ 	Paused  map[string]bool
+@@ -176,6 +177,14 @@ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	out := observation{Cursor: d.live.Cursor, Alerts: []incident{}}
+ 	if watch {
++		for kind, list := range map[string][]json.RawMessage{"proxies": d.disk.Config.Proxies, "visitors": d.disk.Config.Visitors} {
++			for _, raw := range list {
++				var v claim
++				if json.Unmarshal(raw, &v) == nil {
++					out.Targets = append(out.Targets, kind+"/"+v.Name)
++				}
++			}
++		}
+ 		out.Usage = map[string]usage{}
+ 		for name, u := range h.Usage[d.disk.Info.ID] {
+ 			out.Usage[name] = u
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index 1566080..05c8a2b 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -56,7 +56,7 @@
+         <nav class="sidebar-nav">
+           <router-link to="/manage" class="sidebar-link" :class="{ active: route.path === '/manage' }" @click="closeSidebar">{{t('设备管理','Devices')}}</router-link>
+           <router-link
+-            to="/"
++            v-if="identity.role!=='viewer'" to="/"
+             class="sidebar-link"
+             :class="{ active: route.path === '/' }"
+             @click="closeSidebar"
+@@ -64,7 +64,7 @@
+             {{t('服务概览','Overview')}}
+           </router-link>
+           <router-link
+-            to="/clients"
++            v-if="identity.role!=='viewer'" to="/clients"
+             class="sidebar-link"
+             :class="{ active: route.path.startsWith('/clients') }"
+             @click="closeSidebar"
+@@ -72,7 +72,7 @@
+             {{t('全部客户端','Clients')}}
+           </router-link>
+           <router-link
+-            to="/proxies"
++            v-if="identity.role!=='viewer'" to="/proxies"
+             class="sidebar-link"
+             :class="{
+               active:
+@@ -87,7 +87,8 @@
+       </aside>
+ 
+       <main id="content">
+-        <router-view></router-view>
++        <Manage v-if="identity.role==='viewer'&&route.path!=='/manage'"/>
++        <router-view v-else></router-view>
+       </main>
+     </div>
+   </div>
+@@ -95,7 +96,8 @@
+ 
+ <script setup lang="ts">
+ import { ref, watch } from 'vue'
+-import { logout,t,language } from './api/admin'
++import { logout,t,language,identity } from './api/admin'
++import Manage from './views/Manage.vue'
+ import { useRoute } from 'vue-router'
+ import { useDark } from '@vueuse/core'
+ import { Moon, Sunny } from '@element-plus/icons-vue'
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index d45092d..b123bbb 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -95,7 +95,8 @@ async function current(id:string){const [d]=await request<Data[]>('devices?id='+
+ function diff(a:any,b:any,path=''):string[]{
+  if(a===b)return []
+  if(/password|secret|token|key|headers|metadata/i.test(path))return JSON.stringify(a)===JSON.stringify(b)?[]:[path+' •••']
+- if(a&&b&&typeof a==='object'&&typeof b==='object'){
++ if((a==null||typeof a==='object')&&(b==null||typeof b==='object')&&(a||b)){
++ a=a||{};b=b||{}
+  return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>diff(a[k],b[k],path+'/'+k))
+  }
+  if(typeof a==='object'||typeof b==='object')return [path+' '+(a==null?'+':b==null?'−':'~')]
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index a88aabe..a42d7f7 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -15,7 +15,7 @@
+  <div v-else-if="!list.length&&!loading" class="panel empty">
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
+       <p>{{t('为 frpc 设置唯一 clientID，并通过 trustedCaFile 或 useSystemCa 验证 frps 证书。','Set a unique clientID and verify the frps certificate with trustedCaFile or useSystemCa.')}}</p>
+-      <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
++      <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link v-if="canEdit" to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
+     </div>
+     <PolicyDesk v-if="tab==='policy'&&!list.length" id="" :config="config" class="panel"/>
+     <div v-if="list.length&&tab!=='access'" class="grid">
+@@ -44,7 +44,7 @@
+             <el-tag :type="device.Online?'success':'info'">{{device.Online?t('在线','Online'):t('离线','Offline')}}</el-tag>
+             <el-tag :type="device.Error||device.Revision!==device.Applied?'warning':'success'">{{sync}}</el-tag>
+             <el-tag v-if="stale" type="warning">{{t('上报延迟','Report delayed')}}</el-tag>
+-            <router-link :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
++            <router-link v-if="canEdit" :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
+           </div>
+           <p>{{device.User||t('默认用户','Default user')}} / {{device.ClientID}}{{t(' · 来源 ',' · From ')}}{{device.IP}} · {{device.OS}} / {{device.Arch}} · frp {{device.Version}} · {{device.Wire}}</p>
+           <div class="metrics">
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+index e1630d6..82f81cf 100644
+--- a/web/frps/src/views/MonitorDesk.vue
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -42,7 +42,7 @@ type Data=Record<string,any>
+ const props=defineProps<{id:string,config:Data}>()
+ const data=ref<Data>({}),target=ref(''),result=ref<Data>(),error=ref('')
+ const total=computed(()=>((Object.values(data.value.Usage||{}) as Data[]).reduce((s,u)=>s+u.In+u.Out,0)/1048576).toFixed(3))
+-const targets=computed(()=>['proxies','visitors'].flatMap(k=>(props.config[k]||[]).map((e:Data)=>k+'/'+e.name)))
++const targets=computed<string[]>(()=>data.value.Targets||['proxies','visitors'].flatMap(k=>(props.config[k]||[]).map((e:Data)=>k+'/'+e.name)))
+ function label(s:string){
+  const labels:Record<string,string>={offline:'离线',connected:'已连接',stale:'延迟',mapping:'映射异常',quota:'超额',configuration:'配置异常',report:'上报',desired:'目标版本',applied:'已应用','mapping ready':'映射就绪','mapping removed':'映射移除','mapping unavailable':'映射不可用','apply failed':'应用失败','quota pause count':'配额暂停数',running:'运行中',disabled:'已停用',pending:'待同步','no report':'无上报','health check failed':'健康检查失败'}
+  return t(labels[s]||s,s)

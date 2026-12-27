@@ -268,10 +268,17 @@ def operations(a, b):
     assert "Config" not in bearer(a+"&config=1",200)[0]
     bearer("/admin/tools?op=backup",403)
     bearer("/admin/audit",403)
+    bearer("/api/v2/proxies",403)
     call("/admin/access?op=revoke",dict(Name="monitor"))
     bearer(a,401)
     audit=json.dumps(call("/admin/audit"))
     assert "observer" not in audit and "fixture-only-secret" not in audit and token not in audit and "revoke" in audit
+    call("/admin/session",method="DELETE")
+    user=call("/admin/session",dict(User="observer",Password="fixture-only-secret"))
+    assert user["role"]=="viewer"
+    assert "Config" not in call(a+"&config=1")[0]
+    call(a,dict(Revision=0,Config={}),method="PUT",status=403)
+    call("/admin/session",dict(User="demo",Password="integration-only"))
     print("OK: account creation, token issuance, role boundaries, revocation, redacted audit")
 
 
