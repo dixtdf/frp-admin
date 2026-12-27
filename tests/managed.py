@@ -712,6 +712,9 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)
+    assert call("/admin/release?op=info")["role"]=="frps"
+    assert call("/admin/release?op=info&id="+device["ID"])["role"]=="frpc"
+    call("/admin/release?tag=untrusted",status=422)
     assert initial["writable"] and initial["build"]
     for fmt in ("json","yaml","toml"):
         converted=call(endpoint,dict(Action="convert",Format=initial["format"],Text=initial["text"],Output=fmt,Digest=initial["digest"]))

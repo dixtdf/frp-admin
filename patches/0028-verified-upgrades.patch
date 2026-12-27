@@ -1,0 +1,379 @@
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index 323ffa4..98f080f 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -12,7 +12,10 @@ func platformInfo(mode string) *admin.Platform {
+ 	if mode == "" {
+ 		mode = "merge"
+ 	}
+-	p := &admin.Platform{Mode: mode, Protocol: 2, Build: admin.BuildRevision, Capabilities: []string{"tasks", "rotate", "diagnose", "reload", "restart", "pause"}}
++	platform := admin.LocalPlatform("frpc")
++	p := &platform
++	p.Mode = mode
++	p.Capabilities = []string{"tasks", "rotate", "diagnose", "reload", "restart", "pause"}
+ 	if mode == "full" {
+ 		p.Capabilities = append(p.Capabilities, "file", "identity", "drift", "trial")
+ 	}
+diff --git a/pkg/admin/platform.go b/pkg/admin/platform.go
+new file mode 100644
+index 0000000..4f96a8e
+--- /dev/null
++++ b/pkg/admin/platform.go
+@@ -0,0 +1,56 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++	"os"
++	"runtime"
++	"runtime/debug"
++	"strings"
++)
++
++func LocalPlatform(role string) Platform {
++	p := Platform{Protocol: 2, Build: BuildRevision}
++	read := func(path string) string { b, _ := os.ReadFile(path); return strings.TrimSpace(string(b)) }
++	if b, ok := debug.ReadBuildInfo(); ok {
++		for _, s := range b.Settings {
++			if s.Key == "GOARM" && strings.HasPrefix(s.Value, "7") {
++				p.Architecture = "arm_hf"
++			}
++		}
++	}
++	p.Package = read("/usr/share/frp-admin/" + role + ".version")
++	if release := read("/etc/openwrt_release"); release != "" {
++		for line := range strings.SplitSeq(release, "\n") {
++			k, v, _ := strings.Cut(line, "=")
++			if k == "DISTRIB_ARCH" {
++				p.Architecture = strings.Trim(v, "'\"")
++			}
++		}
++		p.Manager = "opkg"
++		if _, e := os.Stat("/usr/bin/apk"); e == nil {
++			p.Manager = "apk"
++		}
++	} else if p.Package != "" && runtime.GOOS == "linux" {
++		p.Manager = "dpkg"
++		arch := runtime.GOARCH
++		if arch == "arm" {
++			if p.Architecture == "arm_hf" {
++				arch = "armhf"
++			} else {
++				arch = "armel"
++			}
++		}
++		switch arch {
++		case "386":
++			arch = "i386"
++		case "mipsle":
++			arch = "mipsel"
++		case "mips64le":
++			arch = "mips64el"
++		}
++		p.Architecture = arch
++	} else if _, e := os.Stat("/.dockerenv"); e == nil {
++		p.Manager = "docker"
++	}
++	return p
++}
+diff --git a/server/admin_release.go b/server/admin_release.go
+new file mode 100644
+index 0000000..1681efc
+--- /dev/null
++++ b/server/admin_release.go
+@@ -0,0 +1,175 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"regexp"
++	"runtime"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	"github.com/fatedier/frp/pkg/util/version"
++)
++
++const releaseRepo = "dixtdf/frp-admin"
++
++var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-admin\.[1-9][0-9]*)?$`)
++var releaseDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
++var archName = regexp.MustCompile(`^[a-z0-9_-]{1,60}$`)
++
++func releaseName(tag, role, system, arch, manager, target string) string {
++	if !releaseTag.MatchString(tag) || !archName.MatchString(arch) || !archName.MatchString(system) || role != "frpc" && role != "frps" {
++		return ""
++	}
++	base, rev, _ := strings.Cut(strings.TrimPrefix(tag, "v"), "-admin.")
++	if rev == "" {
++		rev = "1"
++	}
++	switch manager {
++	case "opkg", "apk":
++		if !archName.MatchString(target) {
++			return ""
++		}
++		return "openwrt-" + target + ".tar"
++	case "dpkg":
++		if !archName.MatchString(target) {
++			return ""
++		}
++		return role + "-admin_" + base + "-" + rev + "_" + target + ".deb"
++	case "docker":
++		return ""
++	}
++	if arch == "arm" && target == "arm_hf" {
++		arch = target
++	}
++	ext := ".tar.gz"
++	if system == "windows" {
++		ext = ".zip"
++	}
++	return "frp_" + base + "_" + system + "_" + arch + ext
++}
++func (h *adminHub) release(w http.ResponseWriter, r *http.Request) {
++	if actor(r).Role != "admin" {
++		fail(w, 403, "administrator required")
++		return
++	}
++	id := r.URL.Query().Get("id")
++	p := admin.LocalPlatform("frps")
++	system, arch, role, upstream := runtime.GOOS, runtime.GOARCH, "frps", version.Full()
++	if id != "" {
++		h.mu.Lock()
++		d := h.items[id]
++		if d == nil || d.disk.Info.Platform == nil {
++			h.mu.Unlock()
++			fail(w, 404, "unknown device")
++			return
++		}
++		i := d.disk.Info
++		system, arch, role, upstream = i.OS, i.Arch, "frpc", i.Version
++		p = *i.Platform
++		h.mu.Unlock()
++	}
++	info := map[string]any{"platform": p, "os": system, "arch": arch, "role": role, "upstream": upstream}
++	if r.URL.Query().Get("op") == "info" {
++		reply(w, 200, info)
++		return
++	}
++	tag := r.URL.Query().Get("tag")
++	endpoint := "latest"
++	if tag != "" {
++		if !releaseTag.MatchString(tag) {
++			fail(w, 422, "invalid release tag")
++			return
++		}
++		endpoint = "tags/" + tag
++	}
++	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
++	defer cancel()
++	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
++		host := req.URL.Host
++		if len(via) > 4 || req.URL.Scheme != "https" || host != "release-assets.githubusercontent.com" && host != "objects.githubusercontent.com" {
++			return http.ErrUseLastResponse
++		}
++		return nil
++	}}
++	get := func(url string) (*http.Response, error) {
++		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
++		if err != nil {
++			return nil, err
++		}
++		return client.Do(req)
++	}
++	resp, err := get("https://api.github.com/repos/" + releaseRepo + "/releases/" + endpoint)
++	if err != nil {
++		fail(w, 502, "release metadata unavailable")
++		return
++	}
++	defer resp.Body.Close()
++	var manifest struct {
++		Tag               string `json:"tag_name"`
++		Draft, Prerelease bool
++		Assets            []struct {
++			Name, Digest string
++			Size         int64
++		}
++	}
++	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&manifest) != nil || manifest.Draft || manifest.Prerelease || !releaseTag.MatchString(manifest.Tag) || tag != "" && tag != manifest.Tag {
++		fail(w, 502, "unverified release metadata")
++		return
++	}
++	tag = manifest.Tag
++	name := releaseName(tag, role, system, arch, p.Manager, p.Architecture)
++	info["tag"] = tag
++	info["release"] = "https://github.com/" + releaseRepo + "/releases/tag/" + tag
++	if p.Manager == "docker" {
++		info["image"] = "ghcr.io/dixtdf/" + role + ":" + tag
++	}
++	for _, a := range manifest.Assets {
++		if a.Name != name || !releaseDigest.MatchString(a.Digest) || a.Size <= 0 || a.Size > 128<<20 {
++			continue
++		}
++		info["asset"], info["digest"], info["size"] = name, a.Digest, a.Size
++		if r.URL.Query().Get("op") != "download" {
++			break
++		}
++		if tag != r.URL.Query().Get("tag") || a.Digest != r.URL.Query().Get("digest") {
++			fail(w, 409, "release changed")
++			return
++		}
++		asset, e := get("https://github.com/" + releaseRepo + "/releases/download/" + tag + "/" + name)
++		if e != nil {
++			fail(w, 502, "download unavailable")
++			return
++		}
++		defer asset.Body.Close()
++		f, e := os.CreateTemp("", ".frp-release-*")
++		if e != nil {
++			fail(w, 507, "temporary storage unavailable")
++			return
++		}
++		defer os.Remove(f.Name())
++		defer f.Close()
++		sum := sha256.New()
++		n, e := io.Copy(io.MultiWriter(sum, f), io.LimitReader(asset.Body, a.Size+1))
++		if asset.StatusCode != 200 || e != nil || n != a.Size || fmt.Sprintf("sha256:%x", sum.Sum(nil)) != a.Digest {
++			fail(w, 502, "release digest mismatch")
++			return
++		}
++		w.Header().Set("Content-Disposition", "attachment; filename="+name)
++		w.Header().Set("Content-Type", "application/octet-stream")
++		http.ServeContent(w, r, name, time.Time{}, f)
++		return
++	}
++	if r.URL.Query().Get("op") == "download" {
++		fail(w, 404, "no matching release asset")
++		return
++	}
++	reply(w, 200, info)
++}
+diff --git a/server/admin_release_test.go b/server/admin_release_test.go
+new file mode 100644
+index 0000000..3ff8d63
+--- /dev/null
++++ b/server/admin_release_test.go
+@@ -0,0 +1,20 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import "testing"
++
++func TestReleaseNames(t *testing.T) {
++	for _, c := range [][5]string{
++		{"linux", "amd64", "opkg", "x86_64", "openwrt-x86_64.tar"},
++		{"linux", "arm64", "apk", "aarch64_generic", "openwrt-aarch64_generic.tar"},
++		{"linux", "arm64", "dpkg", "arm64", "frpc-admin_0.72.1-5_arm64.deb"},
++		{"linux", "arm", "", "arm_hf", "frp_0.72.1_linux_arm_hf.tar.gz"},
++		{"windows", "amd64", "", "", "frp_0.72.1_windows_amd64.zip"},
++		{"linux", "amd64", "apk", "../../x", ""},
++		{"linux", "amd64", "docker", "", ""},
++	} {
++		if n := releaseName("v0.72.1-admin.5", "frpc", c[0], c[1], c[2], c[3]); n != c[4] {
++			t.Fatal(n, c)
++		}
++	}
++}
+diff --git a/server/api_router.go b/server/api_router.go
+index 5bf145e..1da30ef 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -43,6 +43,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	if svr.admin != nil {
+ 		subRouter.HandleFunc("/admin/server", svr.serverFile).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/fleet", svr.admin.fleet).Methods("GET", "POST")
++		subRouter.HandleFunc("/admin/release", svr.admin.release).Methods("GET")
+ 		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
+ 		subRouter.HandleFunc("/admin/check", svr.admin.check).Methods("POST")
+diff --git a/web/frps/src/views/ReleasePanel.vue b/web/frps/src/views/ReleasePanel.vue
+new file mode 100644
+index 0000000..a1c8c53
+--- /dev/null
++++ b/web/frps/src/views/ReleasePanel.vue
+@@ -0,0 +1,36 @@
++<template>
++ <details>
++  <summary>{{t('版本与升级','Versions and upgrades')}}</summary>
++  <div v-if="info">
++   <p>{{info.role}} {{info.upstream}} · {{info.os}} / {{info.arch}} · {{info.platform.Manager}} {{info.platform.Architecture}} · {{info.platform.Build}}</p>
++   <p v-if="info.platform.Protocol!==2" class="warning">{{t('旧版客户端的任务、迁移或诊断可能不可用。','Upgrade this older client to use tasks, migration and diagnostics.')}}</p>
++   <div class="bar"><input v-model.trim="tag" :placeholder="t('留空检查最新稳定版','Latest stable if empty')"><button :disabled="busy" @click="load(false)">{{t('检查发行版','Check release')}}</button></div>
++   <template v-if="info.tag">
++    <a :href="info.release" target="_blank" rel="noopener">{{info.tag}}</a>
++    <p v-if="info.image">{{t('使用宿主机更新镜像并保留上个版本回退','Update from the host and keep the previous image for recovery')}} · <code>{{info.image}}</code></p>
++    <div v-else-if="info.asset">
++     <p>{{info.asset}} · {{Math.ceil(info.size/1048576)}} MiB</p>
++     <code>{{info.digest}}</code>
++     <div class="bar"><a :href="file">{{t('校验并下载安装包','Verify and download')}}</a></div>
++    </div>
++    <p v-else>{{t('未找到兼容包，请核对平台与 ABI。','No compatible asset. Check the platform and ABI.')}}</p>
++    <p>{{t('升级前备份配置、设备密钥、证书与当前版本。通过宿主机或系统包管理器安装，注册失败时恢复旧包和备份。','Back up settings, keys, certificates and the current version. Install through the host or package manager. Restore the prior package and backup if enrollment fails.')}}</p>
++   </template>
++  </div>
++  <p v-if="error" role="alert">{{error}}</p>
++ </details>
++</template>
++<script setup lang="ts">
++import {ref,computed,onMounted} from 'vue'
++import {t,request} from '../api/admin'
++const props=defineProps<{id?:string}>()
++const info=ref<Record<string,any>>(),tag=ref(''),busy=ref(false),error=ref('')
++const path='release?id='+(props.id||'')
++const file=computed(()=>'../admin/'+path+'&op=download&tag='+encodeURIComponent(info.value?.tag)+'&digest='+encodeURIComponent(info.value?.digest))
++async function load(local:boolean){
++ busy.value=true;error.value=''
++ try{info.value=await request(path+(local?'&op=info':'&tag='+encodeURIComponent(tag.value)))}
++ catch(e){error.value=String(e)}finally{busy.value=false}
++}
++onMounted(()=>load(true))
++</script>
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index 0b3f40b..d0f3836 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -5,6 +5,7 @@
+   <button v-if="!doc" :disabled="busy" @click="run(load)">{{t('重新连接','Reconnect')}}</button>
+   <template v-if="doc">
+    <p>{{doc.build}} · {{t('管理协议','Management protocol')}} {{doc.protocol}}</p>
++   <ReleasePanel/>
+    <p v-if="!doc.writable" role="alert">{{t('配置目录只读。Docker 请挂载可写目录，避免单个文件挂载。','Configuration directory is read-only. Mount a writable directory instead of a single file.')}}</p>
+    <p>{{t('控制端公钥指纹','Control public key fingerprint')}} · <code>{{doc.pin}}</code></p>
+    <p>{{t('当前文件','Disk')}} {{doc.digest.slice(0,12)}} · {{t('运行版本','Running')}} {{doc.active.slice(0,12)}}</p>
+@@ -50,6 +51,7 @@ import {ref,computed,onMounted} from 'vue'
+ import {t,stamp,request,download} from '../api/admin'
+ import OptionFields from './OptionFields.vue'
+ import SourceEditor from './SourceEditor.vue'
++import ReleasePanel from './ReleasePanel.vue'
+ const confirming=ref(false)
+ const restartPrompt=ref(false)
+ async function restart(){
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index 9b345e0..35ff7ec 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -13,6 +13,7 @@
+    <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy" @click="execute">{{t('确认操作','Confirm action')}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
++  <ReleasePanel :id="device.ID"/>
+   <h3>{{t('最近 100 个任务','Latest 100 tasks')}}</h3>
+   <p v-if="!rows.length">{{t('暂无任务','No tasks yet')}}</p>
+   <div v-for="(row,i) in rows" :key="i" class="row">
+@@ -28,6 +29,7 @@
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {request,t,stamp} from '../api/admin'
+ import {status,type Row} from '../api/fleet'
++import ReleasePanel from './ReleasePanel.vue'
+ const props=defineProps<{device:Row}>()
+ const emit=defineEmits(['saved'])
+ type Task={Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
