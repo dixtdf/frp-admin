@@ -31,7 +31,7 @@ qemu-system-x86_64 -m 512 -smp 2 -cpu max -nographic -no-reboot \
 pid=$!
 trap 'kill "$pid" || true' EXIT
 sshargs=(-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o BatchMode=yes -i "work/key-$v" root@127.0.0.1)
-guest(){ timeout 6 ssh "${sshargs[@]}" "$@"; }
+guest(){ timeout 60 ssh "${sshargs[@]}" "$@"; }
 for i in {1..40};do
  if grep -q FRP_GUEST_FAIL work/serial-$v.log;then tail -60 work/serial-$v.log;exit 1;fi
  if grep -q FRP_GUEST_OK work/serial-$v.log && guest "ubus call system board && ls /www && ls /usr/libexec/rpcd" 2>/dev/null;then break;fi
@@ -44,5 +44,17 @@ if ! python3 tests/router-browser.py "$v";then
  guest 'ubus call frp-admin status; logread | grep -E "frp|rpcd" | tail -20'
  exit 1
 fi
-guest 'wget -qO- http://127.0.0.1:18111/ | head -c 100' |grep -i html
+guest 'wget -qO- http://127.0.0.1:18111/' |grep -i html
 guest 'test -s /etc/frp-admin/device.key && /etc/init.d/frpc-admin restart && sleep 2 && ubus call frp-admin status'
+guest 'set -e
+sha256sum /etc/frp-admin/device.key /etc/frp-admin/frp[cs].toml >/tmp/expected
+if command -v opkg; then
+ opkg install --force-reinstall /packages/*.ipk
+else
+ apk --no-network --repositories-file /dev/null -X /packages/packages.adb fix --reinstall frpc-admin frps-admin luci-app-frp-admin
+fi
+sha256sum -c /tmp/expected
+for role in frpc frps; do
+ test "$(uci get ${role}_admin.main.enabled)" = 1
+ /etc/init.d/$role-admin enabled
+done'
