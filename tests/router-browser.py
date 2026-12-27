@@ -16,7 +16,7 @@ with sync_playwright() as pw:
             password.fill("integration-only")
             if page.locator("input[name=username]").count():
                 page.locator("input[name=username]").first.fill("root")
-            page.locator("input[type=submit],button[type=submit]").first.click()
+            password.press("Enter")
         page.locator(".frp-panel").first.wait_for()
         assert page.locator(".frp-panel").count()==2
         for role in ["frps","frpc"]:
