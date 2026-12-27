@@ -1,0 +1,336 @@
+diff --git a/pkg/config/v1/server.go b/pkg/config/v1/server.go
+index 17f6a8f..6abe9fd 100644
+--- a/pkg/config/v1/server.go
++++ b/pkg/config/v1/server.go
+@@ -22,15 +22,18 @@ import (
+ )
+ 
+ type ServerConfig struct {
+-	AdminPortReuse    bool   `json:"adminPortReuse,omitempty"`
+-	AdminLegacyPort   int    `json:"adminLegacyPort,omitempty"`
+-	AdminAutoCert     bool   `json:"adminAutoCert,omitempty"`
+-	AdminWebhook      string `json:"adminWebhook,omitempty"`
+-	AdminOIDCIssuer   string `json:"adminOIDCIssuer,omitempty"`
+-	AdminOIDCClient   string `json:"adminOIDCClient,omitempty"`
+-	AdminOIDCSecret   string `json:"adminOIDCSecret,omitempty"`
+-	AdminOIDCCallback string `json:"adminOIDCCallback,omitempty"`
+-	AdminStore        string `json:"adminStore,omitempty"`
++	AdminLegacyToken    string `json:"adminLegacyToken,omitempty"`
++	AdminLegacyCertFile string `json:"adminLegacyCertFile,omitempty"`
++	AdminLegacyKeyFile  string `json:"adminLegacyKeyFile,omitempty"`
++	AdminPortReuse      bool   `json:"adminPortReuse,omitempty"`
++	AdminLegacyPort     int    `json:"adminLegacyPort,omitempty"`
++	AdminAutoCert       bool   `json:"adminAutoCert,omitempty"`
++	AdminWebhook        string `json:"adminWebhook,omitempty"`
++	AdminOIDCIssuer     string `json:"adminOIDCIssuer,omitempty"`
++	AdminOIDCClient     string `json:"adminOIDCClient,omitempty"`
++	AdminOIDCSecret     string `json:"adminOIDCSecret,omitempty"`
++	AdminOIDCCallback   string `json:"adminOIDCCallback,omitempty"`
++	AdminStore          string `json:"adminStore,omitempty"`
+ 	APIMetadata
+ 
+ 	Auth AuthServerConfig `json:"auth,omitempty"`
+diff --git a/server/admin.go b/server/admin.go
+index cb7d671..930e985 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -23,6 +23,7 @@ import (
+ 
+ type adminReport = admin.Report
+ type deviceInfo struct {
++	Endpoint                                                            string
+ 	Banned, Unbound, Paused                                             bool
+ 	Synced                                                              uint64
+ 	Platform                                                            *admin.Platform
+@@ -74,6 +75,7 @@ type device struct {
+ 	viewed    time.Time
+ }
+ type adminHub struct {
++	cfg       *v1.ServerConfig
+ 	serverPin string
+ 	stablePin bool
+ 	operations
+@@ -88,6 +90,7 @@ type adminHub struct {
+ 
+ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	h := &adminHub{dir: cfg.AdminStore, items: make(map[string]*device)}
++	h.cfg = cfg
+ 	h.enabled = cfg.WebServer.User != "" && cfg.WebServer.Password != "" && (cfg.Auth.Token != "" || cfg.Auth.TokenSource != nil || cfg.Auth.Method == "oidc")
+ 	if !h.enabled {
+ 		return h, nil
+@@ -220,6 +223,9 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 	i.ClientID, i.User, i.Host, i.OS, i.Arch = l.ClientID, l.User, l.Hostname, l.Os, l.Arch
+ 	i.Wire, i.Version, i.Connected = c.sessionCtx.WireProtocol, l.Version, now
+ 	i.IP = c.sessionCtx.Conn.RemoteAddr().String()
++	if addr := c.sessionCtx.Conn.LocalAddr(); addr != nil {
++		i.Endpoint = addr.String()
++	}
+ 	if err := h.store(v); err != nil {
+ 		return nil, errors.New("cannot persist device")
+ 	}
+diff --git a/server/admin_reservations.go b/server/admin_reservations.go
+new file mode 100644
+index 0000000..00cf97c
+--- /dev/null
++++ b/server/admin_reservations.go
+@@ -0,0 +1,90 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++)
++
++type mappingClaim struct {
++	Name, Type, Subdomain, Multiplexer, HTTPUser string
++	RemotePort                                   int
++	Enabled                                      *bool
++	CustomDomains, Locations                     []string
++	LoadBalancer                                 struct{ Group string }
++}
++
++// Compare the final batch so a move removes the old owner before acquiring
++// the resource. Do not reject existing configurations for unrelated edits.
++func (h *adminHub) conflicts(staged []record) bool {
++	proposed := map[string]record{}
++	for _, v := range staged {
++		proposed[v.Info.ID] = v
++	}
++	claims := map[string]string{}
++	add := func(v record, changed bool) bool {
++		user := v.Info.User
++		if c := v.Config.Common; c != nil && c.ClientID != "" {
++			user = c.User
++		}
++		for _, raw := range v.Config.Proxies {
++			var p mappingClaim
++			if json.Unmarshal(raw, &p) != nil || p.Enabled != nil && !*p.Enabled {
++				continue
++			}
++			keys := []string{"name/" + user + "/" + p.Name}
++			if p.RemotePort > 0 && (p.Type == "tcp" || p.Type == "udp") {
++				keys = append(keys, fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort))
++				if changed && h.cfg != nil {
++					allowed := len(h.cfg.AllowPorts) == 0
++					for _, r := range h.cfg.AllowPorts {
++						if r.Single == p.RemotePort || r.Start <= p.RemotePort && p.RemotePort <= r.End {
++							allowed = true
++						}
++					}
++					if !allowed {
++						return true
++					}
++					if p.Type == "tcp" {
++						for _, n := range []int{h.cfg.BindPort, h.cfg.AdminLegacyPort, h.cfg.WebServer.Port, h.cfg.VhostHTTPPort, h.cfg.VhostHTTPSPort, h.cfg.TCPMuxHTTPConnectPort} {
++							if n == p.RemotePort {
++								return true
++							}
++						}
++					}
++				}
++			}
++			if p.Subdomain != "" {
++				p.CustomDomains = append(p.CustomDomains, p.Subdomain+"."+h.subdomain)
++			}
++			if len(p.Locations) == 0 {
++				p.Locations = []string{"/"}
++			}
++			for _, host := range p.CustomDomains {
++				for _, location := range p.Locations {
++					keys = append(keys, "domain/"+p.Type+"/"+domain(host)+"/"+p.HTTPUser+"/"+location)
++				}
++			}
++			for _, key := range keys {
++				group := p.LoadBalancer.Group
++				if existing, ok := claims[key]; ok && changed && (strings.HasPrefix(key, "name/") || group == "" || group != existing) {
++					return true
++				}
++				claims[key] = group
++			}
++		}
++		return false
++	}
++	for id, d := range h.items {
++		if _, ok := proposed[id]; !ok {
++			add(d.disk, false)
++		}
++	}
++	for _, v := range staged {
++		if add(v, true) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/server/admin_self.go b/server/admin_self.go
+index bd99661..c6eddb6 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -167,7 +167,7 @@ const keepSecret = "__FRP_KEEP_SECRET__"
+ func serverMask(m, old map[string]any, restore bool) error {
+ 	for k, v := range m {
+ 		key := strings.ToLower(k)
+-		if key == "password" || key == "token" || key == "adminoidcsecret" || key == "adminwebhook" || key == "clientsecret" {
++		if key == "password" || key == "token" || key == "adminlegacytoken" || key == "adminoidcsecret" || key == "adminwebhook" || key == "clientsecret" {
+ 			if restore {
+ 				if v == keepSecret {
+ 					if old[k] == nil {
+@@ -219,7 +219,7 @@ func (f *ServerFile) validate(data []byte, format string, old *v1.ServerConfig)
+ 	if c.WebServer.Port == 0 || c.WebServer.User == "" || c.WebServer.Password == "" || (c.Auth.Token == "" && c.Auth.TokenSource == nil && c.Auth.Method != "oidc") {
+ 		return nil, errors.New("dashboard and authentication must remain enabled")
+ 	}
+-	if c.AdminStore != old.AdminStore || c.WebServer.AssetsDir != old.WebServer.AssetsDir || !reflect.DeepEqual(c.Auth.TokenSource, old.Auth.TokenSource) ||
++	if !f.allowedPath(old.AdminLegacyCertFile, c.AdminLegacyCertFile) || !f.allowedPath(old.AdminLegacyKeyFile, c.AdminLegacyKeyFile) || c.AdminStore != old.AdminStore || c.WebServer.AssetsDir != old.WebServer.AssetsDir || !reflect.DeepEqual(c.Auth.TokenSource, old.Auth.TokenSource) ||
+ 		c.Log.To != old.Log.To && c.Log.To != "console" || c.Custom404Page != "" && old.Custom404Page != c.Custom404Page ||
+ 		!f.allowedPath(old.SSHTunnelGateway.PrivateKeyFile, c.SSHTunnelGateway.PrivateKeyFile) ||
+ 		!f.allowedPath(old.SSHTunnelGateway.AuthorizedKeysFile, c.SSHTunnelGateway.AuthorizedKeysFile) ||
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index fa2e6b6..9df73ff 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -201,6 +201,10 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 		}
+ 		staged = append(staged, v)
+ 	}
++	if h.conflicts(staged) {
++		fail(w, 409, "mapping name, port or domain conflict")
++		return
++	}
+ 	if !preview {
+ 		if len(staged) == 1 {
+ 			if h.store(staged[0]) != nil {
+diff --git a/server/service.go b/server/service.go
+index 8500deb..b7b78c7 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -25,6 +25,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"strconv"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -141,7 +142,9 @@ type Service struct {
+ 	// Auth runtime and encryption materials
+ 	auth *auth.ServerAuth
+ 
+-	tlsConfig *tls.Config
++	tlsConfig  *tls.Config
++	legacyTLS  *tls.Config
++	legacyAuth *auth.ServerAuth
+ 
+ 	cfg *v1.ServerConfig
+ 
+@@ -192,6 +195,28 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 		ctx:               context.Background(),
+ 	}
+ 	initialized := false
++	if cfg.AdminLegacyToken != "" || cfg.AdminLegacyCertFile != "" || cfg.AdminLegacyKeyFile != "" {
++		if cfg.AdminLegacyPort == 0 || (cfg.AdminLegacyCertFile == "") != (cfg.AdminLegacyKeyFile == "") {
++			return nil, fmt.Errorf("invalid legacy endpoint")
++		}
++		if cfg.AdminLegacyToken != "" {
++			legacy := cfg.Auth
++			if legacy.Method != "token" || legacy.TokenSource != nil {
++				return nil, fmt.Errorf("legacy endpoint needs static token authentication")
++			}
++			legacy.Token = cfg.AdminLegacyToken
++			svr.legacyAuth, err = auth.BuildServerAuth(&legacy)
++			if err != nil {
++				return nil, err
++			}
++		}
++		if cfg.AdminLegacyCertFile != "" {
++			svr.legacyTLS, err = transport.NewServerTLSConfig(cfg.AdminLegacyCertFile, cfg.AdminLegacyKeyFile, cfg.Transport.TLS.TrustedCaFile)
++			if err != nil {
++				return nil, err
++			}
++		}
++	}
+ 	defer func() {
+ 		if !initialized {
+ 			_ = svr.Close()
+@@ -620,7 +645,7 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
+ 			controlConn := acceptedConn.conn
+ 			if !internal {
+ 				var controlRW io.ReadWriter
+-				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.auth.EncryptionKey())
++				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.endpointAuth(conn).EncryptionKey())
+ 				if err == nil {
+ 					controlConn = acceptedConn.messageConnFor(controlRW)
+ 				}
+@@ -877,7 +902,11 @@ func (svr *Service) handleTransport(l net.Listener, internal, secureWS bool) {
+ 				forceTLS := svr.cfg.Transport.TLS.Force
+ 				var isTLS, custom bool
+ 				var err error
+-				frpConn, isTLS, custom, err = netpkg.CheckAndEnableTLSServerConnWithTimeout(frpConn, svr.tlsConfig, forceTLS, connReadTimeout)
++				tc := svr.tlsConfig
++				if svr.legacyTLS != nil && svr.legacyEndpoint(frpConn) {
++					tc = svr.legacyTLS
++				}
++				frpConn, isTLS, custom, err = netpkg.CheckAndEnableTLSServerConnWithTimeout(frpConn, tc, forceTLS, connReadTimeout)
+ 				if err != nil {
+ 					log.Warnf("checkAndEnableTLSServerConnWithTimeout error: %v", err)
+ 					originConn.Close()
+@@ -960,6 +989,19 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
+ 	}
+ }
+ 
++func (svr *Service) legacyEndpoint(c net.Conn) bool {
++	if svr.cfg.AdminLegacyPort == 0 || c.LocalAddr() == nil {
++		return false
++	}
++	_, port, e := net.SplitHostPort(c.LocalAddr().String())
++	return e == nil && port == strconv.Itoa(svr.cfg.AdminLegacyPort) && strings.HasPrefix(c.LocalAddr().Network(), "tcp")
++}
++func (svr *Service) endpointAuth(c net.Conn) *auth.ServerAuth {
++	if svr.legacyAuth != nil && svr.legacyEndpoint(c) {
++		return svr.legacyAuth
++	}
++	return svr.auth
++}
+ func (svr *Service) RegisterControl(
+ 	ctlConn *msg.Conn,
+ 	loginMsg *msg.Login,
+@@ -1001,7 +1043,8 @@ func (svr *Service) RegisterControl(
+ 		ctlConn.RemoteAddr().String(), loginMsg.Version, loginMsg.Hostname, loginMsg.Os, loginMsg.Arch)
+ 
+ 	// Check auth.
+-	authVerifier := svr.auth.Verifier
++	endpoint := svr.endpointAuth(ctlConn)
++	authVerifier := endpoint.Verifier
+ 	if internal && loginMsg.ClientSpec.AlwaysAuthPass {
+ 		authVerifier = auth.AlwaysPassVerifier
+ 	}
+@@ -1018,7 +1061,7 @@ func (svr *Service) RegisterControl(
+ 		PxyManager:     svr.pxyManager,
+ 		PluginManager:  svr.pluginManager,
+ 		AuthVerifier:   authVerifier,
+-		EncryptionKey:  svr.auth.EncryptionKey(),
++		EncryptionKey:  endpoint.EncryptionKey(),
+ 		Conn:           ctlConn,
+ 		Session:        session,
+ 		LoginMsg:       loginMsg,
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 3580c7f..5b5966d 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -99,6 +99,7 @@
+             <el-button :disabled="!device.CanUndo||saving" @click="confirmChange(t('恢复上一个配置版本？','Restore the previous revision?'),undefined,true)">{{t('回滚','Undo')}}</el-button>
+           </div>
+           <p>{{status(device)}} · {{t('设备 ID','Device ID')}} {{device.ID}} · {{t('管理协议','Management protocol')}} {{device.Platform?.Protocol||1}} · {{device.Platform?.Build||t('旧版','Legacy')}}</p>
++          <p>{{t('接入监听','Listener')}} {{device.Endpoint||'—'}} · {{t('能力','Capabilities')}} {{device.Platform?.Capabilities||'—'}}</p>
+           <p v-if="!device.Online">{{t('设备离线。保存的配置将在下次认证成功后同步。','Offline. Changes will sync on the next authenticated connection.')}}</p>
+           <div v-for="kind in kinds" :key="kind">
+             <div class="top">
+@@ -216,6 +217,7 @@ type Kind=typeof kinds[number]
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+ type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
++ Endpoint?:string
+  Banned?:boolean;Paused?:boolean;Unbound?:boolean
+  Tags?:string[]; RTT:number; Platform?:Record<string,string>; Local?:Config; Drift?:boolean; Digest?:string
+  ID:string; Label:string; Group:string; ClientID:string; User:string; IP:string; Host:string; OS:string; Arch:string

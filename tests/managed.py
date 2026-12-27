@@ -443,6 +443,9 @@ transport.wireProtocol = "{wire}"
     put(a, 0, 18081)
     put(b, 0, 18082)
     wait(lambda: echo(18081) and echo(18082))
+    duplicate=dict(type="tcp",name="duplicate",localPort=18080,remotePort=18081)
+    call(b,dict(Revision=1,Config=dict(proxies=[duplicate])),"PUT",409)
+    assert echo(18081) and echo(18082)
     wait(lambda: read()["Applied"] == 1 and read(b)["Applied"] == 1)
     call(a, dict(Revision=0, Config={}), "PUT", status=409)
     call(a, dict(Revision=1, Config={"proxies": [{"type": "bogus"}]}), "PUT", status=422)
@@ -614,6 +617,7 @@ adminStore = "shared-data"
 adminPortReuse = true
 adminAutoCert = true
 adminLegacyPort = 17621
+adminLegacyToken = "integration-previous"
 """)
     def controller():
         p = start("frps", "shared.toml")
@@ -634,7 +638,7 @@ loginFailExit = {str(name=="rejected").lower()}
 adminMode = "full"
 adminServerPin = "{fingerprint}"
 transport.protocol = "{protocol}"
-auth.token = "integration"
+auth.token = "integration{'-previous' if name=='legacy' else ''}"
 """)
         return start("frpc", path)
     wrong = connect("rejected", "tcp", 17620, "0"*64)
@@ -674,6 +678,15 @@ auth.token = "integration"
     path.write_text(path.read_text().replace("poolCount = 1","poolCount = 3"))
     wait(lambda: details()["Applied"]>rev and details()["Stats"]["Pool"]==3)
     assert details()["RunningDigest"]==details()["Digest"]
+    old=next(d for d in call("/admin/devices") if d["ClientID"]==Path("legacy.toml.id").read_text())
+    oldurl="/admin/devices?id="+old["ID"]
+    assert old["Endpoint"].endswith(":17621")
+    moved=call(oldurl+"&config=1")[0]["Config"]
+    moved["common"]["serverPort"]=17620
+    moved["common"]["options"]["auth"]["token"]="integration"
+    v=call(oldurl,dict(Revision=old["Revision"],Config=moved),"PUT")["Revision"]
+    wait(lambda:call(oldurl)[0]["Applied"]==v and call(oldurl)[0]["Endpoint"].endswith(":17620"))
+    assert "integration" not in json.dumps(call(oldurl+"&config=1"))
     print("OK: identity migration, collision rejection, server-first backup and local-first live drift")
     fleet="/admin/fleet?id="+device["ID"]
     def tasks():

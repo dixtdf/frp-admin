@@ -69,10 +69,13 @@ webServer.password = "for-loopback-only"
 webServer.pprofEnable = true
 enablePrometheus = true
 """)
+        if server=="enhanced":
+            path=root/"frps.toml"
+            path.write_text(path.read_text().replace("bindPort = 27000","bindPort = 27500\nadminPortReuse = true"))
         (root / "frpc.toml").write_text(f"""
 clientID = "legacy-proof"
 serverAddr = "127.0.0.1"
-serverPort = 27000
+serverPort = {27500 if server=="enhanced" else 27000}
 auth.token = "loopback"
 transport.tls.trustedCaFile = "cert.pem"
 transport.wireProtocol = "{wire}"
