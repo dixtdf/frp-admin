@@ -1,0 +1,682 @@
+diff --git a/pkg/config/v1/server.go b/pkg/config/v1/server.go
+index a76866b..de973f5 100644
+--- a/pkg/config/v1/server.go
++++ b/pkg/config/v1/server.go
+@@ -22,6 +22,7 @@ import (
+ )
+ 
+ type ServerConfig struct {
++	AdminWebhook      string `json:"adminWebhook,omitempty"`
+ 	AdminOIDCIssuer   string `json:"adminOIDCIssuer,omitempty"`
+ 	AdminOIDCClient   string `json:"adminOIDCClient,omitempty"`
+ 	AdminOIDCSecret   string `json:"adminOIDCSecret,omitempty"`
+diff --git a/server/admin.go b/server/admin.go
+index 6f052d1..53dbe5f 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -58,6 +58,7 @@ type device struct {
+ 	viewed  time.Time
+ }
+ type adminHub struct {
++	operations
+ 	mu      sync.Mutex
+ 	dir     string
+ 	enabled bool
+@@ -78,6 +79,9 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 	if err := h.recoverBatch(); err != nil {
+ 		return nil, err
+ 	}
++	if err := h.openOperations(cfg); err != nil {
++		return nil, err
++	}
+ 	h.gate = newAdminGate(cfg.WebServer)
+ 	if err := h.gate.load(h, cfg); err != nil {
+ 		return nil, err
+@@ -101,7 +105,9 @@ func newAdminHub(cfg *v1.ServerConfig) (*adminHub, error) {
+ 		if json.Unmarshal(buf, &v) != nil || v.Info.ID+".device.json" != f.Name() || v.Fingerprint == "" {
+ 			return nil, fmt.Errorf("invalid admin record %s", f.Name())
+ 		}
+-		h.items[v.Info.ID] = &device{disk: v}
++		d := &device{disk: v}
++		h.items[v.Info.ID] = d
++		h.restoreSeries(d)
+ 	}
+ 	return h, nil
+ }
+@@ -277,7 +283,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 			cmd.Probe = poll.UnixNano()
+ 		}
+ 		if d.disk.Info.Revision > d.live.Attempt {
+-			snapshot := d.disk.Config
++			snapshot := h.effective(d)
+ 			cmd.Config = &snapshot
+ 			cmd.Version = d.disk.Info.Revision
+ 		}
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+new file mode 100644
+index 0000000..2c28cb9
+--- /dev/null
++++ b/server/admin_monitor.go
+@@ -0,0 +1,178 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"maps"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/metrics/mem"
++)
++
++type incident struct {
++	ID, Kind              string
++	First, Last, Resolved int64
++	Count                 int
++}
++
++func (h *adminHub) enforce(id string, d *device) {
++	next := h.exceeded(id)
++	if maps.Equal(next, h.blocked[id]) {
++		return
++	}
++	v := d.disk
++	v.Info.Revision++
++	if h.store(v) != nil {
++		return
++	}
++	h.blocked[id] = next
++	d.install(v)
++	d.event("quota pause count", len(next))
++}
++func (h *adminHub) incident(id, kind string, active bool, changes *[]incident) {
++	k := id + "/" + kind
++	v := h.Alerts[k]
++	now := time.Now().Unix()
++	if active {
++		if v.First == 0 || v.Resolved != 0 {
++			v = incident{ID: id, Kind: kind, First: now, Last: now, Count: 1}
++			*changes = append(*changes, v)
++		} else {
++			v.Last = now
++			v.Count++
++		}
++	} else if v.First != 0 && v.Resolved == 0 {
++		v.Resolved = now
++		*changes = append(*changes, v)
++	} else {
++		return
++	}
++	h.Alerts[k] = v
++}
++func (h *adminHub) notify(ctx context.Context) {
++	client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case events := <-h.notifications:
++			payload, _ := json.Marshal(events)
++			for i := 0; i < 3; i++ {
++				req, e := http.NewRequestWithContext(ctx, "POST", h.hook, bytes.NewReader(payload))
++				if e != nil {
++					break
++				}
++				req.Header.Set("Content-Type", "application/json")
++				res, e := client.Do(req)
++				if e == nil {
++					res.Body.Close()
++					if res.StatusCode >= 200 && res.StatusCode < 300 {
++						break
++					}
++				}
++				select {
++				case <-ctx.Done():
++					return
++				case <-time.After(time.Second << i):
++				}
++			}
++		}
++	}
++}
++func (h *adminHub) monitor(ctx context.Context) {
++	if h.hook != "" {
++		go h.notify(ctx)
++	}
++	tick := time.NewTicker(5 * time.Second)
++	defer tick.Stop()
++	for n := 0; ; n++ {
++		select {
++		case <-ctx.Done():
++			h.checkpoint()
++			return
++		case <-tick.C:
++		}
++		h.collect()
++		if n%6 == 0 {
++			h.checkpoint()
++		}
++	}
++}
++func (h *adminHub) checkpoint() {
++	h.mu.Lock()
++	h.Series = map[string][]bucket{}
++	for id, d := range h.items {
++		if len(d.series) > 0 {
++			h.Series[id] = d.series
++		}
++	}
++	b, e := json.Marshal(h.snapshot)
++	h.Series = nil
++	h.mu.Unlock()
++	if e == nil {
++		_ = h.write("measurements.json", json.RawMessage(b))
++	}
++}
++func delta(now, prev int64) int64 {
++	if now < prev {
++		return now
++	}
++	return now - prev
++}
++func (h *adminHub) collect() {
++	counts := map[string]map[string]usage{}
++	for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
++		for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++			id := identity(p.User, p.ClientID)
++			if counts[id] == nil {
++				counts[id] = map[string]usage{}
++			}
++			counts[id][localName(p.User, p.Name)] = usage{p.TodayTrafficIn, p.TodayTrafficOut}
++		}
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.rollDay()
++	changes := []incident{}
++	for id, d := range h.items {
++		if h.Usage[id] == nil {
++			h.Usage[id] = map[string]usage{}
++		}
++		for name, v := range counts[id] {
++			prev := h.previous[id][name]
++			u := h.Usage[id][name]
++			u.In += delta(v.In, prev.In)
++			u.Out += delta(v.Out, prev.Out)
++			h.Usage[id][name] = u
++		}
++		h.previous[id] = counts[id]
++		h.enforce(id, d)
++		l := d.live
++		bad := false
++		for _, s := range l.States {
++			if s.Error != "" || strings.Contains(s.Phase, "error") || strings.Contains(s.Phase, "failed") {
++				bad = true
++				break
++			}
++		}
++		stale := time.Now().Unix()-l.Last > int64(max(60, d.disk.Info.Interval*3))
++		if l.Stats != nil && l.Stats.LowPower {
++			stale = time.Now().Unix()-l.Last > int64(max(180, d.disk.Info.Interval*3))
++		}
++		h.incident(id, "offline", !l.Online, &changes)
++		h.incident(id, "stale", l.Online && stale, &changes)
++		h.incident(id, "mapping", l.Online && bad, &changes)
++		h.incident(id, "configuration", l.Online && l.Error != "", &changes)
++		h.incident(id, "quota", len(h.blocked[id]) > 0, &changes)
++	}
++	if len(changes) > 0 && h.hook != "" {
++		select {
++		case h.notifications <- changes:
++		default:
++		}
++	}
++}
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index 2fed61f..8c967fa 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -23,6 +23,9 @@ type adminEvent struct {
+ 	Value int
+ }
+ type observation struct {
++	Alerts  []incident
++	Usage   map[string]usage
++	Paused  map[string]bool
+ 	Cursor  uint64
+ 	Events  []adminEvent
+ 	History []bucket
+@@ -173,6 +176,16 @@ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	out := observation{Cursor: d.live.Cursor}
+ 	if watch {
++		out.Usage = map[string]usage{}
++		for name, u := range h.Usage[d.disk.Info.ID] {
++			out.Usage[name] = u
++		}
++		out.Paused = h.blocked[d.disk.Info.ID]
++		for _, a := range h.Alerts {
++			if a.ID == d.disk.Info.ID {
++				out.Alerts = append(out.Alerts, a)
++			}
++		}
+ 		out.Events = append([]adminEvent{}, d.events...)
+ 		out.History = append([]bucket{}, d.series...)
+ 	}
+diff --git a/server/admin_policy.go b/server/admin_policy.go
+new file mode 100644
+index 0000000..40c1eff
+--- /dev/null
++++ b/server/admin_policy.go
+@@ -0,0 +1,299 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/msg"
++)
++
++type restriction struct {
++	ID      string
++	Ports   []int
++	Domains []string
++	Bytes   int64
++	Proxies map[string]int64
++}
++type serverLimits struct{ MaxPortsPerClient, UserConnTimeout, VhostHTTPTimeout int64 }
++
++func (s serverLimits) valid() bool {
++	return s.MaxPortsPerClient >= 0 && s.MaxPortsPerClient <= 65535 && s.UserConnTimeout > 0 && s.UserConnTimeout <= 3600 && s.VhostHTTPTimeout > 0 && s.VhostHTTPTimeout <= 3600
++}
++func applyServerOverrides(c *v1.ServerConfig) {
++	dir := c.AdminStore
++	if dir == "" {
++		dir = "frp-admin-data"
++	}
++	var limits serverLimits
++	if b, e := os.ReadFile(filepath.Join(dir, "limits.json")); e == nil && json.Unmarshal(b, &limits) == nil && limits.valid() {
++		c.MaxPortsPerClient = limits.MaxPortsPerClient
++		c.UserConnTimeout = limits.UserConnTimeout
++		c.VhostHTTPTimeout = limits.VhostHTTPTimeout
++	}
++}
++
++type usage struct{ In, Out int64 }
++type snapshot struct {
++	Day    string
++	Usage  map[string]map[string]usage
++	Series map[string][]bucket
++	Alerts map[string]incident
++}
++type operations struct {
++	rules           map[string]restriction
++	subdomain, hook string
++	limits, active  serverLimits
++	snapshot
++	previous      map[string]map[string]usage
++	blocked       map[string]map[string]bool
++	notifications chan []incident
++}
++
++func (h *adminHub) openOperations(c *v1.ServerConfig) error {
++	h.rules = map[string]restriction{}
++	if b, e := os.ReadFile(filepath.Join(h.dir, "rules.json")); !os.IsNotExist(e) && (e != nil || json.Unmarshal(b, &h.rules) != nil || h.rules == nil) {
++		return errors.New("invalid policy data")
++	}
++	h.active = serverLimits{c.MaxPortsPerClient, c.UserConnTimeout, c.VhostHTTPTimeout}
++	h.limits = h.active
++	h.subdomain = c.SubDomainHost
++	h.hook = c.AdminWebhook
++	h.notifications = make(chan []incident, 32)
++	h.previous = map[string]map[string]usage{}
++	h.blocked = map[string]map[string]bool{}
++	if b, e := os.ReadFile(filepath.Join(h.dir, "measurements.json")); e == nil {
++		var snap snapshot
++		if json.Unmarshal(b, &snap) == nil {
++			h.snapshot = snap
++		}
++	}
++	if h.Alerts == nil {
++		h.Alerts = map[string]incident{}
++	}
++	h.rollDay()
++	return nil
++}
++func (h *adminHub) rollDay() {
++	day := time.Now().Format("2006-01-02")
++	if h.Day != day || h.Usage == nil {
++		h.Day = day
++		h.Usage = map[string]map[string]usage{}
++		clear(h.previous)
++	}
++}
++func (h *adminHub) restoreSeries(d *device) {
++	id := d.disk.Info.ID
++	for _, b := range h.Series[id] {
++		if b.At > time.Now().Unix()-86400 {
++			d.series = append(d.series, b)
++		}
++	}
++	h.blocked[id] = h.exceeded(id)
++}
++func (h *adminHub) reserved(port int) bool {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	for _, r := range h.rules {
++		if slices.Contains(r.Ports, port) {
++			return true
++		}
++	}
++	return false
++}
++func domain(s string) string { return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".")) }
++func overlaps(x, y string) bool {
++	x, y = domain(x), domain(y)
++	return x == y || strings.HasPrefix(x, "*.") && strings.HasSuffix(y, x[1:]) || strings.HasPrefix(y, "*.") && strings.HasSuffix(x, y[1:])
++}
++func (h *adminHub) free(id string, port int, domains []string, sub string, rules map[string]restriction) bool {
++	if sub != "" && h.subdomain != "" {
++		domains = append(slices.Clone(domains), sub+"."+h.subdomain)
++	}
++	for k, r := range rules {
++		if id == k {
++			continue
++		}
++		if port != 0 && slices.Contains(r.Ports, port) {
++			return false
++		}
++		for _, a := range r.Domains {
++			for _, b := range domains {
++				if overlaps(a, b) {
++					return false
++				}
++			}
++		}
++	}
++	return true
++}
++
++type claim struct {
++	Name, Subdomain string
++	RemotePort      int
++	CustomDomains   []string
++}
++
++func (h *adminHub) available(v record, rules map[string]restriction) bool {
++	for _, raw := range v.Config.Proxies {
++		var p claim
++		if json.Unmarshal(raw, &p) != nil || !h.free(v.Info.ID, p.RemotePort, p.CustomDomains, p.Subdomain, rules) {
++			return false
++		}
++	}
++	return true
++}
++func identity(user, client string) string {
++	b, _ := json.Marshal([2]string{user, client})
++	return fmt.Sprintf("%x", sha256.Sum256(b))
++}
++func localName(user, name string) string {
++	if user != "" {
++		return strings.TrimPrefix(name, user+".")
++	}
++	return name
++}
++func (h *adminHub) allowedProxy(c *Control, p *msg.NewProxy) bool {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	l := c.sessionCtx.LoginMsg
++	id := identity(l.User, l.ClientID)
++	if d := h.items[id]; d == nil || d.owner != c {
++		id = ""
++	}
++	if !h.free(id, p.RemotePort, p.CustomDomains, p.SubDomain, h.rules) {
++		return false
++	}
++	return id == "" || !h.paused(id, localName(l.User, p.ProxyName))
++}
++func (h *adminHub) exceeded(id string) map[string]bool {
++	r := h.rules[id]
++	paused := map[string]bool{}
++	var sum int64
++	for name, u := range h.Usage[id] {
++		sum += u.In + u.Out
++		if n := r.Proxies[name]; n > 0 && u.In+u.Out >= n {
++			paused[name] = true
++		}
++	}
++	if r.Bytes > 0 && sum >= r.Bytes {
++		paused["*"] = true
++	}
++	return paused
++}
++func (h *adminHub) paused(id, name string) bool { return h.blocked[id]["*"] || h.blocked[id][name] }
++func (h *adminHub) effective(d *device) admin.Config {
++	cfg := d.disk.Config
++	id := d.disk.Info.ID
++	if len(h.blocked[id]) == 0 {
++		return cfg
++	}
++	cfg.Proxies = nil
++	for _, raw := range d.disk.Config.Proxies {
++		var p claim
++		_ = json.Unmarshal(raw, &p)
++		if !h.paused(id, p.Name) {
++			cfg.Proxies = append(cfg.Proxies, raw)
++		}
++	}
++	return cfg
++}
++func (h *adminHub) policy(w http.ResponseWriter, r *http.Request) {
++	if !h.enabled {
++		fail(w, 503, "management disabled")
++		return
++	}
++	id := r.URL.Query().Get("id")
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if r.Method == "GET" {
++		reply(w, 200, map[string]any{"Rule": h.rules[id], "Limits": h.limits, "Active": h.active, "Hook": h.hook != ""})
++		return
++	}
++	if r.URL.Query().Get("op") == "server" {
++		var limits serverLimits
++		if !parseBody(w, r, &limits, 4096) {
++			return
++		}
++		if !limits.valid() {
++			fail(w, 422, "invalid limits")
++			return
++		}
++		if h.write("limits.json", limits) != nil {
++			fail(w, 500, "cannot save limits")
++			return
++		}
++		h.limits = limits
++		reply(w, 200, true)
++		return
++	}
++	if h.items[id] == nil {
++		fail(w, 404, "unknown device")
++		return
++	}
++	var rule restriction
++	if !parseBody(w, r, &rule, 32768) {
++		return
++	}
++	rule.ID = id
++	if rule.Bytes < 0 || len(rule.Ports)+len(rule.Domains)+len(rule.Proxies) > 512 {
++		fail(w, 422, "invalid rule")
++		return
++	}
++	for name, v := range rule.Proxies {
++		if name == "" || v < 0 {
++			fail(w, 422, "invalid quota")
++			return
++		}
++	}
++	for _, p := range rule.Ports {
++		if p < 1 || p > 65535 {
++			fail(w, 422, "invalid port")
++			return
++		}
++	}
++	for _, n := range rule.Domains {
++		if domain(n) == "" || len(n) > 253 {
++			fail(w, 422, "invalid domain")
++			return
++		}
++	}
++	rules := map[string]restriction{}
++	for k, v := range h.rules {
++		rules[k] = v
++	}
++	rules[id] = rule
++	for _, p := range rule.Ports {
++		if !h.free(id, p, nil, "", rules) {
++			fail(w, 409, "reserved port")
++			return
++		}
++	}
++	if !h.free(id, 0, rule.Domains, "", rules) {
++		fail(w, 409, "reserved domain")
++		return
++	}
++	for _, d := range h.items {
++		if !h.available(d.disk, rules) {
++			fail(w, 409, "resource in use")
++			return
++		}
++	}
++	if h.write("rules.json", rules) != nil {
++		fail(w, 500, "cannot persist policy")
++		return
++	}
++	h.rules = rules
++	h.enforce(id, h.items[id])
++	reply(w, 200, true)
++}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 582d863..f37889e 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -144,6 +144,10 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 		i.Revision++
+ 		i.Interval = v.Config.Interval
+ 		i.Label, i.Group, i.Tags = q.Label, q.Group, q.Tags
++		if !h.available(v, h.rules) {
++			fail(w, 409, "reserved port or domain")
++			return
++		}
+ 		staged = append(staged, v)
+ 	}
+ 	if !preview {
+diff --git a/server/api_router.go b/server/api_router.go
+index a68fd6c..fd4b74d 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -41,6 +41,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	helper.Router.Use(gate.middleware)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
++		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
+ 		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/devices", svr.admin.devices).Methods("GET", "PUT")
+diff --git a/server/control.go b/server/control.go
+index c04ff38..8f4e8d6 100644
+--- a/server/control.go
++++ b/server/control.go
+@@ -831,6 +831,9 @@ func (ctl *Control) handleCloseProxy(m msg.Message) {
+ 
+ func (ctl *Control) RegisterProxy(pxyMsg *msg.NewProxy) (remoteAddr string, err error) {
+ 	var pxyConf v1.ProxyConfigurer
++	if h := ctl.sessionCtx.admin; h != nil && h.enabled && !h.allowedProxy(ctl, pxyMsg) {
++		return "", fmt.Errorf("reserved resource or quota reached")
++	}
+ 	// Load configures from NewProxy message and validate.
+ 	pxyConf, err = config.NewProxyConfigurerFromMsg(pxyMsg, ctl.sessionCtx.ServerCfg)
+ 	if err != nil {
+diff --git a/server/ports/ports.go b/server/ports/ports.go
+index 7b9263d..060d3ef 100644
+--- a/server/ports/ports.go
++++ b/server/ports/ports.go
+@@ -34,6 +34,8 @@ type PortCtx struct {
+ }
+ 
+ type Manager struct {
++	// SkipAuto excludes centrally reserved ports from automatic allocation.
++	SkipAuto      func(int) bool
+ 	reservedPorts map[string]*PortCtx
+ 	usedPorts     map[int]*PortCtx
+ 	freePorts     map[int]struct{}
+@@ -100,7 +102,7 @@ func (pm *Manager) Acquire(name string, port int) (realPort int, err error) {
+ 	if port == 0 {
+ 		if ctx, ok := pm.reservedPorts[name]; ok {
+ 			// Another proxy may have acquired this port without binding it yet.
+-			if _, free := pm.freePorts[ctx.Port]; free && pm.isPortAvailable(ctx.Port) {
++			if _, free := pm.freePorts[ctx.Port]; free && (pm.SkipAuto == nil || !pm.SkipAuto(ctx.Port)) && pm.isPortAvailable(ctx.Port) {
+ 				realPort = ctx.Port
+ 				pm.markPortAcquiredLocked(name, realPort, portCtx)
+ 				return
+@@ -113,6 +115,9 @@ func (pm *Manager) Acquire(name string, port int) (realPort int, err error) {
+ 		count := 0
+ 		maxTryTimes := 5
+ 		for k := range pm.freePorts {
++			if pm.SkipAuto != nil && pm.SkipAuto(k) {
++				continue
++			}
+ 			count++
+ 			if count > maxTryTimes {
+ 				break
+diff --git a/server/service.go b/server/service.go
+index 20429d3..dfa489d 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -150,6 +150,9 @@ type Service struct {
+ }
+ 
+ func NewService(cfg *v1.ServerConfig) (*Service, error) {
++	if cfg.WebServer.Port > 0 {
++		applyServerOverrides(cfg)
++	}
+ 	tlsConfig, err := transport.NewServerTLSConfig(
+ 		cfg.Transport.TLS.CertFile,
+ 		cfg.Transport.TLS.KeyFile,
+@@ -396,6 +399,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 	// Start port-manager cleanup workers only after all fallible steps have succeeded.
+ 	svr.rc.TCPPortManager = ports.NewManager("tcp", cfg.ProxyBindAddr, cfg.AllowPorts)
+ 	svr.rc.UDPPortManager = ports.NewManager("udp", cfg.ProxyBindAddr, cfg.AllowPorts)
++	if svr.admin != nil && svr.admin.enabled {
++		svr.rc.TCPPortManager.SkipAuto = svr.admin.reserved
++		svr.rc.UDPPortManager.SkipAuto = svr.admin.reserved
++	}
+ 	svr.rc.TCPGroupCtl = group.NewTCPGroupCtl(svr.rc.TCPPortManager)
+ 
+ 	if svr.webServer != nil {
+@@ -424,6 +431,9 @@ func (svr *Service) Run(ctx context.Context) {
+ 		return
+ 	}
+ 	svr.ctx = ctx
++	if svr.admin != nil && svr.admin.enabled {
++		go svr.admin.monitor(ctx)
++	}
+ 	svr.cancel = cancel
+ 	svr.lifecycleMu.Unlock()
+ 	defer svr.Close()

@@ -1,0 +1,462 @@
+diff --git a/client/admin.go b/client/admin.go
+index 54ef299..108ec99 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -195,7 +195,12 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 	var previous []admin.Status
+ 	var cpu cpuSample
+ 	r := admin.Report{Identity: key}
+-	tick := time.NewTicker(2 * time.Second)
++	period := 2 * time.Second
++	if s.common.AdminLowPower {
++		period = 10 * time.Second
++		interval = 60 * time.Second
++	}
++	tick := time.NewTicker(period)
+ 	defer tick.Stop()
+ 	for {
+ 		now := time.Now()
+@@ -203,7 +208,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 		for _, p := range ctl.pm.GetAllProxyStatus() {
+ 			reason := p.Err
+ 			if len(reason) > 200 {
+-				reason = reason[:200]
++				reason = "proxy failed"
+ 			}
+ 			states = append(states, admin.Status{Name: p.Name, Type: p.Type, Phase: p.Phase, Error: reason, Remote: p.RemoteAddr})
+ 		}
+@@ -244,6 +249,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 				return
+ 			}
+ 			r.Identity = ""
++			r.Echo = 0
+ 			next = now.Add(interval)
+ 		}
+ 		select {
+@@ -256,6 +262,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 				return
+ 			}
+ 			if cmd.Poll {
++				r.Echo = cmd.Probe
+ 				resources = time.Time{}
+ 			}
+ 			if cmd.Config != nil && cmd.Version > r.Attempt {
+@@ -269,6 +276,9 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 					if cmd.Config.Interval > 0 {
+ 						interval = time.Duration(cmd.Config.Interval) * time.Second
+ 					}
++					if s.common.AdminLowPower {
++						interval = max(interval, 60*time.Second)
++					}
+ 				}
+ 				full = time.Time{}
+ 			}
+diff --git a/client/admin_disk_linux.go b/client/admin_disk_linux.go
+new file mode 100644
+index 0000000..6635a01
+--- /dev/null
++++ b/client/admin_disk_linux.go
+@@ -0,0 +1,15 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"github.com/fatedier/frp/pkg/admin"
++	"syscall"
++)
++
++func sampleDisk(s *admin.Stats) {
++	var fs syscall.Statfs_t
++	if syscall.Statfs("/", &fs) == nil {
++		s.DiskFree = uint64(fs.Bavail) * uint64(fs.Bsize)
++		s.DiskTotal = uint64(fs.Blocks) * uint64(fs.Bsize)
++	}
++}
+diff --git a/client/admin_disk_other.go b/client/admin_disk_other.go
+new file mode 100644
+index 0000000..7ad1e1f
+--- /dev/null
++++ b/client/admin_disk_other.go
+@@ -0,0 +1,7 @@
++//go:build !linux
++
++package client
++
++import "github.com/fatedier/frp/pkg/admin"
++
++func sampleDisk(*admin.Stats) {}
+diff --git a/client/admin_stats.go b/client/admin_stats.go
+index 9e7e6ea..51aafe6 100644
+--- a/client/admin_stats.go
++++ b/client/admin_stats.go
+@@ -23,6 +23,10 @@ func (cpu *cpuSample) sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
+ 	var mem runtime.MemStats
+ 	runtime.ReadMemStats(&mem)
+ 	s := &admin.Stats{Go: runtime.Version(), CPUs: runtime.NumCPU(), Goroutines: runtime.NumGoroutine(), Heap: mem.HeapAlloc, Sys: mem.Sys, Pool: c.Transport.PoolCount, Transport: c.Transport.Protocol, Verified: true, Mux: c.Transport.TCPMux != nil && *c.Transport.TCPMux, Uptime: int64(time.Since(adminStart).Seconds())}
++	s.LowPower = c.AdminLowPower
++	if s.LowPower {
++		return s
++	}
+ 	addrs, _ := net.InterfaceAddrs()
+ 	for _, addr := range addrs {
+ 		if ip, _, err := net.ParseCIDR(addr.String()); err == nil && ip.IsGlobalUnicast() {
+@@ -36,6 +40,12 @@ func (cpu *cpuSample) sampleStats(c *v1.ClientCommonConfig) *admin.Stats {
+ 		return s
+ 	}
+ 	read := func(p string) string { b, _ := os.ReadFile(p); return strings.TrimSpace(string(b)) }
++	sampleDisk(s)
++	s.CPULimit = read("/sys/fs/cgroup/cpu.max")
++	if t, e := strconv.ParseFloat(read("/sys/class/thermal/thermal_zone0/temp"), 64); e == nil && t > -100000 && t < 250000 {
++		t /= 1000
++		s.Temperature = &t
++	}
+ 	if cpu.model == "" {
+ 		for line := range strings.SplitSeq(read("/proc/cpuinfo"), "\n") {
+ 			k, v, _ := strings.Cut(line, ":")
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index f940d30..f129c7a 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -15,6 +15,7 @@ type Config struct {
+ 	Interval int               `json:"interval"`
+ }
+ type Command struct {
++	Probe   int64
+ 	Version uint64
+ 	Config  *Config
+ 	Poll    bool
+@@ -25,6 +26,10 @@ type Status struct {
+ 	Name, Type, Phase, Error, Remote string
+ }
+ type Stats struct {
++	LowPower                                    bool
++	DiskTotal, DiskFree                         uint64
++	Temperature                                 *float64
++	CPULimit                                    string
+ 	CPUPercent                                  *float64
+ 	CPUModel                                    string
+ 	Go, Transport, Kernel, Release, MemoryScope string
+@@ -36,6 +41,7 @@ type Stats struct {
+ 	Addresses                                   []string
+ }
+ type Report struct {
++	Echo                       int64
+ 	Identity                   string `json:",omitempty"`
+ 	Sequence, Applied, Attempt uint64
+ 	Error                      string
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index aa93289..4d9be23 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -33,6 +33,7 @@ type ClientCommonConfig struct {
+ 	AdminPluginPaths []string `json:"adminPluginPaths,omitempty"`
+ 	AdminKeyFile     string   `json:"adminKeyFile,omitempty"`
+ 	AdminPlugins     []string `json:"adminPlugins,omitempty"`
++	AdminLowPower    bool     `json:"adminLowPower,omitempty"`
+ 	AdminDisabled    bool     `json:"adminDisabled,omitempty"`
+ 	APIMetadata
+ 
+diff --git a/server/admin.go b/server/admin.go
+index be861f2..6f052d1 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -37,6 +37,8 @@ type record struct {
+ 	Previous    *admin.Config
+ }
+ type runtimeInfo struct {
++	RTT                float64
++	Cursor             uint64
+ 	Online             bool
+ 	Last, Disconnected int64
+ 	Applied, Attempt   uint64
+@@ -45,11 +47,15 @@ type runtimeInfo struct {
+ 	States             []admin.Status
+ }
+ type device struct {
+-	disk   record
+-	live   runtimeInfo
+-	owner  *Control
+-	wake   chan struct{}
+-	viewed time.Time
++	events  []adminEvent
++	changed chan struct{}
++	series  []bucket
++	watched time.Time
++	disk    record
++	live    runtimeInfo
++	owner   *Control
++	wake    chan struct{}
++	viewed  time.Time
+ }
+ type adminHub struct {
+ 	mu      sync.Mutex
+@@ -173,7 +179,8 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 		return nil, errors.New("cannot persist device")
+ 	}
+ 	d.disk = v
+-	d.live = runtimeInfo{Online: true, Disconnected: d.live.Disconnected}
++	d.live = runtimeInfo{Online: true, Cursor: d.live.Cursor, Disconnected: d.live.Disconnected}
++	d.event("connected", 0)
+ 	d.owner = c
+ 	d.wake = make(chan struct{}, 1)
+ 	h.items[id] = d
+@@ -194,6 +201,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 		h.mu.Lock()
+ 		defer h.mu.Unlock()
+ 		if d != nil && d.owner == c {
++			d.event("offline", 0)
+ 			d.live.Online = false
+ 			d.live.Disconnected = time.Now().Unix()
+ 			d.owner = nil
+@@ -232,6 +240,27 @@ func (h *adminHub) serveControl(c *Control) {
+ 		wake = d.wake
+ 		if r.Sequence > 0 {
+ 			d.live.Last = time.Now().Unix()
++			if r.Echo > 0 && r.Echo == poll.UnixNano() {
++				d.live.RTT = float64(time.Since(poll).Microseconds()) / 1000
++			}
++			if r.Attempt != d.live.Attempt {
++				if r.Error != "" {
++					d.event("apply failed", int(r.Attempt))
++				} else {
++					d.event("applied", int(r.Applied))
++				}
++			}
++			if r.Stats != nil {
++				d.sample(r.Stats)
++			}
++			if r.States != nil {
++				d.stateEvents(*r.States)
++			}
++			if time.Since(d.watched) < 30*time.Second {
++				d.event("report", int(r.Sequence))
++			} else {
++				d.signal()
++			}
+ 			d.live.Attempt, d.live.Applied, d.live.Error = r.Attempt, r.Applied, r.Error
+ 			if r.Stats != nil {
+ 				d.live.Stats = r.Stats
+@@ -241,9 +270,11 @@ func (h *adminHub) serveControl(c *Control) {
+ 			}
+ 		}
+ 		var cmd admin.Command
+-		if time.Since(d.viewed) < 12*time.Second && time.Since(poll) >= 5*time.Second {
++		low := d.live.Stats != nil && d.live.Stats.LowPower
++		if (!low && time.Since(d.viewed) < 12*time.Second && time.Since(poll) >= 5*time.Second) || time.Since(poll) >= time.Minute {
+ 			cmd.Poll = true
+ 			poll = time.Now()
++			cmd.Probe = poll.UnixNano()
+ 		}
+ 		if d.disk.Info.Revision > d.live.Attempt {
+ 			snapshot := d.disk.Config
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+new file mode 100644
+index 0000000..2fed61f
+--- /dev/null
++++ b/server/admin_observe.go
+@@ -0,0 +1,181 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++type bucket struct {
++	At                   int64
++	Count, CPUSamples    int
++	CPU, Peak, Load, RTT float64
++	Heap, Available      uint64
++}
++type adminEvent struct {
++	At    int64
++	Kind  string
++	Value int
++}
++type observation struct {
++	Cursor  uint64
++	Events  []adminEvent
++	History []bucket
++}
++
++func (d *device) signal() {
++	d.live.Cursor++
++	if d.changed != nil {
++		close(d.changed)
++		d.changed = nil
++	}
++}
++func (d *device) event(kind string, value int) {
++	d.signal()
++	d.events = append(d.events, adminEvent{time.Now().Unix(), kind, value})
++	if len(d.events) > 128 {
++		d.events = d.events[len(d.events)-128:]
++	}
++}
++func (d *device) sample(s *admin.Stats) {
++	at := time.Now().Unix() / 300 * 300
++	n := len(d.series)
++	if n == 0 || d.series[n-1].At != at {
++		d.series = append(d.series, bucket{At: at})
++	}
++	for len(d.series) > 288 || len(d.series) > 1 && d.series[0].At <= at-86400 {
++		d.series = d.series[1:]
++	}
++	b := &d.series[len(d.series)-1]
++	b.Count++
++	b.Load += (s.Load - b.Load) / float64(b.Count)
++	b.RTT += (d.live.RTT - b.RTT) / float64(b.Count)
++	b.Heap = max(b.Heap, s.Heap)
++	if b.Count == 1 || s.Available < b.Available {
++		b.Available = s.Available
++	}
++	if s.CPUPercent != nil {
++		b.CPUSamples++
++		b.CPU += (*s.CPUPercent - b.CPU) / float64(b.CPUSamples)
++		b.Peak = max(b.Peak, *s.CPUPercent)
++	}
++}
++func (d *device) stateEvents(states []admin.Status) {
++	old := map[[2]string]string{}
++	for _, s := range d.live.States {
++		old[[2]string{s.Type, s.Name}] = s.Phase
++	}
++	for i, s := range states {
++		k := [2]string{s.Type, s.Name}
++		if old[k] != s.Phase {
++			kind := "mapping unavailable"
++			if s.Phase == "running" {
++				kind = "mapping ready"
++			}
++			d.event(kind, i+1)
++		}
++		delete(old, k)
++	}
++	if len(old) > 0 {
++		d.event("mapping removed", len(old))
++	}
++}
++
++// Diagnostic requests reference a known mapping by name only. Never accept
++// an address, URL or command. Use the actual overlay and frp health state.
++func (d *device) diagnose(kind, name string) map[string]any {
++	list := d.disk.Config.Proxies
++	if kind == "visitors" {
++		list = d.disk.Config.Visitors
++	} else if kind != "proxies" {
++		return nil
++	}
++	for _, raw := range list {
++		var e struct {
++			Name, Type string
++			Enabled    *bool
++		}
++		if json.Unmarshal(raw, &e) != nil || e.Name != name {
++			continue
++		}
++		typ := e.Type
++		if kind == "visitors" {
++			typ = "visitor/" + typ
++		}
++		result := "no report"
++		for _, s := range d.live.States {
++			if s.Type == typ && (s.Name == name || s.Name == d.disk.Info.User+"."+name) {
++				result = "mapping unavailable"
++				if s.Phase == "running" {
++					result = "running"
++				} else if strings.Contains(s.Phase, "health") {
++					result = "health check failed"
++				}
++			}
++		}
++		switch {
++		case !d.live.Online:
++			result = "offline"
++		case time.Now().Unix()-d.live.Last > int64(max(60, d.disk.Info.Interval*3)):
++			result = "stale"
++		case d.live.Error != "":
++			result = "apply failed"
++		case d.live.Applied != d.disk.Info.Revision:
++			result = "pending"
++		case e.Enabled != nil && !*e.Enabled:
++			result = "disabled"
++		}
++		return map[string]any{"State": result, "Last": d.live.Last, "RTT": d.live.RTT, "Applied": d.live.Applied, "Desired": d.disk.Info.Revision}
++	}
++	return nil
++}
++func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	h.mu.Lock()
++	d := h.items[q.Get("id")]
++	if d == nil {
++		h.mu.Unlock()
++		fail(w, 404, "unknown device")
++		return
++	}
++	if q.Get("op") == "diagnose" {
++		result := d.diagnose(q.Get("kind"), q.Get("name"))
++		h.mu.Unlock()
++		if result == nil {
++			fail(w, 404, "unknown mapping")
++			return
++		}
++		reply(w, 200, result)
++		return
++	}
++	watch := q.Get("op") == "watch"
++	if watch {
++		d.watched = time.Now()
++	}
++	if cursor, err := strconv.ParseUint(q.Get("after"), 10, 64); err == nil && cursor == d.live.Cursor {
++		if d.changed == nil {
++			d.changed = make(chan struct{})
++		}
++		wait := d.changed
++		h.mu.Unlock()
++		select {
++		case <-r.Context().Done():
++			return
++		case <-wait:
++		case <-time.After(15 * time.Second):
++		}
++		h.mu.Lock()
++	}
++	out := observation{Cursor: d.live.Cursor}
++	if watch {
++		out.Events = append([]adminEvent{}, d.events...)
++		out.History = append([]bucket{}, d.series...)
++	}
++	h.mu.Unlock()
++	reply(w, 200, out)
++}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 9b6a696..582d863 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -81,6 +81,7 @@ func (h *adminHub) flush() error {
+ func validID(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
+ func (d *device) install(v record) {
+ 	d.disk = v
++	d.event("desired", int(v.Info.Revision))
+ 	select {
+ 	case d.wake <- struct{}{}:
+ 	default:
+diff --git a/server/api_router.go b/server/api_router.go
+index f93650c..a68fd6c 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -41,6 +41,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	helper.Router.Use(gate.middleware)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
++		subRouter.HandleFunc("/admin/observe", svr.admin.observe).Methods("GET")
+ 		subRouter.HandleFunc("/admin/tools", svr.admin.tools).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/devices", svr.admin.devices).Methods("GET", "PUT")
+ 	}

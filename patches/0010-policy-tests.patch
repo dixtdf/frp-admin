@@ -1,0 +1,92 @@
+diff --git a/server/admin_features_test.go b/server/admin_features_test.go
+new file mode 100644
+index 0000000..c5d54e4
+--- /dev/null
++++ b/server/admin_features_test.go
+@@ -0,0 +1,86 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/base32"
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++func TestAdminFormats(t *testing.T) {
++	c := &admin.Config{Interval: 35, Proxies: []json.RawMessage{json.RawMessage(`{"name":"web","type":"tcp","localPort":80,"remotePort":8090,"transport":{"useCompression":true},"metadatas":{"id":"007"}}`)}}
++	for _, f := range []string{"json", "yaml", "toml"} {
++		s, err := convert(f, "", c)
++		if err != nil {
++			t.Fatal(err)
++		}
++		restored, err := convert(f, s, nil)
++		if err != nil || !strings.Contains(restored, "007") || !strings.Contains(restored, "8090") {
++			t.Fatalf("%s %s %v", f, s, err)
++		}
++		if _, err := convert(f, "{bad", nil); err == nil {
++			t.Fatal("accepted invalid format")
++		}
++	}
++	schema := v1.AdminSchema()
++	for _, k := range []string{"proxies/tcp", "proxies/xtcp", "proxies/plugin/static_file", "visitors/stcp", "visitors/plugin/virtual_net"} {
++		if schema[k] == nil {
++			t.Fatal(k)
++		}
++	}
++}
++func TestAdminPrivilege(t *testing.T) {
++	secret := base32.StdEncoding.EncodeToString([]byte("12345678901234567890"))
++	g := newAdminGate(v1.WebServerConfig{User: "demo", Password: "abc"})
++	g.accounts.OTP = map[string]string{"demo": secret}
++	if g.basic("demo", "abc") || !g.verify("demo", "287082", time.Unix(59, 0)) || g.verify("demo", "287082", time.Unix(59, 0)) {
++		t.Fatal("TOTP or replay guard")
++	}
++	for _, p := range []Principal{{"a", "operator"}, {"b", "viewer"}} {
++		for _, path := range []string{"/admin/tools?op=backup", "/admin/policy", "/admin/audit", "/debug/pprof/", "/api/proxies"} {
++			if p.allowed(httptest.NewRequest("DELETE", path, nil)) {
++				t.Fatal(path)
++			}
++		}
++	}
++}
++func TestAdminPolicyState(t *testing.T) {
++	h := &adminHub{dir: t.TempDir()}
++	if err := h.openOperations(&v1.ServerConfig{}); err != nil {
++		t.Fatal(err)
++	}
++	id := strings.Repeat("a", 64)
++	h.rules[id] = restriction{Ports: []int{9000}, Domains: []string{"*.example.org"}, Bytes: 25, Proxies: map[string]int64{"one": 10}}
++	if h.free("", 9000, nil, "", h.rules) || h.free("", 0, []string{"TEST.example.org."}, "", h.rules) || !h.free(id, 9000, nil, "", h.rules) {
++		t.Fatal("reservation")
++	}
++	d := &device{disk: record{Info: deviceInfo{ID: id}, Config: admin.Config{Proxies: []json.RawMessage{json.RawMessage(`{"name":"one"}`), json.RawMessage(`{"name":"two"}`)}}}}
++	h.Usage[id] = map[string]usage{"one": {5, 5}}
++	h.enforce(id, d)
++	if len(h.effective(d).Proxies) != 1 {
++		t.Fatal("proxy quota")
++	}
++	h.Usage[id]["two"] = usage{10, 10}
++	h.enforce(id, d)
++	if len(h.effective(d).Proxies) != 0 {
++		t.Fatal("device quota")
++	}
++	clear(h.Usage[id])
++	h.enforce(id, d)
++	if len(h.effective(d).Proxies) != 2 || d.disk.Info.Revision != 3 {
++		t.Fatal("resume")
++	}
++	var changes []incident
++	for _, bad := range []bool{true, true, false, false} {
++		h.incident(id, "quota", bad, &changes)
++	}
++	if len(changes) != 2 || changes[1].Resolved == 0 || changes[1].Count != 2 {
++		t.Fatal(changes)
++	}
++}
