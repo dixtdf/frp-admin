@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 base=Path(__file__).parent
-out=Path('work/feed').resolve()
+out=Path(os.environ.get('ADMIN_FEED','work/feed')).resolve()
 bin_dir=Path(sys.argv[1]).resolve()
 version=sys.argv[2].lstrip('v').replace('-admin.','-r')
 if '-r' not in version:
@@ -39,8 +39,11 @@ def copy(path,src,mode=0o644):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-if not (keys/'usign').exists():
+if (keys/'usign').exists():
+    copy(out/'keys/usign.pub',keys/'usign.pub')
+else:
     run(usign,'-G','-s',keys/'usign','-p',out/'keys/usign.pub','-c','frp-admin '+version)
+    copy(keys/'usign.pub',out/'keys/usign.pub')
     run('openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',keys/'apk.pem')
 run('openssl','ec','-in',keys/'apk.pem','-pubout','-out',out/'keys/frp-admin.pem')
 keyid=sp.check_output([usign,'-F','-p',out/'keys/usign.pub'],text=True).strip()

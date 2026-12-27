@@ -17,6 +17,8 @@ EOF
 sudo cp -r work/feed/keys "$root/keys"
 if [[ $v = 24* ]];then fmt=ipk;else fmt=apk;fi
 sudo cp -r work/feed/$fmt/x86_64 "$root/packages"
+sudo cp -r work/previous/$fmt/x86_64 "$root/previous"
+sudo cp work/feed/version "$root/expected-version"
 sudo cp tests/router-guest.sh "$root/etc/rc.local"
 sudo chmod 755 "$root/etc/rc.local"
 sudo mkdir -p "$root/etc/frp-admin"
@@ -49,10 +51,15 @@ guest 'test -s /etc/frp-admin/device.key && /etc/init.d/frpc-admin restart && sl
 guest 'set -e
 sha256sum /etc/frp-admin/device.key /etc/frp-admin/frp[cs].toml >/tmp/expected
 if command -v opkg; then
- opkg install --force-reinstall /packages/*.ipk
+ usign -V -p /keys/usign.pub -m /packages/Packages
+ opkg install /packages/*.ipk
 else
- apk --no-network --repositories-file /dev/null -X /packages/packages.adb fix --reinstall frpc-admin frps-admin luci-app-frp-admin
+ apk --no-network add --upgrade /packages/*.apk
 fi
+for part in frpc frps luci; do
+ test "$(cat /usr/share/frp-admin/$part.version)" = "$(cat /expected-version)"
+ echo "Upgraded $part to $(cat /expected-version)"
+done
 sha256sum -c /tmp/expected
 for role in frpc frps; do
  test "$(uci get ${role}_admin.main.enabled)" = 1

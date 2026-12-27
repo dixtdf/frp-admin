@@ -45,6 +45,9 @@ jobs:
             done
           done
           python3 packaging/openwrt/build.py work/bin "$TAG"
+      - name: Prepare lower package revision for upgrade tests
+        run: |
+          ADMIN_FEED=work/previous SMOKE=1 python3 packaging/openwrt/build.py work/bin v0.0.1-admin.1
       - name: Install both Debian services
         run: |
           sudo dpkg -i work/feed/deb/*_amd64.deb
