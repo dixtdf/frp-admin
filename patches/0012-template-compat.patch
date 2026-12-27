@@ -1,0 +1,13 @@
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index f96ec1f..d45092d 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -130,7 +130,7 @@ async function build(){
+  }else{
+  const data=await parse()
+  if(mode.value==='source')edits=[{...base.value,Config:JSON.parse(data)}]
+- else edits=props.devices.filter(d=>selected.value.includes(d.ID)).map(d=>baseOf(d,JSON.parse(data,(_k,v)=>typeof v==='string'?v.replaceAll('{clientID}',()=>d.ClientID):v)))
++ else edits=props.devices.filter(d=>selected.value.includes(d.ID)).map(d=>baseOf(d,JSON.parse(data,(_k,v)=>typeof v==='string'?v.split('{clientID}').join(d.ClientID):v)))
+  }
+  await preview(edits)
+ }
