@@ -99,6 +99,20 @@ def browser_check():
         page.get_by_role("button", name="登录").click()
         page.get_by_role("button", name="添加映射").click()
         form = page.get_by_role("dialog")
+        form.get_by_text("更多配置字段", exact=True).click()
+        form.locator("summary").filter(has_text="plugin").first.click()
+        plugin = form.locator("details").filter(has=page.locator("summary",has_text="plugin")).last
+        assert set(plugin.locator("select option").all_text_contents()) >= {
+            "http_proxy", "socks5", "static_file", "unix_domain_socket", "https2http",
+            "https2https", "http2http", "http2https", "tls2raw", "virtual_net"}
+        plugin.locator("select").first.select_option("static_file")
+        plugin.get_by_label("localPath").fill("/srv/example")
+        assert json.loads(form.get_by_label("高级字段").input_value())["plugin"]["localPath"] == "/srv/example"
+        plugin.locator("select").first.select_option("")
+        form.locator("summary").filter(has_text="transport").first.click()
+        form.get_by_label("useEncryption").select_option("true")
+        assert json.loads(form.get_by_label("高级字段").input_value())["transport"]["useEncryption"]
+        form.get_by_text("更多配置字段", exact=True).click()
         form.get_by_label("名称").fill("from-browser")
         form.get_by_label("本地端口").fill("18080")
         form.get_by_label("远程端口", exact=False).fill("18089")
@@ -210,7 +224,12 @@ def browser_check():
         button("EN")
         button("Summary")
         page.get_by_role("button", name="Add proxy", exact=True).wait_for()
+        for _ in range(2):
+            dark = page.evaluate("document.documentElement.classList.contains('dark')")
+            page.locator(".theme-switch").click()
+            page.wait_for_function("previous => document.documentElement.classList.contains('dark') !== previous", arg=dark)
         button("中")
+        print("OK: generated plugin and transport fields, light/dark theme")
         print("OK: Chrome three formats, history, paired STCP forwarding, diagnostics, mobile tabs, language")
         page.get_by_role("button", name="退出登录").click()
         page.get_by_label("用户名").wait_for()
@@ -233,6 +252,9 @@ def operations(a, b):
     edits = [dict(row, Label="batch") for row in snapshot]
     assert len(call("/admin/tools?op=preview", edits)) == 2
     assert call(a)[0]["Label"] == "UI node"
+    stale = [edits[0],dict(edits[1],Revision=9999)]
+    call("/admin/tools?op=apply",stale,status=409)
+    assert call("/admin/devices?id="+edits[0]["ID"])[0]["Revision"] == edits[0]["Revision"]
     call("/admin/tools?op=apply", edits)
     assert all(row["Label"] == "batch" for row in call("/admin/devices"))
     call("/admin/tools?op=apply", snapshot, status=409)
