@@ -510,6 +510,66 @@ transport.wireProtocol = "{wire}"
     wait(lambda: len([s for s in read()["States"] if s["Phase"] == "running"]) == 7)
     wait(lambda: len([s for s in read(b)["States"] if s["Phase"] == "running"]) == 3)
     print("OK: UDP and SUDP transfers, XTCP registered and visitor listener started")
+    full_management()
+
+
+def full_management():
+    path=Path("router.toml")
+    path.write_text("""clientID = "router"
+adminMode = "full"
+adminConfirmSeconds = 12
+adminDestinations = ["127.0.0.1:17029"]
+adminTokens.next = "integration"
+serverAddr = "127.0.0.1"
+serverPort = 17000
+loginFailExit = false
+auth.token = "integration"
+transport.tls.trustedCaFile = "cert.pem"
+[[proxies]]
+name = "local-private"
+type = "stcp"
+secretKey = "fixture-local-key"
+localPort = 18080
+""")
+    proc=start("frpc",str(path))
+    row=wait(lambda: next((d for d in call("/admin/devices") if d["ClientID"]=="router" and d.get("Digest")),None))
+    url="/admin/devices?id="+row["ID"]
+    def state():
+        return call(url+"&config=1")[0]
+    def push(cfg,**options):
+        d=state()
+        return call(url,dict(Revision=d["Revision"],Config=cfg,**options),"PUT")["Revision"]
+    d=state()
+    assert d["Platform"]["Mode"]=="full" and "fixture-local-key" not in json.dumps(d)
+    cfg=d["Config"]
+    cfg["proxies"].append(dict(name="router-web",type="tcp",localPort=18080,remotePort=18233))
+    rev=push(cfg)
+    wait(lambda: state()["Applied"]==rev or state()["Error"])
+    assert not state()["Error"],state()["Error"]
+    wait(lambda: echo(18233))
+    assert "fixture-local-key" in path.read_text() and "router-web" in path.read_text()
+    cfg["common"]["transport"]["poolCount"]=2
+    cfg["common"]["adminCredential"]="next"
+    rev=push(cfg)
+    wait(lambda: state()["Applied"]==rev and echo(18233) and not Path("router.toml.pending").exists())
+    assert state()["Stats"]["Pool"]==2
+    cfg["common"]["serverPort"]=17029
+    rev=push(cfg)
+    wait(lambda: state()["Attempt"]==rev and "rolled back" in state()["Error"])
+    wait(lambda: echo(18233))
+    assert "17029" not in [str(line) for line in path.read_text().splitlines() if line.startswith("serverPort")]
+    cfg["common"]["serverPort"]=17000
+    rev=push(cfg,Digest=state()["Digest"])
+    wait(lambda: state()["Applied"]==rev)
+    stop(proc)
+    path.write_text(path.read_text()+"\n# local edit\n")
+    start("frpc",str(path))
+    wait(lambda: state()["Online"] and state()["Drift"])
+    call(url,dict(Revision=rev,Config=cfg),"PUT",409)
+    rev=push(cfg,Digest=state()["Digest"])
+    wait(lambda: state()["Applied"]==rev and echo(18233))
+    print("OK: full file replacement, protected local secrets, restart, credential alias, connection rollback and drift")
+
 
 
 with tempfile.TemporaryDirectory() as root:

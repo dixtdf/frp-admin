@@ -1,0 +1,1060 @@
+diff --git a/client/admin.go b/client/admin.go
+index e30b401..dd27613 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -4,6 +4,7 @@ package client
+ import (
+ 	"crypto/rand"
+ 	"encoding/hex"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -145,6 +146,17 @@ func (ctl *Control) applyAdmin(s *Service, c admin.Config) error {
+ 			return errors.New("visitor blocked by local start list")
+ 		}
+ 	}
++	if s.common.AdminMode == "full" {
++		if err := ctl.UpdateAllConfigurer(filteredP, filteredV); err != nil {
++			return err
++		}
++		s.cfgMu.Lock()
++		s.proxyCfgs = filteredP
++		s.visitorCfgs = filteredV
++		s.cfgMu.Unlock()
++		ctl.overlay.vs = filteredV
++		return nil
++	}
+ 	next := adminOverlay{filteredP, filteredV}
+ 	if err := next.update(ctl, s.proxyCfgs, s.visitorCfgs); err != nil {
+ 		return err
+@@ -194,11 +206,24 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 	var next, full, resources time.Time
+ 	var previous []admin.Status
+ 	var cpu cpuSample
+-	r := admin.Report{Identity: key}
++	r := admin.Report{Identity: key, Platform: platformInfo(s.common.AdminMode)}
++	isFull := s.common.AdminMode == "full"
++	if isFull {
++		r.Local, r.Digest, err = snapshot(s.configFilePath, s.common)
++		if err != nil {
++			s.localState(true, "invalid full TOML")
++			return
++		}
++		if s.common.AdminInterval >= 5 && s.common.AdminInterval <= 300 {
++			interval = time.Duration(s.common.AdminInterval) * time.Second
++		}
++	}
++	registered := false
++	event := "authenticated"
+ 	period := 2 * time.Second
+ 	if s.common.AdminLowPower {
+ 		period = 10 * time.Second
+-		interval = 60 * time.Second
++		interval = max(interval, 60*time.Second)
+ 	}
+ 	tick := time.NewTicker(period)
+ 	defer tick.Stop()
+@@ -250,11 +275,21 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 		}
+ 		if r.Stats != nil || r.States != nil || !now.Before(next) {
+ 			r.Sequence++
++			if b, _ := json.Marshal(r); len(b) > msg.AdminLimit && r.Local != nil {
++				r.Stats = nil
++				r.States = nil
++				full = time.Time{}
++				resources = time.Time{}
++			}
+ 			if err := ctl.msgDispatcher.SendAdmin(&r); err != nil {
+ 				ctl.xl.Warnf("admin report stopped: %v", err)
+ 				return
+ 			}
++			s.reportState(registered, r, states, event)
++			event = ""
+ 			r.Identity = ""
++			r.Local = nil
++			r.Platform = nil
+ 			r.Echo = 0
+ 			next = now.Add(interval)
+ 		}
+@@ -267,13 +302,49 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 				ctl.xl.Warnf("admin registration failed: %s", cmd.Reason)
+ 				return
+ 			}
++			if cmd.Accepted && !registered {
++				registered = true
++				event = "registered"
++				if isFull {
++					transactionMu.Lock()
++					t := trial(s.configFilePath)
++					if t.Version > 0 && r.Digest == t.After {
++						if os.Remove(s.configFilePath+".pending") == nil {
++							r.Applied = t.Version
++							event = "confirmed"
++							if cmd.Version == t.Version {
++								cmd.BaseDigest = r.Digest
++							}
++						}
++					}
++					transactionMu.Unlock()
++				}
++				next = time.Time{}
++			}
+ 			if cmd.Poll {
+ 				r.Echo = cmd.Probe
+ 				resources = time.Time{}
+ 			}
+ 			if cmd.Config != nil && cmd.Version > r.Attempt {
+ 				r.Attempt = cmd.Version
+-				if err := ctl.applyAdmin(s, *cmd.Config); err != nil {
++				var applyErr error
++				if isFull {
++					applyErr = ctl.applyFile(s, cmd)
++					if applyErr == ErrAdminReload {
++						s.localState(false, "restarting")
++						return
++					}
++					if applyErr == nil {
++						r.Local, r.Digest, _ = snapshot(s.configFilePath, s.common)
++					}
++				} else if cmd.Config.Common != nil {
++					applyErr = errors.New("requires full mode")
++				} else {
++					applyErr = ctl.applyAdmin(s, *cmd.Config)
++				}
++				event = "applied"
++				if err := applyErr; err != nil {
++					event = "apply failed"
+ 					r.Error = err.Error()
+ 				} else {
+ 					r.Applied = cmd.Version
+diff --git a/client/admin_file.go b/client/admin_file.go
+new file mode 100644
+index 0000000..d6f1af7
+--- /dev/null
++++ b/client/admin_file.go
+@@ -0,0 +1,342 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	"github.com/fatedier/frp/pkg/config"
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/pkg/config/v1/validation"
++	"github.com/pelletier/go-toml/v2"
++)
++
++var ErrAdminReload = errors.New("restart managed client")
++var transactionMu sync.Mutex
++var invalidFile = errors.New("standalone canonical TOML required")
++var fileConflict = errors.New("local configuration changed; reload and reconcile")
++var rejected = errors.New("configuration rolled back; publish a new revision")
++
++type fileTrial struct {
++	Version       uint64
++	Before, After string
++	Deadline      int64
++	Starts        int
++}
++
++func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
++func trial(path string) fileTrial {
++	var t fileTrial
++	if b, err := os.ReadFile(path + ".pending"); err == nil {
++		_ = json.Unmarshal(b, &t)
++	}
++	return t
++}
++func storeTrial(path string, t fileTrial) error {
++	b, _ := json.Marshal(t)
++	return admin.Replace(path+".pending", b)
++}
++func rollback(path string, t fileTrial) error {
++	old, err := os.ReadFile(path + ".1")
++	if err != nil || digest(old) != t.Before {
++		return errors.New("cannot verify backup")
++	}
++	now, err := os.ReadFile(path)
++	if err != nil || digest(now) != t.After && digest(now) != t.Before {
++		return fileConflict
++	}
++	if err = admin.Replace(path+".rejected", []byte(strconv.FormatUint(t.Version, 10))); err != nil {
++		return err
++	}
++	if err = admin.Replace(path, old); err != nil {
++		return err
++	}
++	return os.Remove(path + ".pending")
++}
++func RecoverAdminFile(path string, failed bool) (bool, error) {
++	transactionMu.Lock()
++	defer transactionMu.Unlock()
++	t := trial(path)
++	if t.Version == 0 {
++		return false, nil
++	}
++	if failed || t.Starts >= 1 || time.Now().Unix() >= t.Deadline {
++		return true, rollback(path, t)
++	}
++	t.Starts++
++	return false, storeTrial(path, t)
++}
++func (s *Service) adminWatch(ctx context.Context) {
++	path := s.configFilePath
++	transactionMu.Lock()
++	t := trial(path)
++	transactionMu.Unlock()
++	if path == "" || t.Version == 0 || s.common.AdminMode != "full" {
++		return
++	}
++	select {
++	case <-ctx.Done():
++		return
++	case <-time.After(time.Until(time.Unix(t.Deadline, 0))):
++		transactionMu.Lock()
++		defer transactionMu.Unlock()
++		if trial(path) == t && rollback(path, t) == nil {
++			s.cancel(ErrAdminReload)
++		}
++	}
++}
++func (s *Service) AdminReload() bool {
++	return s.ctx != nil && errors.Is(context.Cause(s.ctx), ErrAdminReload)
++}
++
++func profile(c *v1.ClientCommonConfig) *admin.Settings {
++	l := c.Transport
++	return &admin.Settings{Address: c.ServerAddr, Port: c.ServerPort, DNS: c.DNSServer, STUN: c.NatHoleSTUNServer,
++		LowPower: c.AdminLowPower, Credential: c.AdminCredential, Level: c.Log.Level, Start: c.Start, UDP: c.UDPPacketSize,
++		Transport: admin.Link{Protocol: l.Protocol, Wire: l.WireProtocol, Dial: l.DialServerTimeout, Keep: l.DialServerKeepAlive, Pool: l.PoolCount, Mux: l.TCPMux != nil && *l.TCPMux, MuxKeep: l.TCPMuxKeepaliveInterval, Heartbeat: l.HeartbeatInterval, Timeout: l.HeartbeatTimeout}}
++}
++func managedDocument(path string) ([]byte, map[string]any, error) {
++	if strings.ToLower(filepath.Ext(path)) != ".toml" {
++		return nil, nil, invalidFile
++	}
++	b, e := os.ReadFile(path)
++	var obj map[string]any
++	if e != nil || len(b) > 96<<10 || bytes.Contains(b, []byte("{{")) || toml.Unmarshal(b, &obj) != nil || obj["adminMode"] != "full" {
++		return nil, nil, invalidFile
++	}
++	return b, obj, nil
++}
++func object(v any) map[string]any {
++	m, _ := v.(map[string]any)
++	if m == nil {
++		return map[string]any{}
++	}
++	return m
++}
++func rows(v any) []any { a, _ := v.([]any); return a }
++
++const masked = "__FRP_LOCAL_SECRET__"
++
++func protect(m, old map[string]any, restore bool) error {
++	for key, v := range m {
++		k := strings.ToLower(key)
++		switch x := v.(type) {
++		case map[string]any:
++			if e := protect(x, object(old[key]), restore); e != nil {
++				return e
++			}
++		case []any:
++			for i, item := range x {
++				var prev any
++				if i < len(rows(old[key])) {
++					prev = rows(old[key])[i]
++				}
++				if e := protect(object(item), object(prev), restore); e != nil {
++					return e
++				}
++			}
++		case string:
++			if restore {
++				if x == masked {
++					if prev, ok := old[key].(string); ok {
++						m[key] = prev
++					} else {
++						return errors.New("missing local secret")
++					}
++				}
++			} else if strings.Contains(k, "password") || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.HasSuffix(k, "key") || k == "authorization" || k == "value" || k == "cookie" {
++				m[key] = masked
++			}
++		}
++	}
++	return nil
++}
++func snapshot(path string, c *v1.ClientCommonConfig) (*admin.Config, string, error) {
++	b, obj, e := managedDocument(path)
++	if e != nil {
++		return nil, "", e
++	}
++	out := &admin.Config{Common: profile(c), Interval: c.AdminInterval}
++	for key, list := range map[string]*[]json.RawMessage{"proxies": &out.Proxies, "visitors": &out.Visitors} {
++		for _, item := range rows(obj[key]) {
++			m := object(item)
++			_ = protect(m, nil, false)
++			for _, field := range []string{"metadatas", "annotations", "requestHeaders", "responseHeaders"} {
++				for k, v := range object(m[field]) {
++					if _, ok := v.(string); ok {
++						object(m[field])[k] = masked
++					} else {
++						for n := range object(v) {
++							object(v)[n] = masked
++						}
++					}
++				}
++			}
++			raw, _ := json.Marshal(m)
++			*list = append(*list, raw)
++		}
++	}
++	return out, digest(b), nil
++}
++func stageDocument(obj map[string]any, c *admin.Config) ([]byte, error) {
++	p := c.Common
++	m := object(obj["transport"])
++	b, _ := json.Marshal(p.Transport)
++	if json.Unmarshal(b, &m) != nil {
++		return nil, invalidFile
++	}
++	obj["transport"] = m
++	obj["serverAddr"], obj["serverPort"] = p.Address, p.Port
++	obj["adminLowPower"], obj["adminCredential"], obj["adminInterval"] = p.LowPower, p.Credential, c.Interval
++	obj["dnsServer"], obj["natHoleStunServer"], obj["udpPacketSize"] = p.DNS, p.STUN, p.UDP
++	delete(obj, "start")
++	if len(p.Start) > 0 {
++		obj["start"] = p.Start
++	}
++	log := object(obj["log"])
++	log["level"] = p.Level
++	obj["log"] = log
++	for key, list := range map[string]*[]json.RawMessage{"proxies": &c.Proxies, "visitors": &c.Visitors} {
++		prev := map[string]map[string]any{}
++		for _, v := range rows(obj[key]) {
++			item := object(v)
++			prev[fmt.Sprint(item["type"], "/", item["name"])] = item
++		}
++		entries := []map[string]any{}
++		for i, raw := range *list {
++			var item map[string]any
++			if json.Unmarshal(raw, &item) != nil {
++				return nil, invalidFile
++			}
++			if e := protect(item, prev[fmt.Sprint(item["type"], "/", item["name"])], true); e != nil {
++				return nil, e
++			}
++			entries = append(entries, item)
++			(*list)[i], _ = json.Marshal(item)
++		}
++		obj[key] = entries
++	}
++	data, e := toml.Marshal(obj)
++	if e != nil || len(data) > 96<<10 || bytes.Contains(data, []byte("{{")) {
++		return nil, invalidFile
++	}
++	return data, nil
++}
++func rotate(path string, b []byte) error {
++	for n := 2; n >= 1; n-- {
++		prev := path + "." + strconv.Itoa(n)
++		if data, err := os.ReadFile(prev); err == nil {
++			if err = admin.Replace(path+"."+strconv.Itoa(n+1), data); err != nil {
++				return err
++			}
++		}
++	}
++	return admin.Replace(path+".1", b)
++}
++
++func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
++	transactionMu.Lock()
++	defer transactionMu.Unlock()
++	path := s.configFilePath
++	if err := os.Mkdir(path+".lock", 0700); err != nil {
++		return errors.New("file busy")
++	}
++	defer os.Remove(path + ".lock")
++	cfg := *cmd.Config
++	p := cfg.Common
++	if p == nil || p.Validate() != nil {
++		return invalidFile
++	}
++	if f, _ := os.ReadFile(path + ".rejected"); string(f) == strconv.FormatUint(cmd.Version, 10) {
++		return rejected
++	}
++	old, obj, e := managedDocument(path)
++	if e != nil {
++		return e
++	}
++	if cmd.BaseDigest != digest(old) {
++		return fileConflict
++	}
++	if (p.Address != s.common.ServerAddr || p.Port != s.common.ServerPort) && !slices.Contains(s.common.AdminDestinations, net.JoinHostPort(p.Address, strconv.Itoa(p.Port))) {
++		return errors.New("destination not approved locally")
++	}
++	next, e := stageDocument(obj, &cfg)
++	if e != nil {
++		return e
++	}
++	tmp := path + ".check.toml"
++	if admin.Replace(tmp, next) != nil {
++		return errors.New("cannot stage configuration")
++	}
++	defer os.Remove(tmp)
++	result, e := config.LoadClientConfigResult(tmp, true)
++	if e != nil || !managedClient(result.Common) || result.Common.AdminMode != "full" {
++		return invalidFile
++	}
++	_, e = validation.ValidateAllClientConfig(result.Common, config.CompleteProxyConfigurers(result.Proxies), config.CompleteVisitorConfigurers(result.Visitors), s.unsafeFeatures)
++	if e != nil {
++		return errors.New("client validation failed")
++	}
++	for _, p := range result.Proxies {
++		base := p.GetBaseConfig()
++		if !approvedPaths(s.common.AdminPluginPaths, base.Plugin.ClientPluginOptions) || base.Plugin.Type != "" && !slices.Contains(s.common.AdminPlugins, base.Plugin.Type) {
++			return errors.New("plugin not approved locally")
++		}
++	}
++	for _, v := range result.Visitors {
++		if k := v.GetBaseConfig().Plugin.Type; k != "" && !slices.Contains(s.common.AdminPlugins, k) {
++			return errors.New("visitor plugin not approved locally")
++		}
++	}
++	restart := !reflect.DeepEqual(profile(result.Common), profile(s.common))
++	if restart && trial(path).Version != 0 {
++		return errors.New("trial pending")
++	}
++	changed := !bytes.Equal(old, next)
++	if changed {
++		if e = rotate(path, old); e != nil {
++			return errors.New("cannot back up configuration")
++		}
++		if restart {
++			ttl := s.common.AdminConfirmSeconds
++			if ttl < 10 || ttl > 300 {
++				ttl = 90
++			}
++			if storeTrial(path, fileTrial{cmd.Version, digest(old), digest(next), time.Now().Unix() + int64(ttl), 0}) != nil {
++				return errors.New("cannot start trial")
++			}
++		}
++		if admin.Replace(path, next) != nil {
++			_ = os.Remove(path + ".pending")
++			return errors.New("cannot replace configuration")
++		}
++		_ = os.Remove(path + ".rejected")
++	}
++	if restart {
++		s.cancel(ErrAdminReload)
++		return ErrAdminReload
++	}
++	cfg.Proxies = slices.DeleteFunc(cfg.Proxies, func(raw json.RawMessage) bool {
++		var p struct{ Name string }
++		_ = json.Unmarshal(raw, &p)
++		return cmd.Paused["*"] || cmd.Paused[p.Name]
++	})
++	if e = ctl.applyAdmin(s, cfg); e != nil && changed {
++		_ = admin.Replace(path, old)
++	}
++	return e
++}
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+new file mode 100644
+index 0000000..aab6765
+--- /dev/null
++++ b/client/admin_platform.go
+@@ -0,0 +1,66 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"fmt"
++	"github.com/fatedier/frp/pkg/admin"
++	"os"
++	"strings"
++)
++
++func platformInfo(mode string) *admin.Platform {
++	if mode == "" {
++		mode = "merge"
++	}
++	p := &admin.Platform{Mode: mode}
++	read := func(path string) string { b, _ := os.ReadFile(path); return strings.TrimSpace(string(b)) }
++	if release := read("/etc/openwrt_release"); release != "" {
++		fields := map[string]string{}
++		for line := range strings.SplitSeq(release, "\n") {
++			k, v, _ := strings.Cut(line, "=")
++			fields[k] = strings.Trim(v, "'\"")
++		}
++		p.Distribution = fields["DISTRIB_ID"]
++		p.Firmware = fields["DISTRIB_RELEASE"]
++		p.Architecture = fields["DISTRIB_ARCH"]
++		p.Target = fields["DISTRIB_TARGET"]
++		p.Model = read("/tmp/sysinfo/model")
++		p.Manager = "opkg"
++		if _, e := os.Stat("/usr/bin/apk"); e == nil {
++			p.Manager = "apk"
++		}
++		p.LuCI = read("/usr/share/frp-admin/luci.version")
++	}
++	p.Package = read("/usr/share/frp-admin/frpc.version")
++	return p
++}
++func (s *Service) localState(online bool, event string) {
++	if os.Getenv("FRP_ADMIN_STATUS") == "" {
++		return
++	}
++	state := admin.LocalStatus{Online: online, Mode: s.common.AdminMode, ClientID: s.common.ClientID, Server: fmt.Sprintf("%s:%d", s.common.ServerAddr, s.common.ServerPort)}
++	if !online {
++		state.Error = event
++	}
++	admin.StoreStatus(state, event)
++}
++func (s *Service) reportState(registered bool, r admin.Report, states []admin.Status, event string) {
++	if os.Getenv("FRP_ADMIN_STATUS") == "" {
++		return
++	}
++	state := admin.LocalStatus{Online: true, Registered: registered, Mode: s.common.AdminMode, Applied: r.Applied, ClientID: s.common.ClientID, Server: fmt.Sprintf("%s:%d", s.common.ServerAddr, s.common.ServerPort)}
++	for _, entry := range states {
++		if entry.Phase == "running" {
++			state.Proxies++
++		} else {
++			state.Failed++
++		}
++	}
++	if r.Error != "" {
++		state.Error = "apply failed"
++		if r.Error == rejected.Error() {
++			state.Error = "rolled back"
++		}
++	}
++	admin.StoreStatus(state, event)
++}
+diff --git a/client/service.go b/client/service.go
+index e923a77..fb403d0 100644
+--- a/client/service.go
++++ b/client/service.go
+@@ -257,6 +257,8 @@ func (svr *Service) Run(ctx context.Context) error {
+ 	svr.lifecycleMu.Unlock()
+ 	defer cancel(nil)
+ 	defer svr.stop()
++	go svr.adminWatch(ctx)
++	svr.localState(false, "starting")
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+ 	}
+@@ -330,6 +332,7 @@ func (svr *Service) keepControllerWorking() {
+ 		return
+ 	}
+ 	<-ctl.Done()
++	svr.localState(false, "disconnected")
+ 
+ 	// There is a situation where the login is successful but due to certain reasons,
+ 	// the control immediately exits. It is necessary to limit the frequency of reconnection in this case.
+@@ -344,6 +347,7 @@ func (svr *Service) keepControllerWorking() {
+ 		svr.ctlMu.RUnlock()
+ 		if ctl != nil {
+ 			<-ctl.Done()
++			svr.localState(false, "disconnected")
+ 			return false, errors.New("control is closed and try another loop")
+ 		}
+ 		// If the control is nil, it means that the login failed and the service is also closed.
+@@ -377,6 +381,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
+ 		}
+ 		sessionCtx, err := dialer.Dial(svr.runID)
+ 		if err != nil {
++			svr.localState(false, "login failed")
+ 			xl.Warnf("connect to server error: %v", err)
+ 			if firstLoginExit {
+ 				svr.cancel(cancelErr{Err: err})
+@@ -406,6 +411,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
+ 		visitorCfgs := svr.visitorCfgs
+ 		svr.cfgMu.RUnlock()
+ 
++		svr.localState(true, "connected")
+ 		ctl.installAdmin(svr)
+ 		ctl.Run(proxyCfgs, visitorCfgs)
+ 		// close and replace previous control
+diff --git a/cmd/frpc/sub/root.go b/cmd/frpc/sub/root.go
+index 8a0f184..2871edd 100644
+--- a/cmd/frpc/sub/root.go
++++ b/cmd/frpc/sub/root.go
+@@ -120,6 +120,25 @@ func handleTermSignal(svr *client.Service) {
+ }
+ 
+ func runClient(cfgFilePath string, unsafeFeatures *security.UnsafeFeatures) error {
++	for {
++		if _, err := client.RecoverAdminFile(cfgFilePath, false); err != nil {
++			return err
++		}
++		err := runConfiguredClient(cfgFilePath, unsafeFeatures)
++		if err == client.ErrAdminReload {
++			continue
++		}
++		if err != nil {
++			if restored, e := client.RecoverAdminFile(cfgFilePath, true); e != nil {
++				return e
++			} else if restored {
++				continue
++			}
++		}
++		return err
++	}
++}
++func runConfiguredClient(cfgFilePath string, unsafeFeatures *security.UnsafeFeatures) error {
+ 	// Load configuration
+ 	result, err := config.LoadClientConfigResult(cfgFilePath, strictConfigMode)
+ 	if err != nil {
+@@ -208,5 +227,9 @@ func startServiceWithAggregator(
+ 	if shouldGracefulClose {
+ 		go handleTermSignal(svr)
+ 	}
+-	return svr.Run(context.Background())
++	err = svr.Run(context.Background())
++	if svr.AdminReload() {
++		return client.ErrAdminReload
++	}
++	return err
+ }
+diff --git a/pkg/admin/local_status.go b/pkg/admin/local_status.go
+new file mode 100644
+index 0000000..cd92fe2
+--- /dev/null
++++ b/pkg/admin/local_status.go
+@@ -0,0 +1,64 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++)
++
++// Write the local procd status to tmpfs, never the persistent config directory.
++type LocalStatus struct {
++	Online     bool     `json:"online"`
++	Registered bool     `json:"registered"`
++	Applied    uint64   `json:"applied"`
++	Proxies    int      `json:"proxies"`
++	Failed     int      `json:"failed"`
++	Uptime     int64    `json:"uptime"`
++	Mode       string   `json:"mode"`
++	ClientID   string   `json:"clientID"`
++	Server     string   `json:"server"`
++	Error      string   `json:"error"`
++	Events     []string `json:"events"`
++}
++
++var localMu sync.Mutex
++var started = time.Now()
++var events []string
++
++func StoreStatus(s LocalStatus, event string) {
++	path := os.Getenv("FRP_ADMIN_STATUS")
++	if path == "" {
++		return
++	}
++	localMu.Lock()
++	defer localMu.Unlock()
++	if event != "" {
++		events = append(events, time.Now().Format(time.RFC3339)+" "+event)
++		events = events[max(0, len(events)-32):]
++	}
++	s.Events = events
++	s.Uptime = int64(time.Since(started).Seconds())
++	data, _ := json.Marshal(s)
++	_ = Replace(path, data)
++}
++func Replace(path string, data []byte) error {
++	f, err := os.CreateTemp(filepath.Dir(path), ".frp-")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	_, err = f.Write(data)
++	if err == nil {
++		err = f.Sync()
++	}
++	if e := f.Close(); err == nil {
++		err = e
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(f.Name(), path)
++}
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index f129c7a..f05d8df 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -10,17 +10,21 @@ import (
+ )
+ 
+ type Config struct {
++	Common   *Settings         `json:"common,omitempty"`
+ 	Proxies  []json.RawMessage `json:"proxies"`
+ 	Visitors []json.RawMessage `json:"visitors"`
+ 	Interval int               `json:"interval"`
+ }
+ type Command struct {
+-	Probe   int64
+-	Version uint64
+-	Config  *Config
+-	Poll    bool
+-	Hello   bool
+-	Reason  string
++	Accepted   bool
++	BaseDigest string
++	Paused     map[string]bool
++	Probe      int64
++	Version    uint64
++	Config     *Config
++	Poll       bool
++	Hello      bool
++	Reason     string
+ }
+ type Status struct {
+ 	Name, Type, Phase, Error, Remote string
+@@ -41,6 +45,9 @@ type Stats struct {
+ 	Addresses                                   []string
+ }
+ type Report struct {
++	Local                      *Config   `json:",omitempty"`
++	Digest                     string    `json:",omitempty"`
++	Platform                   *Platform `json:",omitempty"`
+ 	Echo                       int64
+ 	Identity                   string `json:",omitempty"`
+ 	Sequence, Applied, Attempt uint64
+@@ -50,6 +57,11 @@ type Report struct {
+ }
+ 
+ func (c Config) Decode() ([]v1.ProxyConfigurer, []v1.VisitorConfigurer, error) {
++	if c.Common != nil {
++		if err := c.Common.Validate(); err != nil {
++			return nil, nil, err
++		}
++	}
+ 	if c.Interval != 0 && (c.Interval < 5 || c.Interval > 300) {
+ 		return nil, nil, errors.New("report interval must be 5..300 seconds")
+ 	}
+diff --git a/pkg/admin/settings.go b/pkg/admin/settings.go
+new file mode 100644
+index 0000000..53c24c8
+--- /dev/null
++++ b/pkg/admin/settings.go
+@@ -0,0 +1,58 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++	"errors"
++	"net"
++	"slices"
++	"strings"
++)
++
++// Only runtime options. Paths, local privileges, trust anchors, client identity,
++// authentication material and listeners cannot be replaced by a remote peer.
++type Settings struct {
++	Address    string   `json:"serverAddr"`
++	Port       int      `json:"serverPort"`
++	DNS        string   `json:"dnsServer,omitempty"`
++	STUN       string   `json:"natHoleStunServer,omitempty"`
++	LowPower   bool     `json:"adminLowPower"`
++	Credential string   `json:"adminCredential,omitempty"`
++	Level      string   `json:"logLevel"`
++	Start      []string `json:"start,omitempty"`
++	UDP        int64    `json:"udpPacketSize"`
++	Transport  Link     `json:"transport"`
++}
++type Link struct {
++	Protocol  string `json:"protocol"`
++	Wire      string `json:"wireProtocol"`
++	Dial      int64  `json:"dialServerTimeout"`
++	Keep      int64  `json:"dialServerKeepalive"`
++	Pool      int    `json:"poolCount"`
++	Mux       bool   `json:"tcpMux"`
++	MuxKeep   int64  `json:"tcpMuxKeepaliveInterval"`
++	Heartbeat int64  `json:"heartbeatInterval"`
++	Timeout   int64  `json:"heartbeatTimeout"`
++}
++
++func (c *Settings) Validate() error {
++	l := c.Transport
++	if c.Address == "" || strings.ContainsAny(c.Address, " /\t\n") || c.Port < 1 || c.Port > 65535 || len(c.Address) > 255 || c.UDP < 1 || c.UDP > 65535 {
++		return errors.New("invalid endpoint or packet size")
++	}
++	if !slices.Contains([]string{"tcp", "quic", "kcp", "websocket", "wss"}, l.Protocol) || !slices.Contains([]string{"v1", "v2"}, l.Wire) || l.Pool < 0 || l.Pool > 1024 || l.Dial < 1 || l.Dial > 300 || l.Keep < -1 || l.MuxKeep < -1 || l.Heartbeat < -1 || l.Timeout < -1 {
++		return errors.New("invalid transport")
++	}
++	if c.DNS != "" && net.ParseIP(c.DNS) == nil {
++		if _, _, err := net.SplitHostPort(c.DNS); err != nil {
++			return errors.New("invalid DNS server")
++		}
++	}
++	if !slices.Contains([]string{"trace", "debug", "info", "warn", "error"}, c.Level) {
++		return errors.New("invalid log level")
++	}
++	return nil
++}
++
++type Platform struct {
++	Mode, Distribution, Firmware, Model, Target, Architecture, Manager, LuCI, Package string
++}
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index 4d9be23..0a72eeb 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -15,6 +15,7 @@
+ package v1
+ 
+ import (
++	"fmt"
+ 	"os"
+ 
+ 	"github.com/samber/lo"
+@@ -30,11 +31,17 @@ type ClientConfig struct {
+ }
+ 
+ type ClientCommonConfig struct {
+-	AdminPluginPaths []string `json:"adminPluginPaths,omitempty"`
+-	AdminKeyFile     string   `json:"adminKeyFile,omitempty"`
+-	AdminPlugins     []string `json:"adminPlugins,omitempty"`
+-	AdminLowPower    bool     `json:"adminLowPower,omitempty"`
+-	AdminDisabled    bool     `json:"adminDisabled,omitempty"`
++	AdminPluginPaths    []string          `json:"adminPluginPaths,omitempty"`
++	AdminKeyFile        string            `json:"adminKeyFile,omitempty"`
++	AdminPlugins        []string          `json:"adminPlugins,omitempty"`
++	AdminMode           string            `json:"adminMode,omitempty"`
++	AdminDestinations   []string          `json:"adminDestinations,omitempty"`
++	AdminTokens         map[string]string `json:"adminTokens,omitempty"`
++	AdminCredential     string            `json:"adminCredential,omitempty"`
++	AdminConfirmSeconds int               `json:"adminConfirmSeconds,omitempty"`
++	AdminInterval       int               `json:"adminInterval,omitempty"`
++	AdminLowPower       bool              `json:"adminLowPower,omitempty"`
++	AdminDisabled       bool              `json:"adminDisabled,omitempty"`
+ 	APIMetadata
+ 
+ 	Auth AuthClientConfig `json:"auth,omitempty"`
+@@ -89,6 +96,23 @@ type ClientCommonConfig struct {
+ }
+ 
+ func (c *ClientCommonConfig) Complete() error {
++	switch c.AdminMode {
++	case "local":
++		c.AdminDisabled = true
++	case "", "merge", "full":
++	default:
++		return fmt.Errorf("invalid adminMode")
++	}
++	if c.AdminCredential != "" {
++		token := c.AdminTokens[c.AdminCredential]
++		if token == "" || c.Auth.TokenSource != nil || c.Auth.Method == "oidc" {
++			return fmt.Errorf("invalid local credential alias")
++		}
++		c.Auth.Token = token
++	}
++	if c.AdminMode == "full" && (len(c.IncludeConfigFiles) > 0 || c.Store.IsEnabled()) {
++		return fmt.Errorf("full mode requires standalone TOML without includes or store")
++	}
+ 	c.ServerAddr = util.EmptyOr(c.ServerAddr, "0.0.0.0")
+ 	c.ServerPort = util.EmptyOr(c.ServerPort, 7000)
+ 	c.LoginFailExit = util.EmptyOr(c.LoginFailExit, new(true))
+diff --git a/server/admin.go b/server/admin.go
+index 695a287..9532648 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -23,6 +23,9 @@ import (
+ 
+ type adminReport = admin.Report
+ type deviceInfo struct {
++	Platform                                                            *admin.Platform
++	Digest                                                              string
++	Drift                                                               bool
+ 	Tags                                                                []string
+ 	ID, User, ClientID, Host, OS, Arch, IP, Version, Wire, Label, Group string
+ 	Registered, Connected                                               int64
+@@ -30,6 +33,8 @@ type deviceInfo struct {
+ 	Interval                                                            int
+ }
+ type record struct {
++	Local       *admin.Config
++	BaseDigest  string
+ 	History     []revision
+ 	Info        deviceInfo
+ 	Fingerprint string
+@@ -250,6 +255,30 @@ func (h *adminHub) serveControl(c *Control) {
+ 		wake = d.wake
+ 		if r.Sequence > 0 {
+ 			d.live.Last = time.Now().Unix()
++			if r.Platform != nil || r.Local != nil {
++				v := d.disk
++				if r.Platform != nil {
++					v.Info.Platform = r.Platform
++				}
++				if r.Local != nil && r.Local.Common != nil && validID(r.Digest) {
++					if _, _, err := r.Local.Decode(); err == nil {
++						v.Local = r.Local
++						v.Info.Digest = r.Digest
++						if v.Info.Revision == 0 {
++							v.Config = *r.Local
++							v.BaseDigest = r.Digest
++							v.Info.Interval = r.Local.Interval
++						}
++						if r.Applied == v.Info.Revision && r.Applied != 0 {
++							v.BaseDigest = r.Digest
++						}
++						v.Info.Drift = v.BaseDigest != r.Digest
++					}
++				}
++				if h.store(v) == nil {
++					d.disk = v
++				}
++			}
+ 			if r.Echo > 0 && r.Echo == poll.UnixNano() {
+ 				d.live.RTT = float64(time.Since(poll).Microseconds()) / 1000
+ 			}
+@@ -280,6 +309,7 @@ func (h *adminHub) serveControl(c *Control) {
+ 			}
+ 		}
+ 		var cmd admin.Command
++		cmd.Accepted = r.Sequence == 1
+ 		low := d.live.Stats != nil && d.live.Stats.LowPower
+ 		if (!low && time.Since(d.viewed) < 12*time.Second && time.Since(poll) >= 5*time.Second) || time.Since(poll) >= time.Minute {
+ 			cmd.Poll = true
+@@ -288,11 +318,16 @@ func (h *adminHub) serveControl(c *Control) {
+ 		}
+ 		if d.disk.Info.Revision > d.live.Attempt {
+ 			snapshot := h.effective(d)
++			if d.disk.Info.Platform != nil && d.disk.Info.Platform.Mode == "full" {
++				snapshot = d.disk.Config
++				cmd.BaseDigest = d.disk.BaseDigest
++				cmd.Paused = h.blocked[d.disk.Info.ID]
++			}
+ 			cmd.Config = &snapshot
+ 			cmd.Version = d.disk.Info.Revision
+ 		}
+ 		h.mu.Unlock()
+-		if cmd.Poll || cmd.Config != nil {
++		if cmd.Accepted || cmd.Poll || cmd.Config != nil {
+ 			if c.msgDispatcher.SendAdmin(cmd) != nil {
+ 				return
+ 			}
+@@ -301,6 +336,7 @@ func (h *adminHub) serveControl(c *Control) {
+ }
+ 
+ type deviceView struct {
++	Local                          *admin.Config `json:",omitempty"`
+ 	Connections, TodayIn, TodayOut int64
+ 	deviceInfo
+ 	runtimeInfo
+@@ -327,6 +363,7 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 				if r.URL.Query().Get("config") == "1" && actor(r).Role != "viewer" {
+ 					cfg := d.disk.Config
+ 					view.Config = &cfg
++					view.Local = d.disk.Local
+ 				}
+ 			} else {
+ 				view.States = nil
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 2c28cb9..6d62fac 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -10,6 +10,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/fatedier/frp/pkg/admin"
+ 	"github.com/fatedier/frp/pkg/metrics/mem"
+ )
+ 
+@@ -124,9 +125,13 @@ func delta(now, prev int64) int64 {
+ 	return now - prev
+ }
+ func (h *adminHub) collect() {
++	total := 0
+ 	counts := map[string]map[string]usage{}
+ 	for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
+ 		for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++			if p.LastStartAt > p.LastCloseAt {
++				total++
++			}
+ 			id := identity(p.User, p.ClientID)
+ 			if counts[id] == nil {
+ 				counts[id] = map[string]usage{}
+@@ -136,6 +141,7 @@ func (h *adminHub) collect() {
+ 	}
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
++	admin.StoreStatus(admin.LocalStatus{Online: true, Proxies: total, Mode: "frps"}, "")
+ 	h.rollDay()
+ 	changes := []incident{}
+ 	for id, d := range h.items {
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 550b6a8..6eeb5e2 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -39,6 +39,7 @@ type revision struct {
+ 	Config       admin.Config
+ }
+ type editRequest struct {
++	Digest       string
+ 	ID           string
+ 	Revision     uint64
+ 	Label, Group string
+@@ -129,6 +130,25 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			fail(w, 400, "no previous revision")
+ 			return
+ 		}
++		if i.Platform != nil && i.Platform.Mode == "full" {
++			if !validID(i.Digest) || i.Drift && q.Digest != i.Digest || q.Digest != "" && q.Digest != i.Digest {
++				fail(w, 409, "local configuration changed; reload before replacing")
++				return
++			}
++			if q.Config.Common == nil {
++				copy := *q.Config
++				copy.Common = v.Config.Common
++				q.Config = &copy
++			}
++			if q.Config.Common == nil {
++				fail(w, 422, "missing runtime settings")
++				return
++			}
++			v.BaseDigest = i.Digest
++		} else if q.Config.Common != nil {
++			fail(w, 422, "full mode required")
++			return
++		}
+ 		if _, _, e := q.Config.Decode(); e != nil {
+ 			fail(w, 422, e.Error())
+ 			return
+@@ -262,7 +282,7 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 		for id, d := range h.items {
+ 			i := d.disk.Info
+ 			c := d.disk.Config
+-			snapshot = append(snapshot, editRequest{id, i.Revision, i.Label, i.Group, i.Tags, &c, false})
++			snapshot = append(snapshot, editRequest{i.Digest, id, i.Revision, i.Label, i.Group, i.Tags, &c, false})
+ 		}
+ 		h.mu.Unlock()
+ 		reply(w, 200, snapshot)
