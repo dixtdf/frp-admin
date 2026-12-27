@@ -41,3 +41,9 @@ Debian 使用 `dpkg --print-architecture` 选包，核对摘要后用 `apt insta
 配置保存在 `/etc/frp-admin/frpc.toml` 和 `/etc/frp-admin/frps.toml`。迁移时先停止旧服务，通过编辑器载入 `/etc/frp/角色.toml`，核对路径与端口后校验、保存并启用。导出文件含明文凭据，请妥善保管。不要克隆设备的 device.key。
 
 客户端模板采用 `adminMode = "full"`。完整托管使用独立 TOML，远程变更会重写受管字段，原有排版和注释可能变化。凭据、信任和本地路径由设备控制。迁移前在设备端预设 `adminDestinations` 和 `adminTokens.next`，控制台通过别名选择凭据。出现本地冲突时先重新载入快照并比较差异。连接参数变更后等待重新注册确认，确认失败则回退。服务端自身的 TOML 在本机 LuCI 编辑。
+
+## 实测范围
+
+- [OpenWrt 24.10.0 与 25.12.0](https://github.com/dixtdf/frp-admin/actions/runs/52089771643) 使用 x86_64 QEMU，浏览器登录 LuCI，分别读取、校验、保存和启动服务，确认注册并通过映射访问 HTTP。opkg、apk 都将三个包从测试版本 0.0.1-r1 升级到 0.72.1-r4，核对开机状态、设备密钥和两份配置。测试低版本和目标版本使用同一套程序，只验证包升级行为。
+- [兼容性与托管测试](https://github.com/dixtdf/frp-admin/actions/runs/52089765221) 在 Linux 上验证原版互通、热更新、凭据别名、重连确认、断线回退、本地修改冲突与真实转发。
+- DEB 在 amd64 Ubuntu 运行器上检查安装、版本和卸载。跨架构用户态模拟只验证程序能启动并输出版本。尚未覆盖物理路由器、刷机保留、长期负载和所有衍生固件。
