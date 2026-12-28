@@ -885,7 +885,97 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     assert "earlier-secret" in Path("fallback.json").read_text()
     print("OK: fallback enrollment, read-only preflight and historical credential recovery")
     if os.getenv("EXTENDED_ACCEPTANCE"):
+        migration_recovery()
         extended(entry,device)
+
+
+def migration_recovery():
+    """Keep the original certificate active while switching one of two clients."""
+    global ROOT
+    previous=ROOT
+    ROOT="http://127.0.0.1:17720"
+    Path("migration.toml").write_text("""
+bindAddr = "127.0.0.1"
+bindPort = 17720
+webServer.addr = "127.0.0.1"
+webServer.port = 17720
+webServer.user = "demo"
+webServer.password = "integration-only"
+auth.token = "next-token"
+adminStore = "migration-data"
+adminPortReuse = true
+adminAutoCert = true
+adminLegacyPort = 17721
+adminLegacyToken = "old-token"
+adminLegacyCertFile = "cert.pem"
+adminLegacyKeyFile = "key.pem"
+""")
+    login=dict(user="demo",password="integration-only")
+    def reconnect():
+        try:
+            call("/admin/session",login)
+            return call("/admin/server")
+        except (AssertionError,OSError,http.client.HTTPException):
+            return None
+    start("frps","migration.toml")
+    initial=wait(reconnect)
+    pin=initial["pin"]
+    old_ca=os.environ.get("SSL_CERT_FILE")
+    os.environ["SSL_CERT_FILE"]=str(Path("cert.pem").resolve())
+    try:
+        for i in range(2):
+            filename="migrate-"+str(i)+".json"
+            Path(filename).write_text(json.dumps(dict(serverAddr="127.0.0.1",serverPort=17721,loginFailExit=False,
+                clientID="migrate-"+str(i),adminMode="full",adminConfirmSeconds=12,auth=dict(token="old-token"),
+                transport=dict(tls=dict(enable=True,useSystemCa=True)),
+                proxies=[dict(name="old-"+str(i),type="tcp",localPort=18080,remotePort=17730+i)])))
+            start("frpc",filename)
+    finally:
+        if old_ca is None:
+            del os.environ["SSL_CERT_FILE"]
+        else:
+            os.environ["SSL_CERT_FILE"]=old_ca
+    wait(lambda:len([d for d in call("/admin/devices") if d["Online"] and d["Digest"]])==2)
+    wait(lambda:echo(17730) and echo(17731))
+    a,b=call("/admin/devices")
+    path="/admin/devices?id="+a["ID"]
+    def read():
+        return call(path+"&config=1")[0]
+    def change(pin):
+        cfg=read()["Config"]
+        cfg["common"]["serverPort"]=17720
+        opts=cfg["common"]["options"]
+        opts["transport"]["tls"]["useSystemCa"]=False
+        opts["auth"]["token"]="next-token"
+        opts["adminServerPin"]=pin
+        return call(path,dict(Revision=read()["Revision"],Config=cfg),"PUT")["Revision"]
+    failed=change("0"*64)
+    wait(lambda:read()["Attempt"]==failed and "rolled back" in read()["Error"])
+    wait(lambda:echo(17730) and echo(17731))
+    assert "old-token" in Path("migrate-0.json").read_text()
+    rev=change(pin)
+    wait(lambda:read()["Applied"]==rev and read()["Endpoint"].endswith(":17720"))
+    assert call("/admin/devices?id="+b["ID"])[0]["Endpoint"].endswith(":17721")
+    wait(lambda:echo(17730) and echo(17731))
+    print("OK: system CA trust store, pin rejection, old and new TLS identities with independent tokens and live forwarding")
+    doc=call("/admin/server")
+    web=dict(doc["fields"]["webServer"],password="replace-in-test")
+    preview=dict(Action="preview",Digest=doc["digest"],Format="json",Text=json.dumps({**doc["fields"],"webServer":web}))
+    assert call("/admin/server",preview)["timeout"]==120
+    edit=dict(Action="apply",Digest=doc["digest"],Format="json",Text=json.dumps({**doc["fields"],"vhostHTTPTimeout":78}))
+    before=time.monotonic()
+    trial=call("/admin/server",edit)
+    time.sleep(2)
+    pending=wait(reconnect)
+    assert pending["deadline"] and pending["digest"]==trial["digest"]
+    time.sleep(max(0,62-(time.monotonic()-before)))
+    restored=wait(reconnect)
+    assert restored["digest"]==initial["digest"] and not restored["deadline"] and restored["pin"]==pin
+    wait(lambda:echo(17730) and echo(17731))
+    wait(lambda:read()["Applied"]==rev)
+    print("OK: dashboard migration timeout policy and live 60s automatic server recovery")
+    ROOT=previous
+    wait(reconnect)
 
 
 def extended(entry,peer):
