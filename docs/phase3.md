@@ -1,5 +1,7 @@
 # 第三期集中管理
 
+[正式交付与逐项验收](phase3-acceptance.md)
+
 [部署、管理与灾备指南](phase3-guide.md) · [补丁顺序](../patches/series) · [构建与测试](../.github/workflows/ci.yml) · [发行门禁](../.github/workflows/release.yml)
 
 目标是在 frpc 首次可信注册后，由 frps 管理员完成日常管理。客户端无需额外管理端口或逐次确认。下列内容是验收要求，交付状态另附构建记录、版本与实测证据。

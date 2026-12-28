@@ -162,6 +162,17 @@ jobs:
           cd release/packages
           python3 ../../../scripts/release-check.py "$RUNNER_TEMP/official.json" "$TAG"
           sha256sum -c frp_sha256_checksums.txt
+      - name: Pin the release tag to the verified commit before pushing images
+        if: inputs.candidate != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refs="repos/$GITHUB_REPOSITORY/git/refs"
+          if ! gh api "$refs/tags/$PUBLISH_TAG" >/dev/null 2>&1; then
+            gh api "$refs" -f ref="refs/tags/$PUBLISH_TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          test "$(gh api "$refs/tags/$PUBLISH_TAG" --jq .object.sha)" = "$GITHUB_SHA"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -197,7 +208,7 @@ jobs:
           printf '基于 [fatedier/frp %s](https://github.com/fatedier/frp/commit/%s) 的独立增强版。\n\n补丁版本 [%s](https://github.com/%s/commit/%s) · [部署和兼容说明](https://github.com/%s/blob/%s/README.md)\n\n镜像 ghcr.io/%s/frpc:%s 和 ghcr.io/%s/frps:%s。\n' \
             "$TAG" "$SHA" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" "${GITHUB_REPOSITORY_OWNER,,}" "$PUBLISH_TAG" > "$RUNNER_TEMP/notes.md"
           echo 'OpenWrt signed feeds and Debian packages: https://github.com/dixtdf/frp-admin/blob/main/docs/openwrt.md' >> "$RUNNER_TEMP/notes.md"
-          gh release create "$PUBLISH_TAG" --latest --target "$GITHUB_SHA" --title "frp-admin $PUBLISH_TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/* router-assets/*
+          gh release create "$PUBLISH_TAG" --latest --verify-tag --title "frp-admin $PUBLISH_TAG" --notes-file "$RUNNER_TEMP/notes.md" upstream/release/packages/* router-assets/*
           for p in frpc frps; do
             image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$p
             docker buildx imagetools create --tag "$image:latest" "$image:$PUBLISH_TAG"
