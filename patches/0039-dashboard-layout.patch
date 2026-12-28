@@ -1,0 +1,139 @@
+diff --git a/web/frps/src/components/ProxyCard.vue b/web/frps/src/components/ProxyCard.vue
+index 7516d7a..6d60e49 100644
+--- a/web/frps/src/components/ProxyCard.vue
++++ b/web/frps/src/components/ProxyCard.vue
+@@ -118,6 +118,8 @@ const proxyLink = computed(() => {
+ }
+ 
+ .card-header {
++  overflow-wrap:anywhere;
++  flex-wrap:wrap;
+   display: flex;
+   align-items: center;
+   gap: 8px;
+diff --git a/web/frps/src/router/index.ts b/web/frps/src/router/index.ts
+index 77fd265..c837554 100644
+--- a/web/frps/src/router/index.ts
++++ b/web/frps/src/router/index.ts
+@@ -17,11 +17,11 @@ const router = createRouter({
+   routes: [
+     {
+       path: '/manage',
+-      redirect: ({query}) => {
++      redirect: ({query}:RouteLocationNormalized) => {
+         const {tab,batch,...context}=query
+-        if(tab==='server')return '/server/config'
+-        if(tab==='access')return '/security/profile'
+-        if(tab==='audit')return '/audit'
++        if(tab==='server')return {path:'/server/config',query:{}}
++        if(tab==='access')return {path:'/security/profile',query:{}}
++        if(tab==='audit')return {path:'/audit',query:{}}
+         if(batch==='1')return {path:'/batch',query:context}
+         const section=tab||(['add','edit'].includes(String(context.action))?'mappings':'summary')
+         return {path:'/devices/'+(sections.includes(String(section))?section:'summary'),query:context}
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index effca6d..41c9563 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -147,7 +147,7 @@ function choose(next:string){
+  if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
+ }
+ const view=String(route.query.view||'')
+-choose(batch?'template':Object.hasOwn(modes.value,view)?view:'source')
++choose(batch?'template':Object.keys(modes.value).includes(view)?view:'source')
+ const notice=ref('')
+ function loadConfig(data:Data){
+  visual.value=undefined
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 62c9457..ae62c09 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -286,7 +286,7 @@ const loading=ref(false),saving=ref(false),open=ref(false)
+ const blank=():Config=>({proxies:[],visitors:[],interval:15})
+ const config=ref<Config>(blank())
+ const stats=computed(()=>device.value?.Stats)
+-const deviceText=(d:Device)=>[d.Label,d.ClientID,d.Group].filter(Boolean).join(' · ')
++const deviceText=(d:Device)=>[d.Label,clientKey(d),d.Group].filter(Boolean).join(' · ')
+ const search=ref('')
+ function filter(value:string){search.value=value.toLowerCase()}
+ function resetFilter(){search.value=''}
+@@ -331,7 +331,7 @@ async function refresh(force=false){
+       const {id:target,key}=route.query
+       const choices=rows.filter(d=>target?d.ID===target:key?clientKey(d)===key:true)
+       id.value=(target||key)&&choices.length!==1?'':choices[0]?.ID||''
+-      if(id.value&&!target){
++      if(id.value&&!target&&n===generation){
+        await router.replace({path:route.path,query:{...route.query,id:id.value,key:undefined,state:undefined}})
+        return
+       }
+@@ -490,7 +490,11 @@ i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab3
+ summary{cursor:pointer;color:var(--el-color-primary);margin-top:16px}
+ dl{display:grid;grid-template-columns:110px 1fr;gap:6px}dd{margin:0}dt{color:var(--text-secondary)}
+ .line{justify-content:space-between;border-top:1px solid var(--header-border);padding:12px 0}
+-.line span{max-width:38%}.line div:first-child{min-width:28%}
++.line span{max-width:38%}.line div:first-child{min-width:24%}
++.line div:last-child{display:flex;flex-wrap:wrap;gap:6px 12px}
++.line div:last-child .el-button{margin:0}
++.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
++@media(max-width:1020px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+ input,textarea,select{width:100%;box-sizing:border-box;border-radius:6px;border:1px solid var(--header-border);background:var(--content-bg);color:inherit;padding:10px;margin-top:6px}
+ textarea{min-height:130px;resize:vertical;font-family:monospace}
+ @media(max-width:850px){.panel{padding:12px}.line span{max-width:100%}.picker .el-select{width:100%}.picker label{display:none}.picker{gap:7px;padding:10px}.picker .el-button{margin-left:auto}.line .el-button{margin:4px 10px 4px 0}}
+diff --git a/web/frps/src/views/Proxies.vue b/web/frps/src/views/Proxies.vue
+index 14e817c..dc3b6d1 100644
+--- a/web/frps/src/views/Proxies.vue
++++ b/web/frps/src/views/Proxies.vue
+@@ -8,7 +8,7 @@
+         </div>
+ 
+         <div class="actions-section">
+-          <router-link to="/devices/mappings">{{tr('管理映射与 Visitor','Manage mappings and visitors')}}</router-link>
++          <router-link to="/devices/mappings">{{tr('管理映射','Manage proxies')}}</router-link>
+           <ActionButton variant="outline" size="small" @click="refreshData">
+             {{ tr('刷新', 'Refresh') }}
+           </ActionButton>
+@@ -359,6 +359,7 @@ fetchData()
+ }
+ 
+ .header-top {
++  flex-wrap:wrap;
+   display: flex;
+   justify-content: space-between;
+   align-items: flex-start;
+@@ -385,7 +386,10 @@ fetchData()
+   margin: 0;
+ }
+ 
++.actions-section a{font-size:14px;color:var(--el-color-primary);text-decoration:none}
+ .actions-section {
++  align-items:center;
++  flex-wrap:wrap;
+   display: flex;
+   gap: 12px;
+ }
+@@ -464,6 +468,8 @@ fetchData()
+ }
+ 
+ @media (max-width: 768px) {
++  .actions-section{gap:8px}
++  .page-header{gap:14px}
+   .search-row {
+     flex-direction: column;
+   }
+diff --git a/web/frps/src/workspace.css b/web/frps/src/workspace.css
+index 57e3daf..44d8c39 100644
+--- a/web/frps/src/workspace.css
++++ b/web/frps/src/workspace.css
+@@ -40,3 +40,12 @@
+  .workspace .desk .bar button,.workspace .desk .bar select{font-size:13px;padding:8px}
+  .workspace .desk .row{gap:6px}
+ }
++
++#content .page-header .page-title{font-size:23px}
++#content .pagination-section .el-pagination{flex-wrap:wrap;justify-content:center;row-gap:8px;max-width:100%}
++@media(max-width:767px){
++ #content .page-header .page-title{font-size:20px}
++ #content .page-header,.clients-page,.proxies-page{gap:14px}
++ #content .pagination-section .el-pagination__sizes{margin-right:0}
++ #content .pagination-section .el-pagination__total{flex-basis:100%;margin-right:0;justify-content:center}
++}
