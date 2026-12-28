@@ -193,6 +193,16 @@ def browser_check():
 
         button("设备概况")
         page.get_by_role("heading", name="UI node").wait_for()
+        original_page=page.url
+        assert "#/devices/summary?id=" in original_page
+        page.locator(".picker .el-select").click()
+        page.get_by_role("option").filter(has_text="node1").click()
+        page.wait_for_function("previous => location.href !== previous",arg=original_page)
+        page.locator(".metrics").wait_for()
+        assert not page.get_by_role("heading", name="UI node").count()
+        page.go_back()
+        page.get_by_role("heading", name="UI node").wait_for()
+        assert page.url==original_page
         for term in ("lab","canary"):
             page.locator(".picker input").fill(term)
             page.wait_for_function("() => document.querySelectorAll('.el-select-dropdown__item').length===1")
@@ -208,6 +218,7 @@ def browser_check():
             page.wait_for_timeout(250)
         assert json.loads(editor.input_value())["interval"] == 10
         button("版本历史")
+        page.wait_for_function("() => location.hash.includes('/devices/editor?') && location.hash.includes('view=history')")
         page.get_by_text("预览回滚", exact=False).first.click()
         page.get_by_role("button", name="确认应用", exact=False).wait_for()
         button("双端向导")
@@ -283,7 +294,7 @@ def browser_check():
             button("确认操作")
         assert response.value.status==200
         wait(lambda: echo(18199))
-        page.goto(ROOT + "/static/#/manage?tab=server")
+        page.goto(ROOT + "/static/#/manage?tab=server&id=unknown")
         page.get_by_label("frps source").wait_for()
         assert page.url.endswith("#/server/config")
         assert not page.locator(".manage,.picker,.enrollment").count()
@@ -301,6 +312,11 @@ def browser_check():
         page.wait_for_url("**/#/server/history")
         page.reload()
         page.get_by_label("选择备份").wait_for()
+        assert page.get_by_label("frps source").is_editable() is False
+        page.locator(".sidebar").get_by_role("link",name="注册设备").click()
+        page.get_by_role("heading",name="新设备注册模板").wait_for()
+        assert not page.locator(".picker,.server-page,.device-tabs").count()
+        print("OK: scoped server navigation, legacy bookmarks, history, device switching and enrollment")
         page.goto(ROOT + "/static/#/clients")
         page.goto(ROOT + "/static/#/manage?key=unknown-node")
         page.get_by_role("heading",name="等待客户端注册").wait_for()
@@ -387,6 +403,26 @@ def operations(a, b):
     call("/admin/session",method="DELETE")
     user=call("/admin/session",dict(User="observer",Password="fixture-only-secret"))
     assert user["role"]=="viewer"
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel="chrome",headless=True)
+        page=browser.new_page()
+        page.set_default_timeout(10000)
+        private=[]
+        page.on("request",lambda r:private.append(r.url) if "/admin/server" in r.url or "/admin/audit" in r.url else None)
+        page.goto(ROOT+"/static/#/manage?tab=server")
+        page.get_by_label("用户名").fill("observer")
+        page.locator("input[type=password]").fill("fixture-only-secret")
+        page.get_by_role("button",name="登录").click()
+        page.locator(".metrics").wait_for()
+        assert "#/devices/summary" in page.url
+        for path in ("audit","security/accounts","devices/tasks","server/history","batch"):
+            page.goto(ROOT+"/static/#/"+path)
+            page.wait_for_function("() => location.hash.startsWith('#/devices/summary')")
+            page.locator(".metrics").wait_for()
+        assert not private and page.locator(".sidebar-link").count()==2
+        assert not page.locator(".server-page,.enrollment").count()
+        browser.close()
+        print("OK: viewer cannot open privileged pages by navigation, deep link or legacy redirect")
     assert "Config" not in call(a+"&config=1")[0]
     call(a,dict(Revision=0,Config={}),method="PUT",status=403)
     call("/admin/session",dict(User="demo",Password="integration-only"))
@@ -1074,7 +1110,7 @@ def extended(entry,peer):
         click("继续订阅")
         nav.get_by_role("link",name="账号与安全").click()
         page.get_by_role("link",name="用户与 API 令牌").click()
-        page.get_by_label("类型",exact=True).wait_for()
+        page.locator(".surface form select").first.wait_for()
         assert not page.locator(".manage").count()
         nav.get_by_role("link",name="操作审计").click()
         click("订阅审计")
