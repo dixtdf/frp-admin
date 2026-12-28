@@ -602,6 +602,7 @@ localPort = 18080
         failed=push(bad)
         wait(lambda:state()["Attempt"]==failed and "rolled back" in state()["Error"])
         wait(lambda:echo(18233))
+        wait(lambda:any(p["Name"]=="router-web" and p["Phase"]=="running" for p in state()["States"]))
         assert path.read_bytes()==before
         assert call("/admin/fleet?id="+row["ID"])[row["ID"]][0]["State"]=="rollback"
     print("OK: failed visitor bind restored the original file and live forwarding")

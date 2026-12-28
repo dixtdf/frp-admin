@@ -1,0 +1,49 @@
+diff --git a/server/admin_reservations.go b/server/admin_reservations.go
+index a7b9f38..f85eca8 100644
+--- a/server/admin_reservations.go
++++ b/server/admin_reservations.go
+@@ -7,6 +7,8 @@ import (
+ 	"net"
+ 	"strconv"
+ 	"strings"
++
++	"github.com/fatedier/frp/pkg/admin"
+ )
+ 
+ type mappingClaim struct {
+@@ -28,10 +30,31 @@ func (h *adminHub) conflicts(staged []record) bool {
+ 	owned := map[string]bool{}
+ 	for id := range proposed {
+ 		if d := h.items[id]; d != nil {
+-			for _, raw := range d.disk.Config.Proxies {
+-				var p mappingClaim
+-				if json.Unmarshal(raw, &p) == nil && (p.Enabled == nil || *p.Enabled) && p.RemotePort > 0 {
+-					owned[fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort)] = true
++			// A rejected edit leaves the previous listeners active. The
++			// desired document alone cannot tell us who owns those ports.
++			live := map[string]bool{}
++			if d.live.Online {
++				for _, s := range d.live.States {
++					if s.Phase == "running" {
++						live[s.Type+"/"+localName(d.disk.Info.User, s.Name)] = true
++					}
++				}
++			}
++			for _, cfg := range []*admin.Config{&d.disk.Config, d.disk.Local, d.disk.Previous} {
++				if cfg == nil {
++					continue
++				}
++				for _, raw := range cfg.Proxies {
++					var p mappingClaim
++					if json.Unmarshal(raw, &p) == nil && (p.Enabled == nil || *p.Enabled) && p.RemotePort > 0 {
++						if cfg != &d.disk.Config && !live[p.Type+"/"+p.Name] {
++							continue
++						}
++						if cfg == d.disk.Previous && d.disk.Local != nil {
++							continue
++						}
++						owned[fmt.Sprintf("port/%s/%d", p.Type, p.RemotePort)] = true
++					}
+ 				}
+ 			}
+ 		}
