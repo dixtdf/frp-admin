@@ -110,6 +110,7 @@ remotePort = 28081
 
                 if client == "original":
                     assert devices() == []
+                    assert json.loads(fetch("/admin/registration",auth)[1])[0]["State"]=="legacy"
                 else:
                     wait(procs, lambda: len(devices()) == 1)
                     node.terminate()

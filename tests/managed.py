@@ -682,6 +682,13 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     wrong = connect("rejected", "tcp", 17620, "0"*64)
     wait(lambda: wrong.poll() is not None)
     assert wrong.returncode and not call("/admin/devices")
+    for mode,cause in (("local","local"),("full","tls"),("merge","id")):
+        Path("ordinary.json").write_text(json.dumps(dict(serverAddr="127.0.0.1",serverPort=17620,adminMode=mode,
+             clientID="" if mode=="merge" else "ordinary",auth=dict(token="integration"))))
+        p=start("frpc","ordinary.json")
+        wait(lambda:any(row["State"]==cause for row in call("/admin/registration")))
+        assert not call("/admin/devices")
+        stop(p)
     for name in ("tcp","websocket","wss","legacy"):
         connect(name, "tcp" if name=="legacy" else name, 17621 if name=="legacy" else 17620, pin)
     wait(lambda: len([d for d in call("/admin/devices") if d["Online"] and d["Digest"]]) == 4)
@@ -751,11 +758,12 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     assert tasks()[1]["Action"]=="unban"
     action("unbind")
     wait(lambda: details()["Unbound"] and not details()["Online"])
+    wait(lambda:any(r["ClientID"]=="new-id" and r["State"]=="rejected" for r in call("/admin/registration")))
     action("bind")
     wait(lambda: details()["Online"] and not details()["Unbound"])
-    previous=details()["Connected"]
+    previous=details()["IP"]
     action("disconnect")
-    wait(lambda: details()["Online"] and details()["Connected"]>=previous and tasks()[0]["Action"]=="disconnect")
+    wait(lambda: details()["Online"] and details()["IP"]!=previous and tasks()[0]["Action"]=="disconnect")
     print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)

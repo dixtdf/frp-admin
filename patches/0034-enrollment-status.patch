@@ -1,0 +1,369 @@
+diff --git a/client/control_session.go b/client/control_session.go
+index 72904ad..be87511 100644
+--- a/client/control_session.go
++++ b/client/control_session.go
+@@ -119,6 +119,13 @@ func (d *controlSessionDialer) buildLoginMsg(previousRunID string) (*msg.Login,
+ 	}
+ 	if managedClient(d.common) {
+ 		loginMsg.AdminVersion = 1
++		loginMsg.AdminState = "pending"
++	} else if d.common.AdminDisabled {
++		loginMsg.AdminState = "local"
++	} else if d.common.ClientID == "" {
++		loginMsg.AdminState = "id"
++	} else {
++		loginMsg.AdminState = "tls"
+ 	}
+ 	if d.clientSpec != nil {
+ 		loginMsg.ClientSpec = *d.clientSpec
+diff --git a/pkg/msg/msg.go b/pkg/msg/msg.go
+index 1144851..c640910 100644
+--- a/pkg/msg/msg.go
++++ b/pkg/msg/msg.go
+@@ -75,6 +75,7 @@ type ClientSpec struct {
+ 
+ // When frpc start, client send this message to login to server.
+ type Login struct {
++	AdminState   string            `json:"admin_state,omitempty"`
+ 	AdminVersion int               `json:"admin_version,omitempty"`
+ 	Version      string            `json:"version,omitempty"`
+ 	Hostname     string            `json:"hostname,omitempty"`
+diff --git a/server/admin.go b/server/admin.go
+index 8f4f452..605e3b5 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -61,6 +61,7 @@ type runtimeInfo struct {
+ 	States             []admin.Status
+ }
+ type device struct {
++	unmanaged *Control
+ 	check     *checkRequest
+ 	lastCheck time.Time
+ 	inflight  uint64
+@@ -196,6 +197,17 @@ func (h *adminHub) register(c *Control, key string) (*device, error) {
+ 		d = &device{disk: record{Fingerprint: fp, Info: deviceInfo{ID: id, Registered: now}}}
+ 	}
+ 	if d.disk.Info.Unbound || d.disk.Info.Banned {
++		if d.disk.Info.Unbound && d.disk.Fingerprint == fp && !d.disk.Info.Banned {
++			d.unmanaged = c
++			go func() {
++				<-c.msgDispatcher.Done()
++				h.mu.Lock()
++				defer h.mu.Unlock()
++				if d.unmanaged == c {
++					d.unmanaged = nil
++				}
++			}()
++		}
+ 		return nil, errors.New("device management disabled")
+ 	}
+ 	if d.disk.Fingerprint != fp && d.disk.PendingKey != fp {
+@@ -279,9 +291,11 @@ func (h *adminHub) serveControl(c *Control) {
+ 				var err error
+ 				d, err = h.register(c, r.Identity)
+ 				if err != nil {
++					c.registration.Store("rejected")
+ 					_ = c.msgDispatcher.SendAdmin(admin.Command{Reason: err.Error()})
+ 					return
+ 				}
++				c.registration.Store("managed")
+ 			}
+ 		}
+ 		h.mu.Lock()
+diff --git a/server/admin_access.go b/server/admin_access.go
+index 0b19bf4..0ef9914 100644
+--- a/server/admin_access.go
++++ b/server/admin_access.go
+@@ -47,7 +47,7 @@ func (a Principal) allowed(r *http.Request) bool {
+ 		return r.Method == "GET" || a.Role == "operator"
+ 	case "/admin/tools":
+ 		return a.Role == "operator" && r.URL.Query().Get("op") != "backup"
+-	case "/admin/observe":
++	case "/admin/observe", "/admin/registration":
+ 		return r.Method == "GET"
+ 	case "/admin/access":
+ 		return !strings.HasPrefix(a.User, "token/")
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 1ca2ec7..027f676 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -15,6 +15,7 @@ import (
+ )
+ 
+ type incident struct {
++	Label                 string
+ 	ID, Kind              string
+ 	First, Last, Resolved int64
+ 	Count                 int
+@@ -38,10 +39,13 @@ func (h *adminHub) enforce(id string, d *device) {
+ func (h *adminHub) incident(id, kind string, active bool, changes *[]incident) {
+ 	k := id + "/" + kind
+ 	v := h.Alerts[k]
++	if d := h.items[id]; d != nil {
++		v.Label = d.disk.Info.Label
++	}
+ 	now := time.Now().Unix()
+ 	if active {
+ 		if v.First == 0 || v.Resolved != 0 {
+-			v = incident{ID: id, Kind: kind, First: now, Last: now, Count: 1}
++			v = incident{ID: id, Label: v.Label, Kind: kind, First: now, Last: now, Count: 1}
+ 			*changes = append(*changes, v)
+ 		} else {
+ 			v.Last = now
+diff --git a/server/admin_registration.go b/server/admin_registration.go
+new file mode 100644
+index 0000000..c4a46c9
+--- /dev/null
++++ b/server/admin_registration.go
+@@ -0,0 +1,37 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import "net/http"
++
++// Only report enumerated facts. Implementations without a capability marker
++// cannot be distinguished reliably by comparing upstream version strings.
++func (s *Service) registrations(w http.ResponseWriter, _ *http.Request) {
++	type row struct{ User, ClientID, State string }
++	out := []row{}
++	cm := s.ctlManager
++	cm.mu.RLock()
++	for _, entry := range cm.ctlsByRunID {
++		if !entry.registryOnline || entry.id != entry.registryControlID {
++			continue
++		}
++		ctl := entry.ctl
++		l := ctl.sessionCtx.LoginMsg
++		state := "legacy"
++		switch l.AdminState {
++		case "local", "id", "tls":
++			state = l.AdminState
++		}
++		if l.AdminVersion == 1 {
++			state = "pending"
++			if value, ok := ctl.registration.Load().(string); ok {
++				state = value
++			}
++		}
++		if !s.admin.enabled {
++			state = "disabled"
++		}
++		out = append(out, row{l.User, l.ClientID, state})
++	}
++	cm.mu.RUnlock()
++	reply(w, 200, out)
++}
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 9dc7d98..3c9ad95 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -205,6 +205,9 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	d.install(v)
+ 	d.event(op, int(i.Revision))
++	if d.unmanaged != nil && (op == "bind" || op == "ban") {
++		go d.unmanaged.Close()
++	}
+ 	if closeControl && d.owner != nil {
+ 		go d.owner.Close()
+ 	}
+diff --git a/server/api_router.go b/server/api_router.go
+index 1da30ef..cf14397 100644
+--- a/server/api_router.go
++++ b/server/api_router.go
+@@ -42,6 +42,7 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper)
+ 	subRouter.HandleFunc("/admin/session", gate.session).Methods("GET", "POST", "DELETE")
+ 	if svr.admin != nil {
+ 		subRouter.HandleFunc("/admin/server", svr.serverFile).Methods("GET", "POST")
++		subRouter.HandleFunc("/admin/registration", svr.registrations).Methods("GET")
+ 		subRouter.HandleFunc("/admin/fleet", svr.admin.fleet).Methods("GET", "POST")
+ 		subRouter.HandleFunc("/admin/release", svr.admin.release).Methods("GET")
+ 		subRouter.HandleFunc("/admin/policy", svr.admin.policy).Methods("GET", "POST")
+diff --git a/server/control.go b/server/control.go
+index b0ba0eb..ae7f349 100644
+--- a/server/control.go
++++ b/server/control.go
+@@ -391,7 +391,8 @@ const (
+ )
+ 
+ type Control struct {
+-	reports chan adminReport
++	registration atomic.Value
++	reports      chan adminReport
+ 	// session context
+ 	sessionCtx *SessionContext
+ 
+diff --git a/web/frps/src/api/fleet.ts b/web/frps/src/api/fleet.ts
+index b08369c..07cf782 100644
+--- a/web/frps/src/api/fleet.ts
++++ b/web/frps/src/api/fleet.ts
+@@ -3,11 +3,29 @@ import {request,t} from './admin'
+ 
+ export type Row={ID:string,User:string,ClientID:string,Label:string,Group:string,Tags?:string[],Online:boolean,Drift?:boolean,Error:string,Revision:number,Applied:number,Unbound?:boolean,Banned?:boolean,Paused?:boolean}
+ export const devices=ref<Row[]>([])
++type Registration={User:string,ClientID:string,State:string}
++const registrations=ref<Registration[]>([])
++export function reason(state?:string){
++ switch(state){
++ case 'pending':return t('等待管理上报，请检查密钥与配置文件权限','Awaiting report. Check key and file permissions')
++ case 'tls':return t('未受管 · 需要 TLS 指纹或 CA 验证','Unmanaged · TLS pin or CA required')
++ case 'id':return t('未受管 · 缺少 ClientID，请配置或启用 full','Unmanaged · Set ClientID or use full mode')
++ case 'local':return t('本地模式 · 远程管理已关闭','Local mode · Management disabled')
++ case 'legacy':return t('原版或旧版 · 未声明管理能力','Stock or legacy · No management capability reported')
++ case 'disabled':return t('服务端未启用管理，请检查面板和认证配置','Management disabled. Check dashboard and authentication')
++ case 'rejected':return t('注册被拒绝，请核对绑定、密钥及设备状态','Registration rejected. Check binding, key and access')
++ default:return ''
++ }
++}
++function reg(c:{user:string,clientID:string}){return registrations.value.find(r=>r.User===c.user&&r.ClientID===c.clientID)?.State}
++export function registration(c:{user:string,clientID:string}){
++ return reason(reg(c))||status(managed(c))
++}
+ let loading=false
+ export async function syncFleet(){
+  if(loading || document.hidden)return
+  loading=true
+- try{devices.value=await request<Row[]>('devices','GET',undefined,true)}
++ try{[devices.value,registrations.value]=await Promise.all([request<Row[]>('devices','GET',undefined,true),request<Registration[]>('registration','GET',undefined,true).catch(()=>[])])}
+  catch{devices.value=[]}
+  finally{loading=false}
+ }
+@@ -23,7 +41,7 @@ export function manageLink(c:{user:string,clientID:string,key?:string,name?:stri
+  const match=managed(c)
+  const key=c.key||[c.user,c.clientID].filter(Boolean).join('.')
+  const name=c.user && c.name?.startsWith(c.user+'.') ? c.name.slice(c.user.length+1):c.name
+- return {path:'/manage',query:{...(match?{id:match.ID}:{key}),action,name}}
++ return {path:'/manage',query:{...(match?{id:match.ID}:{key}),action,name,state:reg(c)}}
+ }
+ export function status(d?:Row|null){
+  if(!d)return t('未受管 · 查看注册条件','Unmanaged · Registration')
+diff --git a/web/frps/src/components/ClientCard.vue b/web/frps/src/components/ClientCard.vue
+index d61e83c..ed0ed3d 100644
+--- a/web/frps/src/components/ClientCard.vue
++++ b/web/frps/src/components/ClientCard.vue
+@@ -11,7 +11,7 @@
+       <div class="card-header">
+         <span class="client-main-id">{{ managed(client)?.Label || client.displayName }}</span>
+         <small v-if="managed(client)?.Label">{{client.displayName}}</small>
+-        <router-link :to="manageLink(client)" @click.stop>{{status(managed(client))}}</router-link>
++        <router-link :to="manageLink(client)" @click.stop>{{registration(client)}}</router-link>
+         <router-link v-if="managed(client)" :to="manageLink(client,'settings')" @click.stop>{{tr('改名','Rename')}}</router-link>
+         <small>{{managed(client)?.Group}} {{managed(client)?.Tags?.join(' · ')}}</small>
+         <span v-if="client.hostname" class="hostname-badge">{{
+@@ -52,7 +52,7 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
+-import {managed,manageLink,status} from '../api/fleet'
++import {managed,manageLink,registration} from '../api/fleet'
+ import { useRouter } from 'vue-router'
+ import { DataLine, ArrowRight } from '@element-plus/icons-vue'
+ import type { Client } from '../utils/client'
+diff --git a/web/frps/src/views/ClientDetail.vue b/web/frps/src/views/ClientDetail.vue
+index 741aec3..3a0ce45 100644
+--- a/web/frps/src/views/ClientDetail.vue
++++ b/web/frps/src/views/ClientDetail.vue
+@@ -43,7 +43,7 @@
+               </div>
+             </div>
+             <div class="header-right">
+-              <router-link :to="manageLink(client)">{{status(managed(client))}}</router-link>
++              <router-link :to="manageLink(client)">{{registration(client)}}</router-link>
+               <router-link v-if="managed(client)" :to="manageLink(client,'add')">{{tr('添加映射','Add proxy')}}</router-link>
+               <span
+                 class="status-badge"
+@@ -145,7 +145,7 @@
+ 
+ <script setup lang="ts">
+ import { t as tr } from '../api/admin'
+-import {useFleet,managed,manageLink,status} from '../api/fleet'
++import {useFleet,managed,manageLink,registration} from '../api/fleet'
+ useFleet()
+ import { ref, onMounted, onUnmounted, watch } from 'vue'
+ import { useRoute, useRouter } from 'vue-router'
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index f58decf..4bbcb21 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -27,6 +27,7 @@
+         <router-link to="/manage">{{tr('设备管理','Devices')}} · {{devices.length}}</router-link>
+         <router-link to="/manage?tab=editor">{{tr('配置中心','Configuration')}}</router-link>
+         <router-link to="/manage?tab=monitor">{{tr('监控与诊断','Monitoring')}}</router-link>
++        <router-link to="/manage?tab=editor&amp;batch=1">{{tr('批量管理','Batch changes')}}</router-link>
+         <el-input
+           v-model="searchText"
+           :placeholder="tr('搜索客户端…', 'Search clients...')"
+@@ -50,7 +51,7 @@
+           :client="client"
+         />
+       </div>
+-      <div v-else-if="!loading" class="empty-state">
++      <div v-else-if="!loading&&!savedOnly.length" class="empty-state">
+         <el-empty :description="tr('未找到客户端', 'No clients found')" />
+       </div>
+     </div>
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 8293577..b420397 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -100,6 +100,7 @@
+ </template>
+ <script setup lang="ts">
+ import {computed,ref,watch} from 'vue'
++import {useRoute} from 'vue-router'
+ import {request,identity,t,download,stamp} from '../api/admin'
+ import SourceEditor from './SourceEditor.vue'
+ import OptionFields from './OptionFields.vue'
+@@ -143,7 +144,7 @@ function choose(next:string){
+  source.value=next==='backup'?'':JSON.stringify(base.value.Config,null,2)
+  if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
+ }
+-choose('source')
++choose(useRoute().query.batch==='1'?'template':'source')
+ const notice=ref('')
+ function loadConfig(data:Data){
+  visual.value=undefined
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 35d6f2f..9af8d6d 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -23,6 +23,8 @@
+  <div v-else-if="!device&&!loading" class="panel empty">
+       <strong>{{route.query.key||route.query.id||locationHost}}</strong>
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
++      <p class="warning">{{reason(String(route.query.state||''))}}</p>
++      <a href="https://github.com/dixtdf/frp-admin/releases" rel="noopener" target="_blank">{{t('下载增强版 frpc','Download enhanced frpc')}}</a>
+       <p>{{t('普通登录不会授予管理权限。原版 frpc 只能查看连接和流量，请安装增强版。未收到管理上报时无法判断具体版本和客户端本地错误。','A regular login does not grant management. Install the enhanced client for remote changes. Without reports the server cannot identify the exact build or local errors.')}}</p>
+       <p>{{t('请检查控制端口、认证令牌、TLS 指纹或 CA、设备密钥权限、重复身份，以及 adminMode 是否为 full 或 merge。','Check network access, token, TLS pin or CA, writable key, duplicate identity and adminMode full or merge.')}}</p>
+       <p v-if="tab==='monitor'">{{t('控制端口','Control port')}} {{port}} · frps {{serverVersion}} · {{t('已注册','Registered')}} {{list.length}} · {{pin?t('可用指纹配对','Pin available'):t('请检查 CA 信任','Check CA trust')}}</p>
+@@ -182,7 +184,7 @@
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {useRoute} from 'vue-router'
+ import {request,t,identity,message} from '../api/admin'
+-import {status} from '../api/fleet'
++import {status,reason} from '../api/fleet'
+ import TaskDesk from './TaskDesk.vue'
+ const locationHost=location.host
+ import ConfigDesk from './ConfigDesk.vue'
+@@ -284,7 +286,7 @@ async function select(key:string){
+   mapping.value=''
+   deepLink=false
+   id.value=key
+-  device.value=undefined
++  device.value=undefined;config.value=blank()
+   await refresh(true)
+ }
+ async function refresh(force=false){
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index 35ff7ec..9d9c19b 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -7,7 +7,7 @@
+   <div class="bar">
+    <button v-for="op in actions" :key="op" :disabled="busy" @click="choose(op)">{{word(op)}}</button>
+   </div>
+-  <p>{{t('重载会重新应用目标配置。重启会重新创建 frpc 服务。解绑保留密钥绑定和历史，重新绑定后需重连。','Reload reapplies the desired configuration. Restart recreates the frpc service. Unbinding retains key ownership and history. Reconnect after binding.')}}</p>
++  <p>{{t('重载会重新应用目标配置。重启会重新创建 frpc 服务。解绑保留原密钥和历史，重新绑定时自动请求重连。轮换密钥会重置设备凭据并保留设备 ID。','Reload reapplies the desired configuration. Restart recreates the frpc service. Binding requests a reconnect with the existing key. Rotation resets the credential while preserving device ID.')}}</p>
+   <div v-if="pending" class="bar">
+    <span class="warning">{{device.Label||device.ClientID}} · {{word(pending)}} · {{t('可能中断连接，确认继续？','Connections may be interrupted. Continue?')}}</span>
+    <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy" @click="execute">{{t('确认操作','Confirm action')}}</button>
