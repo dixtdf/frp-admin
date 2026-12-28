@@ -204,9 +204,13 @@ def browser_check():
         page.get_by_role("heading", name="UI node").wait_for()
         assert page.url==original_page
         for term in ("lab","canary"):
+            page.locator(".picker .el-select").click()
             page.locator(".picker input").fill(term)
-            page.wait_for_function("() => document.querySelectorAll('.el-select-dropdown__item').length===1")
+            page.get_by_role("option").filter(has_text="UI node").wait_for()
+            page.get_by_role("option").filter(has_text="node1").wait_for(state="hidden")
+            assert page.get_by_role("option").count()==1
             page.keyboard.press("Escape")
+            page.get_by_role("option").first.wait_for(state="hidden")
         print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         button("配置中心")
         editor = page.locator(".desk textarea")

@@ -1,0 +1,13 @@
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index ae62c09..a05be1c 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -289,7 +289,7 @@ const stats=computed(()=>device.value?.Stats)
+ const deviceText=(d:Device)=>[d.Label,clientKey(d),d.Group].filter(Boolean).join(' · ')
+ const search=ref('')
+ function filter(value:string){search.value=value.toLowerCase()}
+-function resetFilter(){search.value=''}
++function resetFilter(open:boolean){if(!open)search.value=''}
+ const choices=computed(()=>list.value.filter(d=>[deviceText(d),d.Host,d.IP,d.OS,d.Arch,...(d.Tags||[])].join(' ').toLowerCase().includes(search.value)))
+ const clientKey=(d:Device)=>[d.User,d.ClientID].filter(Boolean).join('.')
+ const stale=computed(()=>device.value?.Online&&Date.now()/1000-device.value.Last>Math.max(device.value.Interval||15,stats.value?.LowPower?60:15)*3)
