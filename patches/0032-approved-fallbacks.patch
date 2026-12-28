@@ -1,0 +1,126 @@
+diff --git a/client/admin_options.go b/client/admin_options.go
+index 4c5ff57..81f09eb 100644
+--- a/client/admin_options.go
++++ b/client/admin_options.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"github.com/fatedier/frp/pkg/admin"
+ 	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"reflect"
+@@ -15,7 +16,7 @@ import (
+ 
+ // Local authorization (key path, aliases, grants, includes and store) is
+ // deliberately outside the editable document.
+-var optionKeys = []string{"auth", "transport", "log", "metadatas", "webServer", "metricsServer", "virtualNet", "featureGates", "loginFailExit", "adminServerPin", "adminConfirmSeconds"}
++var optionKeys = []string{"auth", "transport", "log", "metadatas", "webServer", "metricsServer", "virtualNet", "featureGates", "loginFailExit", "adminServerPin", "adminConfirmSeconds", "adminFallbacks"}
+ 
+ func options(obj map[string]any) map[string]any {
+ 	m := map[string]any{}
+@@ -63,6 +64,12 @@ func setOptions(obj map[string]any, opts map[string]any) error {
+ }
+ func permittedClientChange(path string, a, b *v1.ClientCommonConfig) error {
+ 	deny := errors.New("file or privilege requires local approval")
++	for _, dest := range b.AdminFallbacks {
++		host, _, _ := net.SplitHostPort(dest)
++		if host != a.ServerAddr && !slices.Contains(a.AdminFallbacks, dest) && !slices.Contains(a.AdminDestinations, dest) {
++			return errors.New("destination not approved locally")
++		}
++	}
+ 	if a.AdminKeyFile != b.AdminKeyFile || a.AdminDisabled != b.AdminDisabled || !reflect.DeepEqual(a.AdminTokens, b.AdminTokens) || !reflect.DeepEqual(a.AdminPlugins, b.AdminPlugins) || !reflect.DeepEqual(a.AdminPluginPaths, b.AdminPluginPaths) || !reflect.DeepEqual(a.AdminDestinations, b.AdminDestinations) ||
+ 		a.Log.To != b.Log.To && b.Log.To != "console" || a.WebServer.AssetsDir != b.WebServer.AssetsDir ||
+ 		!reflect.DeepEqual(a.Auth.TokenSource, b.Auth.TokenSource) || !reflect.DeepEqual(a.Auth.OIDC.TokenSource, b.Auth.OIDC.TokenSource) || b.Auth.OIDC.InsecureSkipVerify && !a.Auth.OIDC.InsecureSkipVerify {
+diff --git a/client/service.go b/client/service.go
+index 76a84db..d105ee3 100644
+--- a/client/service.go
++++ b/client/service.go
+@@ -21,6 +21,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -384,6 +385,27 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
+ 			connectorCreator: svr.connectorCreator,
+ 		}
+ 		sessionCtx, err := dialer.Dial(svr.runID)
++		// During a trial the new primary must prove itself. A healthy fallback
++		// must never confirm a broken endpoint migration.
++		if err != nil && managedClient(svr.common) && len(svr.common.AdminFallbacks) > 0 && trial(svr.configFilePath).Version == 0 {
++			for _, address := range svr.common.AdminFallbacks {
++				if svr.ctx.Err() != nil {
++					break
++				}
++				target := *svr.common
++				host, port, e := net.SplitHostPort(address)
++				if e != nil {
++					continue
++				}
++				target.ServerAddr = host
++				target.ServerPort, _ = strconv.Atoi(port)
++				dialer.common = &target
++				sessionCtx, err = dialer.Dial(svr.runID)
++				if err == nil {
++					break
++				}
++			}
++		}
+ 		if err != nil {
+ 			svr.localState(false, "login failed")
+ 			failures++
+diff --git a/pkg/config/v1/client.go b/pkg/config/v1/client.go
+index aefd70a..057bd35 100644
+--- a/pkg/config/v1/client.go
++++ b/pkg/config/v1/client.go
+@@ -17,7 +17,9 @@ package v1
+ import (
+ 	"encoding/hex"
+ 	"fmt"
++	"net"
+ 	"os"
++	"strconv"
+ 
+ 	"github.com/samber/lo"
+ 
+@@ -32,6 +34,7 @@ type ClientConfig struct {
+ }
+ 
+ type ClientCommonConfig struct {
++	AdminFallbacks      []string          `json:"adminFallbacks,omitempty"`
+ 	AdminConflictPolicy string            `json:"adminConflictPolicy,omitempty"`
+ 	AdminServerPin      string            `json:"adminServerPin,omitempty"`
+ 	AdminPluginPaths    []string          `json:"adminPluginPaths,omitempty"`
+@@ -99,6 +102,16 @@ type ClientCommonConfig struct {
+ }
+ 
+ func (c *ClientCommonConfig) Complete() error {
++	if len(c.AdminFallbacks) > 8 {
++		return fmt.Errorf("too many fallback addresses")
++	}
++	for _, dest := range c.AdminFallbacks {
++		host, port, e := net.SplitHostPort(dest)
++		n, err := strconv.Atoi(port)
++		if host == "" || e != nil || err != nil || n < 1 || n > 65535 {
++			return fmt.Errorf("invalid fallback address")
++		}
++	}
+ 	switch c.AdminConflictPolicy {
+ 	case "", "server", "manual", "local":
+ 	default:
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 01bc084..4ddc63d 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -223,7 +223,7 @@ async function openForm(){
+  const cfg=JSON.parse(await parse())
+  const schema=(await request<Data>('tools?op=schema')).frpc
+  const opts:Data={}
+- for(const k of ['auth','log','transport','webServer','metricsServer','featureGates','virtualNet','metadatas','adminServerPin','loginFailExit','adminConfirmSeconds'])opts[k]=schema[k]
++ for(const k of ['auth','log','transport','webServer','metricsServer','featureGates','virtualNet','metadatas','adminServerPin','loginFailExit','adminConfirmSeconds','adminFallbacks'])opts[k]=schema[k]
+  const fields:Data={}
+  for(const k of ['clientID','user','serverAddr','serverPort','adminLowPower','adminCredential','start','dnsServer','udpPacketSize','natHoleStunServer'])fields[k]=schema[k]
+  fields.logLevel='string';delete opts.log.level

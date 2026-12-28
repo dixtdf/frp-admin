@@ -798,6 +798,18 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
         assert restored["digest"]==doc["digest"] and not restored["deadline"]
     print("OK: server admin-only configuration, secret masking, generation confirmation, port conflict rollback")
     assert details()["ClientID"]=="new-id" and details()["Label"]=="家庭路由"
+    fallback = dict(adminMode="full",clientID="fallback",serverAddr="127.0.0.1",serverPort=17629,
+                    adminFallbacks=["127.0.0.1:17620"],adminServerPin=pin,auth=dict(token="integration"))
+    Path("fallback.json").write_text(json.dumps(fallback))
+    start("frpc","fallback.json")
+    entry=wait(lambda:next((d for d in call("/admin/devices") if d["ClientID"]=="fallback" and d.get("Digest")),None))
+    assert entry["Endpoint"].endswith(":17620")
+    f_url="/admin/devices?id="+entry["ID"]
+    cfg=call(f_url+"&config=1")[0]["Config"]
+    cfg["common"]["serverPort"]=17620
+    change=call(f_url,dict(Revision=0,Config=cfg),"PUT")
+    wait(lambda:call(f_url)[0]["Applied"]==change["Revision"])
+    assert json.loads(Path("fallback.json").read_text())["serverPort"]==17620
 
 
 with tempfile.TemporaryDirectory() as root:
