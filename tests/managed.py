@@ -98,6 +98,8 @@ def browser_check():
         page.get_by_role("alert").wait_for()
         page.locator("input[type=password]").fill("integration-only")
         page.get_by_role("button", name="登录").click()
+        page.locator(".picker .el-tag").first.wait_for()
+        page.get_by_role("button", name="代理映射", exact=True).click()
         page.get_by_role("button", name="添加映射").click()
         form = page.get_by_role("dialog")
         form.get_by_text("更多配置字段", exact=True).click()
@@ -168,6 +170,7 @@ def browser_check():
         form.get_by_role("button",name="取消").click()
         form.wait_for(state="hidden")
         exercise("from-browser")
+        page.get_by_role("button",name="Visitor",exact=True).click()
         page.get_by_role("button", name="添加 Visitor").click()
         form.get_by_label("名称").fill("ui-visitor")
         form.get_by_label("目标代理名").fill("peer-service")
@@ -185,15 +188,16 @@ def browser_check():
         form.get_by_label("标签", exact=False).fill("qa,canary")
         form.get_by_label("状态上报周期", exact=False).fill("10")
         save()
-        page.get_by_role("heading", name="UI node").wait_for()
-        page.get_by_placeholder("名称、分组、地址或系统").fill("lab")
-        assert page.locator("aside.panel button").count() == 1
-        print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         def button(name):
             page.get_by_role("button", name=name, exact=True).click()
 
-        page.get_by_placeholder("名称、分组、地址或系统").fill("canary")
-        assert page.locator("aside.panel button").count() == 1
+        button("设备概况")
+        page.get_by_role("heading", name="UI node").wait_for()
+        for term in ("lab","canary"):
+            page.locator(".picker input").fill(term)
+            page.wait_for_function("() => document.querySelectorAll('.el-select-dropdown__item').length===1")
+            page.keyboard.press("Escape")
+        print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         button("配置中心")
         editor = page.locator(".desk textarea")
         for fmt in ["toml", "yaml", "json"]:
@@ -217,19 +221,23 @@ def browser_check():
         panel.get_by_text("目标已配置",exact=False).wait_for()
         page.get_by_role("button", name="确认应用", exact=False).click()
         wait(lambda: echo(18199))
-        button("监控与诊断")
-        panel.get_by_text("实时状态日志").wait_for()
+        button("映射诊断")
         panel.locator("select").select_option(label="proxies/pair-demo")
         button("检查状态")
         panel.locator("p").filter(has_text="RTT").wait_for()
+        panel.get_by_role("link",name="查看相关日志").click()
+        panel.get_by_text("实时状态日志").wait_for()
+        assert panel.get_by_placeholder("搜索事件或映射").input_value()=="pair-demo"
         capture("monitor")
-        for tab in ["配置中心", "资源与服务端", "账号与安全"]:
+        for tab in ["配置中心", "资源配额", "资源监控"]:
             button(tab)
             page.set_viewport_size({"width":390, "height":900})
-            page.wait_for_timeout(200)
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
+            page.locator("article .desk").wait_for()
+            assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"), tab
         button("EN")
         button("Summary")
+        page.locator(".metrics").wait_for()
+        button("Proxies")
         page.get_by_role("button", name="Add proxy", exact=True).wait_for()
         for _ in range(2):
             dark = page.evaluate("document.documentElement.classList.contains('dark')")
@@ -275,6 +283,24 @@ def browser_check():
             button("确认操作")
         assert response.value.status==200
         wait(lambda: echo(18199))
+        page.goto(ROOT + "/static/#/manage?tab=server")
+        page.get_by_label("frps source").wait_for()
+        assert page.url.endswith("#/server/config")
+        assert not page.locator(".manage,.picker,.enrollment").count()
+        assert page.locator(".sidebar-link.active").all_text_contents()==["服务端管理"]
+        capture("server")
+        page.set_viewport_size({"width":390,"height":900})
+        capture("server-mobile")
+        page.set_viewport_size({"width":1366,"height":900})
+        for name,part in (("全局限制","limits"),("版本历史","history"),("维护与升级","maintenance")):
+            page.locator(".server-page .tabs").get_by_role("link",name=name).click()
+            page.wait_for_url("**/#/server/"+part)
+            page.locator(".server-page .el-tag").wait_for()
+            assert not page.locator(".manage,.picker").count()
+        page.go_back()
+        page.wait_for_url("**/#/server/history")
+        page.reload()
+        page.get_by_label("选择备份").wait_for()
         page.goto(ROOT + "/static/#/clients")
         page.goto(ROOT + "/static/#/manage?key=unknown-node")
         page.get_by_role("heading",name="等待客户端注册").wait_for()
@@ -672,12 +698,15 @@ adminLegacyToken = "integration-previous"
         def click(text):
             page.get_by_role("button",name=text,exact=True).click()
         click("登录")
-        click("监控与诊断")
+        click("资源监控")
         page.get_by_text("可用指纹配对",exact=False).wait_for()
         click("配置中心")
         page.locator(".empty textarea").wait_for()
-        click("服务端管理")
+        click("切换菜单")
+        page.locator(".sidebar").get_by_role("link",name="服务端管理").click()
         page.get_by_label("frps source").wait_for()
+        assert page.url.endswith("#/server/config")
+        assert not page.locator(".manage").count()
         click("可视化编辑")
         click("文本编辑")
         click("全屏")
@@ -1016,8 +1045,7 @@ def extended(entry,peer):
             page.get_by_role("button",name="确认应用",exact=False).click()
         assert apply.value.ok
         wait(lambda:device()["Config"]["common"]["adminConflictPolicy"]=="manual" and device()["Applied"]==device()["Revision"])
-        click("配置中心")
-        click("模板与批量")
+        page.locator(".sidebar").get_by_role("link",name="模板与批量").click()
         for system in ("OpenWrt","Linux","Windows","Docker","HTTP","低资源","TCP"):
             click(system)
             data=json.loads(page.get_by_label("Configuration",exact=True).input_value())
@@ -1037,19 +1065,33 @@ def extended(entry,peer):
         wait(lambda:device()["Label"]=="qa-fallback" and device()["Applied"]==device()["Revision"])
         wait(lambda:call("/admin/devices?id="+peer["ID"])[0]["Label"]=="qa-new-id")
         page.locator(".manage .panel").filter(has_text="批量处理结果").get_by_role("button",name="关闭").click()
-        click("监控与诊断")
+        nav=page.locator(".sidebar")
+        nav.get_by_role("link",name="设备管理").click()
+        click("资源监控")
         click("30 天")
+        click("日志与告警")
         click("暂停订阅")
         click("继续订阅")
-        click("账号与安全")
+        nav.get_by_role("link",name="账号与安全").click()
+        page.get_by_role("link",name="用户与 API 令牌").click()
+        page.get_by_label("类型",exact=True).wait_for()
+        assert not page.locator(".manage").count()
+        nav.get_by_role("link",name="操作审计").click()
         click("订阅审计")
         click("暂停订阅")
         click("EN")
+        nav.get_by_role("link",name="Devices",exact=True).click()
+        page.locator(".metrics").wait_for()
         page.set_viewport_size({"width":390,"height":920})
-        for tab in ("Tasks","Configuration","Monitoring","Access","Server management"):
+        for tab in ("Tasks","Configuration","Monitoring","Logs & alerts","Quotas"):
             click(tab)
-            page.wait_for_timeout(350)
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),tab
+            page.locator("article .desk").wait_for()
+            assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"),tab
+        for label in ("Access","Server management"):
+            click("Toggle menu")
+            nav.get_by_role("link",name=label,exact=True).click()
+            page.locator(".surface").wait_for()
+            assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"),label
         assert not issues,issues
         browser.close()
     before=device()

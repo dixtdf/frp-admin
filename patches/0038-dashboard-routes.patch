@@ -1,0 +1,1111 @@
+diff --git a/web/frps/src/AdminRoot.vue b/web/frps/src/AdminRoot.vue
+index 924ac66..81edff2 100644
+--- a/web/frps/src/AdminRoot.vue
++++ b/web/frps/src/AdminRoot.vue
+@@ -23,6 +23,7 @@ import en from 'element-plus/es/locale/lang/en'
+ import { english } from './api/admin'
+ import {ref,onMounted,watchEffect} from 'vue'
+ import {useRouter} from 'vue-router'
++import {allowedPage} from './router'
+ import App from './App.vue'
+ import Logo from './assets/icons/logo.svg?component'
+ import {request,signedIn,authError,identity,t,language} from './api/admin'
+@@ -34,9 +35,16 @@ const router=useRouter()
+ const code=ref(''),oidc=ref(false)
+ const user=ref(''),password=ref(''),error=ref('')
+ const remember=ref(false),ready=ref(false),busy=ref(false)
++async function enter(){
++ await router.isReady()
++ const current=router.currentRoute.value
++ if(identity.value.role==='admin'&&sessionStorage.getItem('frp.server.trial'))await router.replace('/server/config')
++ else if(!allowedPage(current))await router.replace('/devices/summary')
++ signedIn.value=true
++}
+ onMounted(async()=>{
+   request<{oidc:boolean}>('options').then(o=>oidc.value=o.oidc).catch(()=>{})
+-  try{identity.value=await request('session');signedIn.value=true}
++  try{identity.value=await request('session');await enter()}
+   catch{signedIn.value=false}
+   finally{ready.value=true}
+ })
+@@ -45,8 +53,7 @@ async function login(){
+   error.value=''
+   try{
+     identity.value=await request('session','POST',{code:code.value,user:user.value,password:password.value,remember:remember.value})
+-    if(router.currentRoute.value.path==='/')await router.replace('/manage')
+-    signedIn.value=true
++    await enter()
+     authError.value=''
+   }catch(e){error.value=e instanceof Error?e.message:'登录失败'}
+   finally{code.value='';password.value='';busy.value=false}
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index 445398c..689aa5b 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -53,51 +53,31 @@
+         class="sidebar"
+         :class="{ 'mobile-open': isMobile && sidebarOpen }"
+       >
+-        <nav class="sidebar-nav">
+-          <router-link
+-            v-if="identity.role!=='viewer'" to="/"
+-            class="sidebar-link"
+-            :class="{ active: route.path === '/' }"
+-            @click="closeSidebar"
+-          >
+-            {{t('服务概览','Overview')}}
+-          </router-link>
+-          <router-link
+-            :to="identity.role==='viewer'?'/manage':'/clients'"
+-            class="sidebar-link"
+-            :class="{ active: route.path.startsWith('/clients')||route.path==='/manage' }"
+-            @click="closeSidebar"
+-          >
+-            {{t('客户端与设备','Clients and devices')}}
+-          </router-link>
+-          <router-link v-if="identity.role==='admin'" to="/manage?tab=server" class="sidebar-link" @click="closeSidebar">{{t('管理 frps','Manage frps')}}</router-link>
+-          <router-link
+-            v-if="identity.role!=='viewer'" to="/proxies"
+-            class="sidebar-link"
+-            :class="{
+-              active:
+-                route.path.startsWith('/proxies') ||
+-                route.path.startsWith('/proxy'),
+-            }"
+-            @click="closeSidebar"
+-          >
+-            {{t('映射监控','Proxies')}}
+-          </router-link>
++        <nav class="sidebar-nav" :aria-label="t('主菜单','Main navigation')">
++          <section v-for="group in groups" :key="group.title">
++            <h2>{{group.title}}</h2>
++            <router-link v-for="entry in group.items" :key="entry.key"
++              :to="entry.path" class="sidebar-link" :class="{active:menu===entry.key}"
++              :aria-current="menu===entry.key?'page':undefined" @click="closeSidebar">
++              <component :is="entry.icon" aria-hidden="true"/>
++              <span>{{entry.label}}</span>
++            </router-link>
++          </section>
+         </nav>
+       </aside>
+ 
+       <main id="content">
+-        <Manage v-if="identity.role==='viewer'&&route.path!=='/manage'"/>
+-        <router-view v-else :key="route.path==='/manage'?route.fullPath:route.path"></router-view>
++        <router-view :key="route.fullPath"/>
+       </main>
+     </div>
+   </div>
+ </template>
+ 
+ <script setup lang="ts">
+-import { ref, watch } from 'vue'
++import { ref, watch, computed, nextTick } from 'vue'
+ import { logout,t,language,identity } from './api/admin'
+-import Manage from './views/Manage.vue'
++import { Monitor, Operation, Connection, User, Lock, Document, Plus, Files, Grid } from '@element-plus/icons-vue'
++import './workspace.css'
+ import { useRoute } from 'vue-router'
+ import { useDark } from '@vueuse/core'
+ import { Moon, Sunny } from '@element-plus/icons-vue'
+@@ -109,6 +89,28 @@ const route = useRoute()
+ const isDark = useDark()
+ const { isMobile } = useResponsive()
+ 
++const menu=computed(()=>route.meta.menu || (route.path.startsWith('/clients')?'clients':route.path.startsWith('/prox')?'proxies':'overview'))
++const groups=computed(()=>{
++ const edit=identity.value.role!=='viewer',admin=identity.value.role==='admin'
++ return [
++  {title:t('服务端','Server'),items:[
++   {key:'overview',path:'/',icon:Grid,label:t('服务概览','Overview'),show:edit},
++   {key:'server',path:'/server/config',icon:Operation,label:t('服务端管理','Server management'),show:admin},
++   {key:'proxies',path:'/proxies',icon:Connection,label:t('全局映射','All proxies'),show:edit},
++  ]},
++  {title:t('客户端','Clients'),items:[
++   {key:'clients',path:'/clients',icon:User,label:t('客户端列表','All clients'),show:edit},
++   {key:'devices',path:'/devices/summary',icon:Monitor,label:t('设备管理','Devices'),show:true},
++   {key:'enroll',path:'/enroll',icon:Plus,label:t('注册设备','Enrollment'),show:edit},
++   {key:'batch',path:'/batch',icon:Files,label:t('模板与批量','Templates & batch'),show:edit},
++  ]},
++  {title:t('系统','System'),items:[
++   {key:'security',path:'/security/profile',icon:Lock,label:t('账号与安全','Access'),show:true},
++   {key:'audit',path:'/audit',icon:Document,label:t('操作审计','Audit log'),show:admin},
++  ]}
++ ].map(g=>({...g,items:g.items.filter(i=>i.show)})).filter(g=>g.items.length)
++})
++
+ const sidebarOpen = ref(false)
+ 
+ const toggleSidebar = () => {
+@@ -121,8 +123,9 @@ const closeSidebar = () => {
+ 
+ // Auto-close sidebar on route change
+ watch(
+-  () => route.path,
++  () => route.fullPath,
+   () => {
++    nextTick(()=>document.getElementById('content')?.scrollTo(0,0))
+     if (isMobile.value) {
+       closeSidebar()
+     }
+@@ -135,7 +138,7 @@ watch(
+ @media(max-width:540px){.header .header-controls{gap:4px}.header .github-link,.header .divider,.header .server-badge{display:none}.header .header-controls .el-button{padding:4px}}
+ :root {
+   --header-height: 50px;
+-  --sidebar-width: 200px;
++  --sidebar-width: 216px;
+   --header-bg: #ffffff;
+   --header-border: #e4e7ed;
+   --sidebar-bg: #ffffff;
+@@ -143,7 +146,7 @@ watch(
+   --text-secondary: #606266;
+   --text-muted: #909399;
+   --hover-bg: #efefef;
+-  --content-bg: #f9f9f9;
++  --content-bg: #f4f6fa;
+ }
+ 
+ html.dark {
+@@ -317,8 +320,14 @@ html.dark .theme-switch {
+   gap: 2px;
+ }
+ 
++.sidebar-nav section+section {margin-top:16px;border-top:1px solid var(--header-border);padding-top:12px}
++.sidebar-nav h2 {margin:4px 12px 8px;color:var(--text-secondary);font-size:12px;letter-spacing:.06em;font-weight:600}
++.sidebar-link svg {width:18px;height:18px;flex-shrink:0}
+ .sidebar-link {
+-  display: block;
++  display:flex;
++  align-items:center;
++  gap:10px;
++  min-height:42px;
+   text-decoration: none;
+   font-size: 15px;
+   color: var(--text-secondary);
+@@ -333,9 +342,9 @@ html.dark .theme-switch {
+ }
+ 
+ .sidebar-link.active {
+-  color: var(--text-primary);
+-  background: var(--hover-bg);
+-  font-weight: 500;
++  color:var(--el-color-primary);
++  background:var(--el-color-primary-light-9);
++  font-weight:600;
+ }
+ 
+ /* Hamburger button (mobile only) */
+@@ -376,11 +385,11 @@ html.dark .theme-switch {
+   flex: 1;
+   min-width: 0;
+   overflow-y: auto;
+-  padding: 40px;
++  padding: clamp(18px, 2.4vw, 36px);
+ }
+ 
+ #content > * {
+-  max-width: 1024px;
++  max-width: 1340px;
+   margin: 0 auto;
+ }
+ 
+@@ -529,7 +538,8 @@ html.dark .el-switch {
+ 
+   #content {
+     width: 100%;
+-    padding: 20px;
++    padding: 15px;
+   }
++  .sidebar:not(.mobile-open){visibility:hidden}
+ }
+ </style>
+diff --git a/web/frps/src/api/fleet.ts b/web/frps/src/api/fleet.ts
+index 07cf782..112d39a 100644
+--- a/web/frps/src/api/fleet.ts
++++ b/web/frps/src/api/fleet.ts
+@@ -41,7 +41,7 @@ export function manageLink(c:{user:string,clientID:string,key?:string,name?:stri
+  const match=managed(c)
+  const key=c.key||[c.user,c.clientID].filter(Boolean).join('.')
+  const name=c.user && c.name?.startsWith(c.user+'.') ? c.name.slice(c.user.length+1):c.name
+- return {path:'/manage',query:{...(match?{id:match.ID}:{key}),action,name,state:reg(c)}}
++ return {path:action==='edit'||action==='add'?'/devices/mappings':'/devices/summary',query:{...(match?{id:match.ID}:{key}),action,name,state:reg(c)}}
+ }
+ export function status(d?:Row|null){
+  if(!d)return t('未受管 · 查看注册条件','Unmanaged · Registration')
+diff --git a/web/frps/src/router/index.ts b/web/frps/src/router/index.ts
+index 5462d87..77fd265 100644
+--- a/web/frps/src/router/index.ts
++++ b/web/frps/src/router/index.ts
+@@ -1,17 +1,42 @@
+ import { createRouter, createWebHashHistory } from 'vue-router'
++import { identity, signedIn } from '../api/admin'
++import type { RouteLocationNormalized } from 'vue-router'
+ import ServerOverview from '../views/ServerOverview.vue'
+ import Clients from '../views/Clients.vue'
+ import ClientDetail from '../views/ClientDetail.vue'
+ import Proxies from '../views/Proxies.vue'
+ import ProxyDetail from '../views/ProxyDetail.vue'
+ 
++const sections=['summary','mappings','visitors','monitor','diagnostics','logs','editor','tasks','policy']
++const devices=()=>import('../views/Manage.vue')
+ const router = createRouter({
+   history: createWebHashHistory(),
+   scrollBehavior() {
+     return { top: 0 }
+   },
+   routes: [
+-    { path:'/manage', name:'Manage', component:()=>import('../views/Manage.vue') },
++    {
++      path: '/manage',
++      redirect: ({query}) => {
++        const {tab,batch,...context}=query
++        if(tab==='server')return '/server/config'
++        if(tab==='access')return '/security/profile'
++        if(tab==='audit')return '/audit'
++        if(batch==='1')return {path:'/batch',query:context}
++        const section=tab||(['add','edit'].includes(String(context.action))?'mappings':'summary')
++        return {path:'/devices/'+(sections.includes(String(section))?section:'summary'),query:context}
++      }
++    },
++    {path:'/server',redirect:'/server/config'},
++    {path:'/server/:section(config|limits|history|maintenance)',component:()=>import('../views/ServerDesk.vue'),meta:{menu:'server',admin:true}},
++    {path:'/security',redirect:'/security/profile'},
++    {path:'/security/:section(profile|accounts)',component:()=>import('../views/AccessDesk.vue'),meta:{menu:'security'}},
++    {path:'/audit',component:()=>import('../views/AccessDesk.vue'),meta:{menu:'audit',admin:true}},
++    {path:'/devices',redirect:'/devices/summary'},
++    {path:'/devices/:section('+sections.join('|')+')',component:devices,meta:{menu:'devices'}},
++    {path:'/batch',component:devices,meta:{menu:'batch',edit:true}},
++    {path:'/enroll',component:devices,meta:{menu:'enroll',edit:true}},
++    {path:'/:pathMatch(.*)*',redirect:'/'},
+     {
+       path: '/',
+       name: 'ServerOverview',
+@@ -40,4 +65,13 @@ const router = createRouter({
+   ],
+ })
+ 
++export function allowedPage(to:RouteLocationNormalized){
++  const role=identity.value.role
++  const section=String(to.params.section)
++  if(role!=='admin' && (to.meta.admin || ['accounts','policy','tasks'].includes(section) || to.query.view==='backup'))return false
++  if(role==='viewer')return to.meta.menu==='security'||(to.meta.menu==='devices'&&['summary','monitor','diagnostics','logs'].includes(section))
++  return true
++}
++router.beforeEach(to=>!signedIn.value||allowedPage(to)||'/devices/summary')
++
+ export default router
+diff --git a/web/frps/src/views/AccessDesk.vue b/web/frps/src/views/AccessDesk.vue
+index ab81b14..5fcf8b8 100644
+--- a/web/frps/src/views/AccessDesk.vue
++++ b/web/frps/src/views/AccessDesk.vue
+@@ -1,8 +1,17 @@
+ <template>
+- <div class="desk">
++ <section class="workspace">
++  <header class="page-head"><div><h1>{{auditOnly?t('操作审计','Audit log'):t('账号与安全','Access')}}</h1>
++   <p>{{auditOnly?t('查看并导出管理操作记录','Review and export administrative activity'):identity.user+' · '+role(identity.role)}}</p></div>
++  </header>
++  <nav v-if="!auditOnly&&identity.role==='admin'" class="tabs">
++   <router-link to="/security/profile" :class="{active:profile}">{{t('登录安全','Sign-in security')}}</router-link>
++   <router-link to="/security/accounts" :class="{active:!profile}">{{t('用户与 API 令牌','Users and API tokens')}}</router-link>
++  </nav>
++  <div class="desk surface">
+   <p role="status">{{message}}</p>
+   <p v-if="directory.Quarantined" class="warning">{{t('隔离的异常设备记录','Quarantined device records')}} · {{directory.Quarantined}}</p>
+-  <h3>{{identity.user}} · {{role(identity.role)}}</h3>
++  <template v-if="profile">
++  <h3>{{t('动态口令','Two-factor authentication')}}</h3>
+   <button v-if="!directory.OTP&&!secret" @click="run(enroll)">{{t('设置动态口令','Set up TOTP')}}</button>
+   <form v-else @submit.prevent="run(otp)">
+    <p v-if="secret">{{t('在验证器中添加此密钥，输入当前口令确认','Enter this key in an authenticator and verify the current code')}}</p>
+@@ -13,7 +22,8 @@
+    </div>
+    <button>{{directory.OTP?t('关闭动态口令','Disable TOTP'):t('启用动态口令','Enable TOTP')}}</button>
+   </form>
+-  <template v-if="identity.role==='admin'">
++  </template>
++  <template v-else-if="identity.role==='admin'&&!auditOnly">
+    <h3>{{t('用户与 API 令牌','Users and API tokens')}}</h3>
+    <form @submit.prevent="run(create)">
+     <div class="fields">
+@@ -36,7 +46,9 @@
+    <div class="row" v-for="(u,name) in directory.Tokens" :key="name">
+     <b>API · {{name}}</b><span>{{role(u.Role)}} · {{stamp(u.Until)}}</span><button @click="run(()=>drop('revoke',String(name)))">{{t('撤销','Revoke')}}</button>
+    </div>
+-   <div class="bar"><h3>{{t('操作审计','Audit log')}}</h3><button @click="run(refresh)">{{t('刷新','Refresh')}}</button>
++  </template>
++  <template v-else-if="auditOnly">
++   <div class="bar"><button @click="run(refresh)">{{t('刷新','Refresh')}}</button>
+     <button @click="download(JSON.stringify(filtered),'audit.json')">{{t('导出','Export')}}</button>
+     <button @click="live=!live">{{live?t('暂停订阅','Pause'):t('订阅审计','Subscribe')}}</button>
+     <label><input type="checkbox" v-model="follow">{{t('自动滚动','Auto-scroll')}}</label>
+@@ -47,11 +59,16 @@
+     <time>{{stamp(e.At)}}</time><b>{{e.User}}</b><span>{{e.Method}} {{e.Path}} {{e.Op}} {{devices.find(d=>d.ID===e.Device)?.Label}} {{e.Device.slice(0,8)}} · {{e.Status}}</span>
+    </div></div>
+   </template>
+- </div>
++  </div>
++ </section>
+ </template>
+ <script setup lang="ts">
+ import {devices,useFleet} from '../api/fleet'
+-useFleet()
++import {useRoute} from 'vue-router'
++const route=useRoute()
++const auditOnly=route.path==='/audit'
++const profile=route.params.section==='profile'
++if(auditOnly)useFleet()
+ import {ref,computed,onUnmounted} from 'vue'
+ import {t,identity,download,stamp,request} from '../api/admin'
+ type Row=Record<string,any>
+@@ -73,8 +90,8 @@ const timer=window.setInterval(async()=>{
+ },5000)
+ onUnmounted(()=>window.clearInterval(timer))
+ async function refresh(){
+- directory.value=await request('access')
+- if(identity.value.role==='admin')audit.value=(await request<Row[]>('audit')).reverse()
++ if(!auditOnly)directory.value=await request('access')
++ else audit.value=(await request<Row[]>('audit')).reverse()
+ }
+ async function run(fn:()=>Promise<void>){
+  message.value='';token.value=''
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index 4bbcb21..bcdcc90 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -24,10 +24,8 @@
+       </div>
+ 
+       <div class="search-section">
+-        <router-link to="/manage">{{tr('设备管理','Devices')}} · {{devices.length}}</router-link>
+-        <router-link to="/manage?tab=editor">{{tr('配置中心','Configuration')}}</router-link>
+-        <router-link to="/manage?tab=monitor">{{tr('监控与诊断','Monitoring')}}</router-link>
+-        <router-link to="/manage?tab=editor&amp;batch=1">{{tr('批量管理','Batch changes')}}</router-link>
++        <router-link to="/devices/summary">{{tr('设备管理','Devices')}} · {{devices.length}}</router-link>
++        <router-link to="/enroll">{{tr('注册设备','Enrollment')}}</router-link>
+         <el-input
+           v-model="searchText"
+           :placeholder="tr('搜索客户端…', 'Search clients...')"
+@@ -40,7 +38,7 @@
+ 
+     <div v-loading="loading" class="clients-content">
+       <div v-if="savedOnly.length" class="saved-list">
+-       <router-link v-for="d in savedOnly" :key="d.ID" :to="{path:'/manage',query:{id:d.ID}}">
++       <router-link v-for="d in savedOnly" :key="d.ID" :to="{path:'/devices/summary',query:{id:d.ID}}">
+         {{d.Label||d.ClientID}} · {{d.Group}} · {{status(d)}}
+        </router-link>
+       </div>
+@@ -220,6 +218,8 @@ onUnmounted(() => {
+ <style scoped>
+ .saved-list{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0}
+ .saved-list a{background:var(--header-bg);padding:10px;border-radius:8px;overflow-wrap:anywhere}
++.search-section a{color:var(--el-color-primary);text-decoration:none;font-size:14px}
++.search-section .search-input{flex:1 1 240px;min-width:0}
+ .search-section{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+ .clients-page {
+   display: flex;
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 5531dec..effca6d 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -1,7 +1,7 @@
+ <template>
+  <div class="desk">
+-  <div class="bar">
+-   <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="choose(key)">{{label}}</button>
++  <div v-if="!batch" class="bar">
++   <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="router.push({path:'/devices/editor',query:{id:device.ID,view:String(key)}})">{{label}}</button>
+   </div>
+   <template v-if="mode==='source'||mode==='template'">
+    <template v-if="mode==='source'">
+@@ -101,11 +101,12 @@
+ </template>
+ <script setup lang="ts">
+ import {computed,ref,watch} from 'vue'
+-import {useRoute} from 'vue-router'
++import {useRoute,useRouter} from 'vue-router'
+ import {request,identity,t,download,stamp} from '../api/admin'
+ import SourceEditor from './SourceEditor.vue'
+ import OptionFields from './OptionFields.vue'
+ type Data=Record<string,any>
++const route=useRoute(),router=useRouter(),batch=route.path==='/batch'
+ const props=defineProps<{device:Data,config:Data,devices:Data[]}>()
+ const emit=defineEmits(['saved'])
+ const mode=ref('source'),format=ref('json'),error=ref(''),busy=ref(false)
+@@ -114,7 +115,7 @@ const link=ref({type:'stcp',name:'',localIP:'127.0.0.1',localPort:80,secretKey:'
+ const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff:string,restart:boolean}[]>([])
+ const visual=ref<Data>(),commonFields=ref<Data>({}),templates=ref<Record<string,Data>>({}),templateName=ref(''),withCommon=ref(false)
+ const modes=computed<Record<string,string>>(()=>({
+- source:t('配置文件','Editor'),history:t('版本历史','History'),template:t('模板与批量','Templates'),pair:t('双端向导','Visitor wizard'),
++ source:t('配置文件','Editor'),history:t('版本历史','History'),pair:t('双端向导','Visitor wizard'),
+  ...(identity.value.role==='admin'?{backup:t('备份与恢复','Backups')}:{})} as Record<string,string>))
+ function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
+ const base=ref<Data>(baseOf(props.device,props.config))
+@@ -145,7 +146,8 @@ function choose(next:string){
+  source.value=next==='backup'?'':JSON.stringify(base.value.Config,null,2)
+  if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
+ }
+-choose(useRoute().query.batch==='1'?'template':'source')
++const view=String(route.query.view||'')
++choose(batch?'template':Object.hasOwn(modes.value,view)?view:'source')
+ const notice=ref('')
+ function loadConfig(data:Data){
+  visual.value=undefined
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index f9dd4d9..62c9457 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -1,33 +1,51 @@
+ <template>
+-  <section class="manage">
+-    <div class="top">
+-      <div>
+-        <h1>{{t('设备管理','Device management')}}</h1>
+-        <router-link v-if="canEdit" to="/clients">{{t('全部客户端','All clients')}}</router-link>
+-        <small>{{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</small>
+-      </div>
+-      <el-button :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+-    </div>
++  <section class="manage workspace">
++    <header class="page-head">
++     <div><h1>{{enroll?t('注册设备','Enrollment'):batch?t('模板与批量','Templates & batch'):t('设备管理','Devices')}}</h1>
++      <p v-if="enroll">{{t('在新设备上配置 frpc 并连接当前服务端','Connect a new frpc to this server')}}</p>
++      <p v-else>frpc · {{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</p>
++     </div>
++     <div class="page-actions">
++      <router-link v-if="canEdit" to="/clients">{{t('全部客户端','All clients')}}</router-link>
++      <el-button v-if="!enroll" :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
++     </div>
++    </header>
+     <el-alert v-if="error" type="error" :title="error" @close="error=''"/>
+     <div v-if="published.length" class="panel">
+      <div class="top"><strong>{{t('批量处理结果','Batch results')}}</strong><el-button @click="published=[]">{{t('关闭','Dismiss')}}</el-button></div>
+      <div class="line" v-for="r in published" :key="r.ID">
+-      <button @click="select(r.ID);tab='device'">{{r.Label||r.ClientID}}</button>
++      <button @click="select(r.ID,'summary')">{{r.Label||r.ClientID}}</button>
+       <span>v{{r.expected}} · {{r.Revision>r.expected?t('已被新版本替代','Superseded'):status(r)}} · {{message(r.Error)}}</span>
+      </div>
+     </div>
+-    <details v-if="canEdit" class="panel">
+- <summary>{{t('新设备注册模板','New device template')}}</summary>
++    <div v-if="enroll" class="panel enrollment">
++ <h2>{{t('新设备注册模板','New device template')}}</h2>
+  <p>{{t('核对地址和指纹，填写 Token。首次启动自动保存独立身份，请勿复制设备密钥。','Verify the endpoint and fingerprint, then enter the token. Identity persists on first start. Never clone the device key.') }}</p>
+  <textarea readonly ref="bootstrap" :value="example"></textarea>
+  <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
+- </details>
+- <nav class="tabs">
+- <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" @click="tab=key">{{label}}</button>
++ <router-link to="/devices/summary">{{t('查看注册状态','View enrollment status')}}</router-link>
++ </div>
++ <template v-else>
++ <div v-if="list.length" class="picker">
++  <label for="device-picker">{{batch?t('模板来源','Template source'):t('当前设备','Device')}}</label>
++  <el-select id="device-picker" :model-value="id||undefined" @change="select($event)" filterable :filter-method="filter" @visible-change="resetFilter"
++   :placeholder="t('选择设备','Select a device')" :no-match-text="t('没有匹配项','No matches')">
++   <el-option v-for="d in choices" :key="d.ID" :value="d.ID" :label="deviceText(d)">
++    <i :class="{online:d.Online}"/>{{deviceText(d)}}
++   </el-option>
++  </el-select>
++  <template v-if="device">
++   <el-tag :type="device.Online?'success':'info'">{{device.Online?t('在线','Online'):t('离线','Offline')}}</el-tag>
++   <el-tag :type="device.Error||device.Revision!==device.Applied?'warning':'success'">{{sync}}</el-tag>
++   <span class="revision">v{{device.Applied}} / v{{device.Revision}}</span>
++   <el-button v-if="canEdit&&!batch" link type="primary" @click="settings()">{{t('配置与备注','Settings and labels')}}</el-button>
++  </template>
++ </div>
++ <nav v-if="!batch" class="tabs device-tabs" :aria-label="t('设备功能','Device sections')">
++  <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" :aria-current="tab===key?'page':undefined" @click="go(String(key))">{{label}}</button>
+  </nav>
+- <AccessDesk v-if="tab==='access'" class="panel"/>
+- <ServerDesk v-else-if="tab==='server'&&identity.role==='admin'" class="panel"/>
+- <div v-else-if="!device&&!loading" class="panel empty">
++ <div v-if="batch&&device" class="page-actions batch-device"><router-link :to="{path:'/devices/summary',query:{id}}">{{t('查看来源设备','View source device')}} →</router-link></div>
++ <div v-if="!device&&!loading" class="panel empty">
+       <strong>{{route.query.key||route.query.id||locationHost}}</strong>
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
+       <p class="warning">{{reason(String(route.query.state||''))}}</p>
+@@ -35,36 +53,24 @@
+       <p>{{t('普通登录不会授予管理权限。原版 frpc 只能查看连接和流量，请安装增强版。未收到管理上报时无法判断具体版本和客户端本地错误。','A regular login does not grant management. Install the enhanced client for remote changes. Without reports the server cannot identify the exact build or local errors.')}}</p>
+       <p>{{t('请检查控制端口、认证令牌、TLS 指纹或 CA、设备密钥权限、重复身份，以及 adminMode 是否为 full 或 merge。','Check network access, token, TLS pin or CA, writable key, duplicate identity and adminMode full or merge.')}}</p>
+       <p v-if="tab==='monitor'">{{t('控制端口','Control port')}} {{port}} · frps {{serverVersion}} · {{t('已注册','Registered')}} {{list.length}} · {{pin?t('可用指纹配对','Pin available'):t('请检查 CA 信任','Check CA trust')}}</p>
++      <router-link v-if="canEdit" to="/enroll">{{t('注册设备','Enrollment')}}</router-link>
+       <textarea v-if="tab==='editor'" readonly :value="example"></textarea>
+       <p>{{t('设备密钥文件需要可写并持久保存。未启用管理的客户端可在 ','Keep the device key writable and persistent. Unmanaged clients appear in ')}}<router-link v-if="canEdit" to="/clients">{{t('全部客户端','Clients')}}</router-link>{{t(' 查看。','.')}}</p>
+     </div>
+-    <PolicyDesk v-if="tab==='policy'&&!list.length" id="" :config="config" class="panel"/>
+-    <div v-if="list.length&&!['access','server'].includes(tab)" class="grid">
+-      <aside class="panel">
+-        <el-input v-model="search" clearable :placeholder="t('名称、分组、地址或系统','Name, tag, group, address or OS')" />
+-        <button v-for="d in filtered" :key="d.ID" :class="{chosen:d.ID===id}" @click="select(d.ID)">
+-          <strong><i :class="{online:d.Online}"/>{{d.Label||d.ClientID}}</strong>
+-          <small v-if="d.Tags?.length">{{d.Tags.join(' · ')}}</small>
+-          <small>{{d.Group||d.User||t('未分组','Ungrouped')}} · {{d.OS}} / {{d.Arch}}</small>
+-        </button>
+-        <p v-if="!filtered.length">{{t('没有匹配项','No matches')}}</p>
+-      </aside>
+-      <article v-if="device">
+- <template v-if="tab!=='device'">
++    <div v-if="device" class="grid">
++      <article>
++ <template v-if="!['summary','mappings','visitors'].includes(tab)">
+   <div class="panel">
+-   <h2>{{device.Label||device.ClientID}}</h2>
+-   <MonitorDesk v-if="tab==='monitor'" :key="id" :id="id" :config="config" :mapping="mapping"/>
++   <MonitorDesk v-if="['monitor','diagnostics','logs'].includes(tab)" :section="tab" :key="id" :id="id" :config="config" :mapping="mapping"/>
+    <TaskDesk v-if="tab==='tasks'&&identity.role==='admin'" :key="id" :device="device" @saved="refresh(true)"/>
+-   <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
++   <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id+editorKey" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
+    <PolicyDesk v-if="tab==='policy'" :key="id" :id="id" :config="config"/>
+   </div>
+  </template>
+  <template v-else>
+-        <div class="panel">
++        <div class="panel" v-if="tab==='summary'">
+           <div class="top">
+             <h2>{{device.Label||device.Host||device.ClientID}}</h2>
+-            <el-tag :type="device.Online?'success':'info'">{{device.Online?t('在线','Online'):t('离线','Offline')}}</el-tag>
+-            <el-tag :type="device.Error||device.Revision!==device.Applied?'warning':'success'">{{sync}}</el-tag>
+             <el-tag v-if="stale" type="warning">{{t('上报延迟','Report delayed')}}</el-tag>
+             <router-link v-if="canEdit" :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
+           </div>
+@@ -102,20 +108,25 @@
+             </dl>
+           </details>
+         </div>
+-        <div v-if="canEdit" class="panel">
++        <div v-if="canEdit&&tab==='summary'" class="panel">
+           <div class="top">
+             <h2>{{t('受管配置','Managed configuration')}}</h2>
+-            <el-button @click="settings()">{{t('配置与备注','Settings and labels')}}</el-button>
++            <el-button type="primary" plain @click="go('mappings')">{{t('代理映射','Proxies')}} · {{config.proxies.length}}</el-button>
++            <el-button @click="go('visitors')">Visitor · {{config.visitors.length}}</el-button>
+             <el-button :disabled="!device.CanUndo||saving" @click="confirmChange(t('恢复上一个配置版本？','Restore the previous revision?'),undefined,true)">{{t('回滚','Undo')}}</el-button>
+           </div>
+           <p>{{status(device)}} · {{t('设备 ID','Device ID')}} {{device.ID}} · {{t('管理协议','Management protocol')}} {{device.Platform?.Protocol||1}} · {{device.Platform?.Build||t('旧版','Legacy')}}</p>
+           <p>{{t('接入监听','Listener')}} {{device.Endpoint||'—'}} · {{t('能力','Capabilities')}} {{device.Platform?.Capabilities?.map(message).join(' · ')||'—'}}</p>
+           <p v-if="!device.Online">{{t('设备离线。保存的配置将在下次认证成功后同步。','Offline. Changes will sync on the next authenticated connection.')}}</p>
++        </div>
++        <div v-if="canEdit&&tab!=='summary'" class="panel">
+           <div v-for="kind in kinds" :key="kind">
++            <p v-if="!device.Online">{{t('设备离线，修改将在重连后下发。','Offline. Changes will be sent on reconnect.')}}</p>
+             <div class="top">
+               <strong>{{kind==='proxies'?t('代理映射','Proxies'):'Visitor'}} · {{config[kind]?.length||0}}</strong>
+               <el-button type="primary" plain size="small" @click="edit(kind,-1)">{{t('添加','Add ')}}{{kind==='proxies'?t('映射','proxy'):' Visitor'}}</el-button>
+             </div>
++            <div v-if="!config[kind].length" class="placeholder">{{kind==='proxies'?t('暂无代理映射','No proxies configured'):t('暂无 Visitor','No visitors configured')}}</div>
+             <div class="line" v-for="(entry,index) in config[kind]" :key="entry.name">
+               <div><b>{{entry.name}}</b> · {{entry.type.toUpperCase()}}
+                 <small>{{address(entry,kind)}}</small>
+@@ -125,7 +136,7 @@
+                 <el-button link type="primary" @click="edit(kind,index)">{{t('编辑','Edit')}}</el-button>
+                 <el-button link @click="duplicate(kind,index)">{{t('复制','Copy')}}</el-button>
+                 <el-button v-if="list.length>1" link @click="transfer(kind,index)">{{t('迁移','Move')}}</el-button>
+-                <el-button link @click="mapping=kind+'/'+entry.name;tab='monitor'">{{t('诊断与日志','Diagnostics and logs')}}</el-button>
++                <el-button link @click="go('diagnostics',kind+'/'+entry.name)">{{t('诊断与日志','Diagnostics and logs')}}</el-button>
+                 <el-button link @click="toggle(kind,index)">{{entry.enabled===false?t('启用','Enable'):t('停用','Disable')}}</el-button>
+                 <el-button link type="danger" @click="remove(kind,index)">{{t('删除','Delete')}}</el-button>
+               </div>
+@@ -139,6 +150,7 @@
+       </template>
+       </article>
+     </div>
++    </template>
+     <el-dialog v-model="open" :title="title" width="min(600px,94vw)" :close-on-click-modal="false" destroy-on-close>
+       <div v-if="mode==='settings'" class="fields">
+         <label>{{t('名称','Name')}}<input v-model="label" maxlength="64"></label>
+@@ -189,28 +201,32 @@
+ 
+ <script setup lang="ts">
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+-import {useRoute} from 'vue-router'
++import {useRoute,useRouter} from 'vue-router'
+ import {request,t,identity,message} from '../api/admin'
+ import {status,reason} from '../api/fleet'
+ import TaskDesk from './TaskDesk.vue'
+ const locationHost=location.host
+ import ConfigDesk from './ConfigDesk.vue'
+-import AccessDesk from './AccessDesk.vue'
+ import MonitorDesk from './MonitorDesk.vue'
+ import PolicyDesk from './PolicyDesk.vue'
+-import ServerDesk from './ServerDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+-const tags=ref(''),tab=ref('device')
+-if(identity.value.role==='admin'&&sessionStorage.getItem('frp.server.trial'))tab.value='server'
+-const mapping=ref('')
++const route=useRoute(),router=useRouter()
++const batch=route.path==='/batch',enroll=route.path==='/enroll'
++const tab=batch?'editor':String(route.params.section)
++const tags=ref('')
++const mapping=typeof route.query.mapping==='string'?route.query.mapping:''
+ const tabs=computed<Record<string,string>>(()=>{
+- const out:Record<string,string>={device:t('设备概况','Summary'),monitor:t('监控与诊断','Monitoring')}
++ const out:Record<string,string>={summary:t('设备概况','Summary')}
++ if(canEdit.value){out.mappings=t('代理映射','Proxies');out.visitors='Visitor'}
++ out.monitor=t('资源监控','Monitoring')
++ out.diagnostics=t('映射诊断','Diagnostics')
++ out.logs=t('日志与告警','Logs & alerts')
+  if(canEdit.value)out.editor=t('配置中心','Configuration')
+- if(identity.value.role==='admin')out.tasks=t('任务与操作','Tasks')
+- if(identity.value.role==='admin')out.policy=t('资源与服务端','Resources')
+- if(identity.value.role==='admin')out.server=t('服务端管理','Server management')
+- out.access=t('账号与安全','Access')
++ if(identity.value.role==='admin'){
++   out.tasks=t('任务与操作','Tasks')
++   out.policy=t('资源配额','Quotas')
++ }
+  return out
+ })
+ const schema=ref<Record<string,any>>({})
+@@ -220,14 +236,15 @@ const fields=computed(()=>{
+  for(const k of ['name','type','localIP','localPort','remotePort','customDomains','bindAddr','bindPort','serverName','secretKey'])delete f[k]
+  return f
+ })
++const editorKey=ref(0)
+ const published=ref<(Device&{expected:number})[]>([])
+ function afterBatch(changes:Record<string,any>[]){
+  published.value=changes.map(q=>({...list.value.find(d=>d.ID===q.ID)!,expected:q.Revision+1,Revision:q.Revision+1}))
+- tab.value='device';refresh(true)
++ refresh(true).then(()=>{editorKey.value++});document.getElementById('content')?.scrollTo(0,0)
+ }
+ 
+-const kinds=['proxies','visitors'] as const
+-type Kind=typeof kinds[number]
++type Kind='proxies'|'visitors'
++const kinds:Kind[]=[tab==='visitors'?'visitors':'proxies']
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+ type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
+@@ -244,13 +261,13 @@ interface Device {
+ import { getServerInfo } from '../api/server'
+ const serverVersion=ref(''),port=ref(7000),bootstrap=ref<HTMLTextAreaElement>(),pin=ref('')
+ onMounted(async()=>{
+- if(!canEdit.value)return
++ if(!canEdit.value||(!enroll&&!['monitor','editor'].includes(tab)))return
+  try{
+   const pair=await request<{pin:string;stable:boolean}>('tools?op=pair')
+   if(pair.stable)pin.value=pair.pin
+  }catch{ /* CA template for older controllers */ }
+ })
+-onMounted(async()=>{if(canEdit.value)try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
++onMounted(async()=>{if(canEdit.value&&(enroll||['summary','monitor','editor'].includes(tab)))try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
+ const example=computed(()=>[
+  'serverAddr = '+JSON.stringify(location.hostname),'serverPort = '+port.value,
+  'loginFailExit = false','adminMode = "full"','adminLowPower = true',
+@@ -262,17 +279,18 @@ function copyTemplate(){
+  if(navigator.clipboard)navigator.clipboard.writeText(example.value).catch(()=>bootstrap.value?.select())
+  else document.execCommand('copy')
+ }
+-const route=useRoute()
+-if(route.query.tab==='server'&&identity.value.role==='admin')tab.value='server'
+-if(route.query.tab==='monitor'||(route.query.tab==='editor'&&canEdit.value))tab.value=route.query.tab
+ let deepLink=true
+-const id=ref(''),search=ref(''),error=ref(''),problem=ref('')
++const id=ref(''),error=ref(''),problem=ref('')
+ const list=ref<Device[]>([]),device=ref<Device>()
+ const loading=ref(false),saving=ref(false),open=ref(false)
+ const blank=():Config=>({proxies:[],visitors:[],interval:15})
+ const config=ref<Config>(blank())
+ const stats=computed(()=>device.value?.Stats)
+-const filtered=computed(()=>list.value.filter(d=>[d.Label,d.Group,d.Host,d.User,d.ClientID,d.IP,d.OS,d.Arch,...(d.Tags||[])].join(' ').toLowerCase().includes(search.value.toLowerCase())))
++const deviceText=(d:Device)=>[d.Label,d.ClientID,d.Group].filter(Boolean).join(' · ')
++const search=ref('')
++function filter(value:string){search.value=value.toLowerCase()}
++function resetFilter(){search.value=''}
++const choices=computed(()=>list.value.filter(d=>[deviceText(d),d.Host,d.IP,d.OS,d.Arch,...(d.Tags||[])].join(' ').toLowerCase().includes(search.value)))
+ const clientKey=(d:Device)=>[d.User,d.ClientID].filter(Boolean).join('.')
+ const stale=computed(()=>device.value?.Online&&Date.now()/1000-device.value.Last>Math.max(device.value.Interval||15,stats.value?.LowPower?60:15)*3)
+ const sync=computed(()=>device.value?.Error?t('应用失败','Apply failed'):device.value?.Revision!==device.value?.Applied?t('待同步','Pending'):t('配置已同步','Synced'))
+@@ -293,12 +311,12 @@ function phase(e:Entry,k:Kind){
+   return message(state?.Error)||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')
+ }
+ let generation=0,timer:number|undefined
+-async function select(key:string){
+-  mapping.value=''
+-  deepLink=false
+-  id.value=key
+-  device.value=undefined;config.value=blank()
+-  await refresh(true)
++function go(section:string,target=mapping){
++ const context=id.value?{id:id.value}:{key:route.query.key,state:route.query.state,id:route.query.id}
++ router.push({path:'/devices/'+section,query:{...context,mapping:['diagnostics','logs'].includes(section)&&target?target:undefined}})
++}
++function select(key:string,section=batch?'batch':tab){
++ router.push({path:section==='batch'?'/batch':'/devices/'+section,query:{id:key,view:section===tab?route.query.view:undefined}})
+ }
+ async function refresh(force=false){
+   if(!force&&(loading.value||document.hidden||saving.value||open.value))return
+@@ -313,8 +331,13 @@ async function refresh(force=false){
+       const {id:target,key}=route.query
+       const choices=rows.filter(d=>target?d.ID===target:key?clientKey(d)===key:true)
+       id.value=(target||key)&&choices.length!==1?'':choices[0]?.ID||''
++      if(id.value&&!target){
++       await router.replace({path:route.path,query:{...route.query,id:id.value,key:undefined,state:undefined}})
++       return
++      }
+     }
+     if(!id.value)return
++    if(!rows.some(d=>d.ID===id.value)){device.value=undefined;config.value=blank();return}
+     const withConfig=force||device.value?.Digest!==rows.find(d=>d.ID===id.value)?.Digest||device.value?.Revision!==rows.find(d=>d.ID===id.value)?.Revision
+     const [current]=await request<Device[]>('devices?id='+id.value+(withConfig?'&config=1':''),'GET',undefined,!force)
+     if(n!==generation||open.value||!current)return
+@@ -341,7 +364,8 @@ async function refresh(force=false){
+   finally{if(n===generation)loading.value=false}
+ }
+ onMounted(()=>{
+- if(canEdit.value)request<Record<string,any>>('tools?op=schema').then(v=>schema.value=v).catch(e=>error.value=String(e))
++ if(enroll)return
++ if(canEdit.value&&['mappings','visitors'].includes(tab))request<Record<string,any>>('tools?op=schema').then(v=>schema.value=v).catch(e=>error.value=String(e))
+  refresh(true);timer=window.setInterval(()=>refresh(),4000)})
+ onUnmounted(()=>{generation++;clearInterval(timer)})
+ 
+@@ -438,13 +462,25 @@ h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:19px}
+ small,p{display:block;color:var(--text-secondary);font-size:13px}
+ .top,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+ .top>:first-child{margin-right:auto}.top{margin:12px 0}
+-.grid{display:grid;grid-template-columns: minmax(200px,24%) minmax(0,1fr);gap:18px}
++.batch-device{margin:0 0 12px}
++.workspace .device-tabs{gap:4px clamp(10px,1.3vw,20px)}
++@media(max-width:620px){
++ .workspace .device-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:4px;background:var(--header-bg);border-radius:10px;border:1px solid var(--header-border)}
++ .workspace .device-tabs button{font-size:12px;padding:8px 0;border:none;border-radius:6px;white-space:normal;line-height:1.35}
++ .workspace .device-tabs button.active{background:var(--el-color-primary-light-9)}
++}
++.page-actions,.picker{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
++.page-actions a,.enrollment a{color:var(--el-color-primary);text-decoration:none}
++.picker{padding:12px 16px;border:1px solid var(--header-border);border-radius:12px;background:var(--header-bg);margin-bottom:10px}
++.picker label,.revision{font-size:13px;color:var(--text-secondary)}
++.picker .el-select{width:clamp(210px,36%,450px);min-width:0;margin-right:auto}
++.picker :deep(.el-select__selected-item){max-width:100%}
++.enrollment textarea{min-height:240px;line-height:1.6}
++.enrollment button{cursor:pointer;padding:9px 14px;border:0;border-radius:7px;color:white;background:#2066ce;margin:12px 16px 0 0}
++.placeholder{padding:44px 12px;text-align:center;background:var(--content-bg);border-radius:8px;color:var(--text-secondary)}
+ .panel{padding:18px;background:var(--header-bg);border-radius:14px;border:1px solid var(--header-border);margin-bottom:16px}
+ .empty{padding:50px 24px;text-align:center}
+ .empty p{margin:12px auto}
+-aside.panel{height:fit-content;max-height:76vh;overflow:auto;padding:12px}
+-aside button{border:0;cursor:pointer;display:block;text-align:left;width:100%;padding:12px;color:inherit;background:none;border-radius:8px;margin-top:8px}
+-aside button:hover{background:var(--hover-bg)}aside button.chosen{background:#408eff1a;color:var(--el-color-primary)}
+ i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab3;margin-right:8px}i.online{background:#14ad79}
+ .metrics,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
+ .metrics{grid-template-columns:repeat(auto-fit,minmax(158px,1fr))}
+@@ -457,21 +493,5 @@ dl{display:grid;grid-template-columns:110px 1fr;gap:6px}dd{margin:0}dt{color:var
+ .line span{max-width:38%}.line div:first-child{min-width:28%}
+ input,textarea,select{width:100%;box-sizing:border-box;border-radius:6px;border:1px solid var(--header-border);background:var(--content-bg);color:inherit;padding:10px;margin-top:6px}
+ textarea{min-height:130px;resize:vertical;font-family:monospace}
+-@media(max-width:850px){.grid{grid-template-columns:1fr;gap:0}aside.panel{max-height:205px}.panel{padding:12px}.line span{max-width:100%}}
+-</style>
+-<style>
+-.manage .tabs,.desk .bar,.desk .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
+-.manage .tabs button,.desk button,.desk input:not([type=checkbox]),.desk select,.desk textarea{border:1px solid var(--header-border);border-radius:8px;color:inherit;background:var(--header-bg);padding:9px;min-width:0;max-width:100%;font:inherit;box-sizing:border-box}
+-.manage .tabs button,.desk button{cursor:pointer}
+-.manage .tabs .active,.desk button.active{background:#2066ce;color:white;border-color:#2066ce}
+-.manage .tabs button:disabled,.desk button:disabled{opacity:.5;cursor:default}
+-.desk .row{justify-content:space-between;border-top:1px solid var(--header-border);padding-top:8px}
+-.desk .fields,.desk .columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:14px;margin:16px 0}
+-.desk .fields input,.desk .fields select,.desk textarea{display:block;width:100%;margin-top:5px;background:var(--content-bg)}
+-.desk textarea,.desk pre,.desk code{font:13px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+-.desk .scroll{overflow:auto;max-height:280px;font-size:13px}
+-.desk .warning,.desk [role=alert]{color:#e15f47}
+-.desk time{color:var(--text-secondary)}
+-.desk h3{font-size:15px;margin:22px 0 8px}
+-.desk pre{background:var(--content-bg);border-radius:8px;padding:12px}
++@media(max-width:850px){.panel{padding:12px}.line span{max-width:100%}.picker .el-select{width:100%}.picker label{display:none}.picker{gap:7px;padding:10px}.picker .el-button{margin-left:auto}.line .el-button{margin:4px 10px 4px 0}}
+ </style>
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+index 9d7d68e..19667dd 100644
+--- a/web/frps/src/views/MonitorDesk.vue
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -1,5 +1,7 @@
+ <template>
+  <div class="desk">
++  <p v-if="error" role="alert">{{error}}</p>
++  <template v-if="section==='logs'">
+   <div class="bar"><strong>{{t('实时状态日志','Live events')}}</strong>
+    <button @click="download(JSON.stringify(events,null,2),'frp-events.json')">{{t('导出记录','Export records')}}</button>
+    <button @click="paused=!paused">{{paused?t('继续订阅','Resume'):t('暂停订阅','Pause')}}</button>
+@@ -7,7 +9,6 @@
+    <input v-model="term" :placeholder="t('搜索事件或映射','Search events or mappings')">
+    <button v-for="l in ['all','error','warn','info','debug']" :key="l" :class="{active:level===l}" @click="level=l">{{label(l)}}</button>
+   </div>
+-  <p v-if="error" role="alert">{{error}}</p>
+   <div class="columns">
+    <div>
+     <div class="scroll" ref="log"><div class="row" v-for="(e,i) in events" :key="i"><time>{{stamp(e.At)}}</time><span :class="{warning:e.Level==='error'}">{{e.Source}} · {{label(e.Level)}} · {{label(e.Kind)}} {{e.Mapping||e.Value||''}}</span></div></div>
+@@ -20,6 +21,8 @@
+     </div>
+    </div>
+   </div>
++  </template>
++  <template v-else-if="section==='monitor'">
+   <h3>{{t('中转流量 · 今日','Relay traffic today')}} · {{total}} MiB</h3>
+   <div v-for="(u,name) in data.Usage" :key="name" class="row">
+    <b>{{name}}</b><span>↓ {{u.In}} B　↑ {{u.Out}} B</span><b v-if="data.Paused?.[name]||data.Paused?.['*']" class="warning">{{t('超额暂停','Paused')}}</b>
+@@ -36,22 +39,26 @@
+    <time>{{stamp(p.At)}}</time><span>CPU {{p.CPUSamples?p.CPU.toFixed(1)+'% / '+p.Peak.toFixed(1)+'%':'—'}} · RTT {{p.RTT?p.RTT.toFixed(1)+' ms':'—'}} · {{t('可用内存','Available')}} {{p.Available?Math.round(p.Available/1048576)+' MiB':'—'}} · {{t('堆峰值','Heap peak')}} {{Math.round(p.Heap/1048576)}} MiB</span>
+    <small>RSS {{Math.round(p.RSS/1048576)}} MiB · {{t('网卡累计','Interface totals')}} ↓{{Math.round(p.RX/1048576)}} ↑{{Math.round(p.TX/1048576)}} MiB · {{t('映射','Mappings')}} {{p.Proxies}} · {{t('中转','Relay')}} ↓{{p.In}} ↑{{p.Out}} B</small>
+   </div></div>
++  </template>
++  <template v-else>
+   <h3>{{t('映射诊断','Mapping diagnostics')}}</h3>
+   <div class="bar">
+-   <select v-model="target"><option v-for="o in targets" :key="o" :value="o">{{o}}</option></select>
++   <select v-model="target"><option value="" disabled>{{t('选择映射或 Visitor','Select a proxy or visitor')}}</option><option v-for="o in targets" :key="o" :value="o">{{o}}</option></select>
++   <router-link v-if="target" :to="{path:'/devices/logs',query:{id,mapping:target}}">{{t('查看相关日志','View related logs')}}</router-link>
+    <button :disabled="!target" @click="diagnose">{{t('检查状态','Inspect status')}}</button>
+    <button v-if="identity.role==='admin'&&target.startsWith('proxies/')" :disabled="busy" @click="check">{{t('检测本地服务','Check local service')}}</button>
+   </div>
+   <p v-if="result">{{label(result.State)}} · v{{result.Applied}} / v{{result.Desired}} · {{stamp(result.Last)}} · RTT {{result.RTT||'—'}} ms</p>
+   <p v-if="probe">DNS {{label(probe.DNS)}} · TCP {{label(probe.TCP)}} · HTTP {{label(probe.HTTP)}} · {{probe.Millis}} ms</p>
+   <small>{{t('远程监听以 frps 注册与运行状态为准，不代表外网可达。仅探测已配置的 TCP 后端，HTTP 使用 HEAD，不读取响应正文。UDP、插件和 Visitor 只报告运行状态。','Listener status reflects registration, not public reachability. Only configured TCP backends are probed. HTTP uses HEAD without reading the body. UDP, plugins and visitors report runtime state only.')}}</small>
++  </template>
+  </div>
+ </template>
+ <script setup lang="ts">
+ import {ref,computed,onUnmounted,nextTick,watch} from 'vue'
+ import {t,stamp,download,request,sessionFetch,identity} from '../api/admin'
+ type Data=Record<string,any>
+-const props=defineProps<{id:string,config:Data,mapping?:string}>()
++const props=defineProps<{id:string,section:string,config:Data,mapping?:string}>()
+ const data=ref<Data>({}),target=ref(props.mapping||''),result=ref<Data>(),error=ref('')
+ const range=ref(86400),from=ref(''),to=ref(''),term=ref(props.mapping?.split('/').slice(1).join('/')||''),level=ref('all')
+ const paused=ref(false),follow=ref(true),log=ref<HTMLDivElement>(),probe=ref<Data>(),busy=ref(false)
+diff --git a/web/frps/src/views/PolicyDesk.vue b/web/frps/src/views/PolicyDesk.vue
+index 2fe0ddf..987771b 100644
+--- a/web/frps/src/views/PolicyDesk.vue
++++ b/web/frps/src/views/PolicyDesk.vue
+@@ -14,7 +14,7 @@
+    </div>
+    <button class="active">{{t('保存策略','Save policy')}}</button>
+   </form>
+-  <form v-if="limits" @submit.prevent="run(stage)">
++  <form v-if="!id&&limits" @submit.prevent="run(stage)">
+    <h3>{{t('服务端配置 · 重启生效','Server settings · restart required')}}</h3>
+    <p>{{t('告警 Webhook','Alert webhook')}} · {{hook?t('已配置','Configured'):t('未配置','Not configured')}}</p>
+    <div class="fields">
+@@ -33,7 +33,7 @@ const props=defineProps<{id:string,config:Record<string,any>}>()
+ const message=ref(''),ports=ref(''),domains=ref(''),bytes=ref(0),quotas=ref<Record<string,number>>({})
+ const limits=ref<Record<string,number>>(),active=ref<Record<string,number>>({}),hook=ref(false)
+ const names=computed(()=>[...new Set<string>([...props.config.proxies.map((p:{name:string})=>p.name),...Object.keys(quotas.value)])])
+-const url='policy?id='+props.id
++const url=props.id?'policy?id='+props.id:'policy?op=server'
+ async function run(fn:()=>Promise<void>){
+  message.value=''
+  try{await fn()}catch(e){message.value=String(e)}
+@@ -50,7 +50,7 @@ async function save(){
+  message.value=t('策略已保存','Policy saved')
+ }
+ async function stage(){
+- await request(url+'&op=server','POST',limits.value)
++ await request(url,'POST',limits.value)
+  message.value=t('配置已保存，重启 frps 后生效','Restart frps to apply')
+ }
+ </script>
+diff --git a/web/frps/src/views/Proxies.vue b/web/frps/src/views/Proxies.vue
+index f4c676a..14e817c 100644
+--- a/web/frps/src/views/Proxies.vue
++++ b/web/frps/src/views/Proxies.vue
+@@ -8,7 +8,7 @@
+         </div>
+ 
+         <div class="actions-section">
+-          <router-link to="/manage">{{tr('管理映射与 Visitor','Manage mappings and visitors')}}</router-link>
++          <router-link to="/devices/mappings">{{tr('管理映射与 Visitor','Manage mappings and visitors')}}</router-link>
+           <ActionButton variant="outline" size="small" @click="refreshData">
+             {{ tr('刷新', 'Refresh') }}
+           </ActionButton>
+diff --git a/web/frps/src/views/ReleasePanel.vue b/web/frps/src/views/ReleasePanel.vue
+index a1c8c53..7dcba1e 100644
+--- a/web/frps/src/views/ReleasePanel.vue
++++ b/web/frps/src/views/ReleasePanel.vue
+@@ -1,6 +1,6 @@
+ <template>
+- <details>
+-  <summary>{{t('版本与升级','Versions and upgrades')}}</summary>
++ <details :open="expanded">
++  <summary v-if="!expanded">{{t('版本与升级','Versions and upgrades')}}</summary>
+   <div v-if="info">
+    <p>{{info.role}} {{info.upstream}} · {{info.os}} / {{info.arch}} · {{info.platform.Manager}} {{info.platform.Architecture}} · {{info.platform.Build}}</p>
+    <p v-if="info.platform.Protocol!==2" class="warning">{{t('旧版客户端的任务、迁移或诊断可能不可用。','Upgrade this older client to use tasks, migration and diagnostics.')}}</p>
+@@ -23,7 +23,7 @@
+ <script setup lang="ts">
+ import {ref,computed,onMounted} from 'vue'
+ import {t,request} from '../api/admin'
+-const props=defineProps<{id?:string}>()
++const props=defineProps<{id?:string,expanded?:boolean}>()
+ const info=ref<Record<string,any>>(),tag=ref(''),busy=ref(false),error=ref('')
+ const path='release?id='+(props.id||'')
+ const file=computed(()=>'../admin/'+path+'&op=download&tag='+encodeURIComponent(info.value?.tag)+'&digest='+encodeURIComponent(info.value?.digest))
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index d0f3836..968fcae 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -1,40 +1,63 @@
+ <template>
+- <section class="desk">
+-  <h2>{{t('服务端管理','Server management')}}</h2>
++ <section class="workspace server-page">
++  <header class="page-head">
++   <div><h1>{{t('服务端管理','Server management')}}</h1><p>frps · {{host}} <span v-if="doc"> · {{doc.build}}</span></p></div>
++   <el-tag v-if="doc" :type="doc.deadline?'warning':doc.digest===doc.active?'success':'info'">
++    {{doc.deadline?t('试运行中','Trial'):doc.digest===doc.active?t('配置已生效','Configuration active'):t('磁盘配置有变更','Disk changes')}}
++   </el-tag>
++  </header>
++  <nav class="tabs" :aria-label="t('服务端功能','Server sections')">
++   <router-link v-for="(label,key) in sections" :key="key" :to="'/server/'+key" :class="{active:section===key}">{{label}}</router-link>
++  </nav>
++  <div class="surface desk">
+   <p role="status">{{message}}</p>
+   <button v-if="!doc" :disabled="busy" @click="run(load)">{{t('重新连接','Reconnect')}}</button>
+   <template v-if="doc">
+-   <p>{{doc.build}} · {{t('管理协议','Management protocol')}} {{doc.protocol}}</p>
+-   <ReleasePanel/>
+    <p v-if="!doc.writable" role="alert">{{t('配置目录只读。Docker 请挂载可写目录，避免单个文件挂载。','Configuration directory is read-only. Mount a writable directory instead of a single file.')}}</p>
+-   <p>{{t('控制端公钥指纹','Control public key fingerprint')}} · <code>{{doc.pin}}</code></p>
+-   <p>{{t('当前文件','Disk')}} {{doc.digest.slice(0,12)}} · {{t('运行版本','Running')}} {{doc.active.slice(0,12)}}</p>
+    <div v-if="doc.deadline" class="trial">
+     <strong>{{t('正在试运行，请在以下时间前确认，否则自动恢复','Confirm before automatic recovery at')}} {{stamp(doc.deadline)}}</strong>
+     <button @click="run(()=>finish('confirm'))">{{t('确认保留','Confirm changes')}}</button>
+     <button @click="run(()=>finish('rollback'))">{{t('立即回滚','Roll back now')}}</button>
+    </div>
+-   <p>{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。完整替换会重新排版，注释可能丢失。配置目录必须可写。','Leave __FRP_KEEP_SECRET__ unchanged to retain credentials. Full replacement reformats the document and may remove comments. The configuration directory must be writable.')}}</p>
+-   <div class="bar">
+-    <button @click="run(load)">{{t('重新载入','Reload')}}</button>
++   <PolicyDesk v-if="section==='limits'" id="" :config="{proxies:[]}"/>
++   <template v-else-if="section==='maintenance'">
++    <h3>{{t('版本与升级','Versions and upgrades')}}</h3>
++    <ReleasePanel expanded/>
++    <h3>{{t('连接身份','Control identity')}}</h3>
++    <p>{{t('管理协议','Management protocol')}} {{doc.protocol}} · {{t('控制端公钥指纹','Control public key fingerprint')}}</p>
++    <code>{{doc.pin||'—'}}</code>
++    <h3>{{t('服务操作','Service actions')}}</h3>
++    <p>{{t('重启将短暂中断现有连接。','Restarting briefly interrupts active connections.')}}</p>
+     <button v-if="!doc.deadline" @click="restartPrompt=!restartPrompt">{{t('重启 frps','Restart frps')}}</button>
+     <button v-if="restartPrompt" :disabled="busy" @click="run(restart)">{{t('确认断开连接并重启','Confirm disconnection and restart')}}</button>
++   </template>
++   <template v-else>
++   <div class="bar">
++    <strong>{{section==='history'?t('恢复配置','Restore settings'):t('配置文件','Configuration file')}}</strong>
++    <span class="hash">{{t('磁盘','Disk')}} {{doc.digest.slice(0,12)}}　{{t('运行','Runtime')}} {{doc.active.slice(0,12)}}</span>
++   </div>
++   <div class="bar">
++    <template v-if="section==='config'">
++    <button @click="run(load)">{{t('重新载入','Reload')}}</button>
+     <button @click="switchMode">{{visual?t('文本编辑','Source'):t('可视化编辑','Form')}}</button>
+     <button @click="download(doc.text,'frps.redacted.'+doc.format)">{{t('导出脱敏配置','Export redacted file')}}</button>
+     <input type="file" accept=".json,.toml,.yaml,.yml" @change="upload">
+-    <select :value="backup" @change="run(()=>restore(($event.target as HTMLSelectElement).value))">
++    </template>
++    <select v-else :aria-label="t('选择备份','Choose backup')" :value="backup" @change="run(()=>restore(($event.target as HTMLSelectElement).value))">
+      <option value="">{{t('当前配置','Current file')}}</option>
+      <option v-for="id in doc.history" :key="id" :value="id">{{stamp(Number(id)/1e9)}}</option>
+     </select>
+    </div>
++   <p v-if="section==='history'&&!doc.history.length">{{t('尚无历史版本。首次应用配置后自动保留旧版本。','No backups yet. Applying a change saves the previous version.')}}</p>
++   <p v-if="section==='config'">{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。完整替换会重新排版，注释可能丢失。','Keep __FRP_KEEP_SECRET__ to reuse credentials. Formatting and comments may change.')}}</p>
+    <p v-if="backup">{{t('将恢复所选备份，包括当时的凭据。','Restoring this backup also restores its original credentials.')}}</p>
+    <OptionFields v-if="visual" :fields="doc.schema" :schema="{}" kind="frps" :value="fields" @change="setFields"/>
+    <template v-else>
+-    <select :value="format" :disabled="!!backup" @change="run(()=>convert(($event.target as HTMLSelectElement).value))"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
+-    <SourceEditor label="frps source" v-model="text" :readonly="!!backup" :error="message" @update:modelValue="invalidate" @format="run(()=>convert(format))"/>
++    <select v-if="section==='config'" :value="format" :disabled="!!backup" @change="run(()=>convert(($event.target as HTMLSelectElement).value))"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
++    <SourceEditor label="frps source" v-model="text" :readonly="section==='history'" :error="message" @update:modelValue="invalidate" @format="run(()=>convert(format))"/>
+    </template>
+-   <div class="bar">
+-    <button :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
++   <div class="bar" v-if="section==='config'||backup">
++    <button class="active" :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
+     <button v-if="review" :disabled="busy||!doc.writable" @click="review.restart?confirming=true:run(apply)">{{review.restart?t('应用并重启服务端','Apply and restart server'):t('热更新','Apply live')}}</button>
+    </div>
+    <template v-if="review">
+@@ -43,7 +66,9 @@
+     <p v-else>{{t('无需重启，新的端口配额和等待超时适用于后续请求。','Live update. Port limits and work connection timeouts affect subsequent requests.')}}</p>
+     <pre>{{changes}}</pre>
+    </template>
++   </template>
+   </template>
++  </div>
+  </section>
+ </template>
+ <script setup lang="ts">
+@@ -51,6 +76,14 @@ import {ref,computed,onMounted} from 'vue'
+ import {t,stamp,request,download} from '../api/admin'
+ import OptionFields from './OptionFields.vue'
+ import SourceEditor from './SourceEditor.vue'
++import {useRoute} from 'vue-router'
++import PolicyDesk from './PolicyDesk.vue'
++const section=useRoute().params.section
++const host=location.host
++const sections=computed(()=>({
++ config:t('服务端配置','Configuration'),limits:t('全局限制','Global limits'),
++ history:t('版本历史','History'),maintenance:t('维护与升级','Maintenance')
++}))
+ import ReleasePanel from './ReleasePanel.vue'
+ const confirming=ref(false)
+ const restartPrompt=ref(false)
+@@ -78,6 +111,7 @@ async function run(fn:()=>Promise<void>){
+ async function load(){
+  invalidate()
+  doc.value=await request<Bag>('server')
++ if(!doc.value.deadline)sessionStorage.removeItem('frp.server.trial')
+  fields.value=doc.value.fields
+  format.value=doc.value.format
+  text.value=doc.value.text
+@@ -132,6 +166,8 @@ async function finish(action:string){
+ onMounted(()=>run(load))
+ </script>
+ <style scoped>
++.hash{margin-left:auto;font:12px monospace;color:var(--text-secondary)}
++.surface>.bar:first-of-type{margin-top:0}
+ section{min-width:0;overflow-wrap:anywhere}
+ textarea,pre{box-sizing:border-box;width:100%;padding:12px;background:var(--content-bg);color:inherit;border:1px solid var(--header-border);border-radius:8px;font:14px/1.6 monospace;overflow:auto}
+ .bar,.trial{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0}
+diff --git a/web/frps/src/workspace.css b/web/frps/src/workspace.css
+new file mode 100644
+index 0000000..57e3daf
+--- /dev/null
++++ b/web/frps/src/workspace.css
+@@ -0,0 +1,42 @@
++.desk .bar,.desk .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
++.desk button,.desk input:not([type=checkbox]),.desk select,.desk textarea{border:1px solid var(--header-border);border-radius:8px;color:inherit;background:var(--header-bg);padding:9px;min-width:0;max-width:100%;font:inherit;box-sizing:border-box}
++.desk button{cursor:pointer}
++.desk button.active{background:#2066ce;color:white;border-color:#2066ce}
++.desk button:disabled{opacity:.5;cursor:default}
++.desk .row{justify-content:space-between;border-top:1px solid var(--header-border);padding-top:8px}
++.desk .fields,.desk .columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:14px;margin:16px 0}
++.desk .fields input,.desk .fields select,.desk textarea{display:block;width:100%;margin-top:5px;background:var(--content-bg)}
++.desk textarea,.desk pre,.desk code{font:13px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
++.desk .scroll{overflow:auto;max-height:280px;font-size:13px}
++.desk .warning,.desk [role=alert]{color:#e15f47}
++.desk time{color:var(--text-secondary)}
++.desk h3{font-size:15px;margin:22px 0 8px}
++.desk pre{background:var(--content-bg);border-radius:8px;padding:12px}
++
++.workspace{font-size:14px;color:var(--text-primary);line-height:1.55;min-width:0;overflow-wrap:anywhere}
++.workspace .page-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
++.workspace .page-head h1{margin:0;font-size:23px;letter-spacing:-.02em}
++.workspace .page-head p{margin:4px 0 0;font-size:13px;color:var(--text-secondary)}
++.workspace .surface{border:1px solid var(--header-border);border-radius:12px;background:var(--header-bg);padding:clamp(14px,1.6vw,24px);min-width:0}
++.workspace .tabs{display:flex;gap:4px 18px;flex-wrap:wrap;border-bottom:1px solid var(--header-border);margin:0 0 16px}
++.workspace .tabs a,.workspace .tabs button{border:0;border-bottom:3px solid transparent;cursor:pointer;background:none;color:var(--text-secondary);font:inherit;text-decoration:none;padding:9px 2px;white-space:nowrap;margin-bottom:-1px}
++.workspace .tabs .active,.workspace .tabs a:hover,.workspace .tabs button:hover{color:var(--el-color-primary);border-color:currentColor;font-weight:600}
++.workspace .desk>p:empty,.desk [role=status]:empty{display:none}
++.workspace .desk p{color:var(--text-secondary);font-size:13px}
++.workspace .desk button:hover:not(:disabled):not(.active){border-color:var(--el-color-primary);color:var(--el-color-primary)}
++.workspace .desk button:disabled{cursor:default}
++.workspace .desk .bar>*,.workspace .desk .row>*,.workspace .desk .fields>*,.workspace .desk .columns>*{max-width:100%;min-width:0}
++.workspace .desk .row>span{overflow-wrap:anywhere}
++.workspace .desk summary{cursor:pointer;color:var(--el-color-primary)}
++.workspace .desk .bar{gap:8px}
++.workspace .desk input[type=file]{font-size:12px;max-width:100%}
++.workspace .desk .bar button,.workspace .desk .bar select{padding:7px 12px}
++@media(max-width:767px){
++ .workspace .page-head{margin-bottom:12px;gap:8px}
++ .workspace .page-head h1{font-size:20px}
++ .workspace .tabs{gap:4px 12px;font-size:13px}
++ .workspace .tabs a,.workspace .tabs button{padding:8px 0}
++ .workspace .desk .bar{gap:6px}
++ .workspace .desk .bar button,.workspace .desk .bar select{font-size:13px;padding:8px}
++ .workspace .desk .row{gap:6px}
++}
