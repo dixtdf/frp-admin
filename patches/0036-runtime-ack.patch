@@ -1,0 +1,318 @@
+diff --git a/client/admin.go b/client/admin.go
+index e9176a5..1bb9991 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -148,9 +148,16 @@ func (ctl *Control) applyAdmin(s *Service, c admin.Config) error {
+ 		}
+ 	}
+ 	if s.common.AdminMode == "full" {
++		s.cfgMu.RLock()
++		old := adminOverlay{s.proxyCfgs, s.visitorCfgs}
++		s.cfgMu.RUnlock()
+ 		if err := ctl.UpdateAllConfigurer(filteredP, filteredV); err != nil {
+ 			return err
+ 		}
++		if err := ctl.verifyMappings(old, adminOverlay{filteredP, filteredV}); err != nil {
++			_ = ctl.UpdateAllConfigurer(old.ps, old.vs)
++			return err
++		}
+ 		s.cfgMu.Lock()
+ 		s.proxyCfgs = filteredP
+ 		s.visitorCfgs = filteredV
+@@ -162,6 +169,10 @@ func (ctl *Control) applyAdmin(s *Service, c admin.Config) error {
+ 	if err := next.update(ctl, s.proxyCfgs, s.visitorCfgs); err != nil {
+ 		return err
+ 	}
++	if err := ctl.verifyMappings(*ctl.overlay, next); err != nil {
++		_ = ctl.overlay.update(ctl, s.proxyCfgs, s.visitorCfgs)
++		return err
++	}
+ 	*ctl.overlay = next
+ 	return nil
+ }
+@@ -438,6 +449,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 					}
+ 				}
+ 				full = time.Time{}
++				next = time.Time{}
+ 			}
+ 		}
+ 	}
+diff --git a/client/admin_file.go b/client/admin_file.go
+index d9e4cf1..fc82218 100644
+--- a/client/admin_file.go
++++ b/client/admin_file.go
+@@ -391,7 +391,18 @@ func (ctl *Control) applyFile(s *Service, cmd admin.Command) error {
+ 		cfg.Visitors = nil
+ 	}
+ 	if e = ctl.applyAdmin(s, cfg); e != nil && changed {
+-		_ = admin.Replace(path, old)
++		now, readErr := os.ReadFile(path)
++		if readErr != nil || !bytes.Equal(now, next) {
++			return fileConflict
++		}
++		if err := admin.Replace(path, old); err != nil {
++			return errors.New("cannot restore configuration")
++		}
++		if strings.Contains(e.Error(), "rolled back") {
++			if err := admin.Replace(path+".rejected", []byte(strconv.FormatUint(cmd.Version, 10))); err != nil {
++				return errors.New("cannot persist rejection")
++			}
++		}
+ 	}
+ 	return e
+ }
+diff --git a/client/admin_pair.go b/client/admin_pair.go
+index f6ff812..ba095ea 100644
+--- a/client/admin_pair.go
++++ b/client/admin_pair.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
+ 	"strings"
+ 	"time"
+ 
+@@ -50,6 +51,9 @@ func ensureAdminID(c *v1.ClientCommonConfig, path string) error {
+ 	}
+ 	id, err := os.ReadFile(idPath)
+ 	if errors.Is(err, os.ErrNotExist) {
++		if err := os.MkdirAll(filepath.Dir(idPath), 0700); err != nil {
++			return err
++		}
+ 		var nonce [12]byte
+ 		if _, err := rand.Read(nonce[:]); err != nil {
+ 			return err
+diff --git a/client/admin_ready.go b/client/admin_ready.go
+new file mode 100644
+index 0000000..1c61e36
+--- /dev/null
++++ b/client/admin_ready.go
+@@ -0,0 +1,67 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++	"errors"
++	"reflect"
++	"time"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++)
++
++// UpdateAllConfigurer schedules registration asynchronously. Require a positive
++// result for new or changed entries before acknowledging the hot change.
++// An existing unhealthy mapping should not block an unrelated repair.
++func (ctl *Control) verifyMappings(before, next adminOverlay) error {
++	oldP := map[string]v1.ProxyConfigurer{}
++	oldV := map[string]v1.VisitorConfigurer{}
++	for _, p := range before.ps {
++		oldP[p.GetBaseConfig().Name] = p
++	}
++	for _, v := range before.vs {
++		oldV[v.GetBaseConfig().Name] = v
++	}
++	for _, v := range next.vs {
++		name := v.GetBaseConfig().Name
++		if !reflect.DeepEqual(oldV[name], v) && !ctl.vm.Running(name) {
++			return errors.New("visitor start failed; rolled back")
++		}
++	}
++	pending := map[string]bool{}
++	for _, p := range next.ps {
++		name := p.GetBaseConfig().Name
++		if !reflect.DeepEqual(oldP[name], p) {
++			pending[name] = true
++		}
++	}
++	if len(pending) == 0 {
++		return nil
++	}
++	timeout := time.NewTimer(8 * time.Second)
++	defer timeout.Stop()
++	tick := time.NewTicker(100 * time.Millisecond)
++	defer tick.Stop()
++	for {
++		for _, s := range ctl.pm.GetAllProxyStatus() {
++			if !pending[s.Name] {
++				continue
++			}
++			switch s.Phase {
++			case "running":
++				delete(pending, s.Name)
++			case "start error", "closed", "check failed":
++				return errors.New("proxy registration failed; rolled back")
++			}
++		}
++		if len(pending) == 0 {
++			return nil
++		}
++		select {
++		case <-ctl.msgDispatcher.Done():
++			return errors.New("control disconnected; rolled back")
++		case <-timeout.C:
++			return errors.New("proxy registration timeout; rolled back")
++		case <-tick.C:
++		}
++	}
++}
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index 0f190cc..d7a26a3 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -34,6 +34,7 @@ const messages:Record<string,string>={
+ }
+ export function message(s?:string):string{
+  if(!s||english.value)return s||''
++ if(s.includes('rolled back')&&!s.startsWith('configuration'))return '映射启动失败，已回滚'
+  if(messages[s])return messages[s]
+  const line=s.match(/invalid syntax at line (\d+)/)
+  if(line)return '语法错误，第 '+line[1]+' 行'
+diff --git a/web/frps/src/views/AccessDesk.vue b/web/frps/src/views/AccessDesk.vue
+index b3bb68c..ab81b14 100644
+--- a/web/frps/src/views/AccessDesk.vue
++++ b/web/frps/src/views/AccessDesk.vue
+@@ -2,7 +2,7 @@
+  <div class="desk">
+   <p role="status">{{message}}</p>
+   <p v-if="directory.Quarantined" class="warning">{{t('隔离的异常设备记录','Quarantined device records')}} · {{directory.Quarantined}}</p>
+-  <h3>{{identity.user}} · {{identity.role}}</h3>
++  <h3>{{identity.user}} · {{role(identity.role)}}</h3>
+   <button v-if="!directory.OTP&&!secret" @click="run(enroll)">{{t('设置动态口令','Set up TOTP')}}</button>
+   <form v-else @submit.prevent="run(otp)">
+    <p v-if="secret">{{t('在验证器中添加此密钥，输入当前口令确认','Enter this key in an authenticator and verify the current code')}}</p>
+@@ -19,10 +19,10 @@
+     <div class="fields">
+      <label>{{t('类型','Type')}}<select v-model="kind"><option value="user">{{t('账号','Account')}}</option><option value="token">API Token</option></select></label>
+      <label>{{t('标识','Name')}}<input v-model.trim="form.Name" required></label>
+-     <label>{{t('角色','Role')}}<select v-model="form.Role"><option>viewer</option><option>operator</option></select></label>
++     <label>{{t('角色','Role')}}<select v-model="form.Role"><option value="viewer">{{role('viewer')}}</option><option value="operator">{{role('operator')}}</option></select></label>
+      <template v-if="kind==='user'">
+       <label>{{t('本地密码（12–72 字节）','Local password (12–72 bytes)')}}<input type="password" v-model="form.Password" autocomplete="new-password"></label>
+-      <label>OIDC subject<input v-model.trim="form.Subject"></label>
++      <label>{{t('OIDC 主体标识','OIDC subject')}}<input v-model.trim="form.Subject"></label>
+      </template>
+      <label v-else>{{t('有效天数','Valid days')}}<input type="number" v-model.number="form.Days" min="1" max="365"></label>
+     </div>
+@@ -30,16 +30,20 @@
+    </form>
+    <p v-if="token">{{t('仅显示一次','Shown once')}} <code>{{token}}</code></p>
+    <div class="row" v-for="(u,name) in directory.Users" :key="name">
+-    <b>{{name}}</b><span>{{u.Role}} {{u.OTP?'· TOTP':''}} {{u.Subject}}</span>
++    <b>{{name}}</b><span>{{role(u.Role)}} {{u.OTP?'· TOTP':''}} {{u.Subject}}</span>
+     <el-popconfirm :title="t('确认删除？','Delete account?')" @confirm="run(()=>drop('remove',String(name)))"><template #reference><button>{{t('删除','Delete')}}</button></template></el-popconfirm>
+    </div>
+    <div class="row" v-for="(u,name) in directory.Tokens" :key="name">
+-    <b>API · {{name}}</b><span>{{u.Role}} · {{stamp(u.Until)}}</span><button @click="run(()=>drop('revoke',String(name)))">{{t('撤销','Revoke')}}</button>
++    <b>API · {{name}}</b><span>{{role(u.Role)}} · {{stamp(u.Until)}}</span><button @click="run(()=>drop('revoke',String(name)))">{{t('撤销','Revoke')}}</button>
+    </div>
+    <div class="bar"><h3>{{t('操作审计','Audit log')}}</h3><button @click="run(refresh)">{{t('刷新','Refresh')}}</button>
+-    <button @click="download(JSON.stringify(audit),'audit.json')">{{t('导出','Export')}}</button>
++    <button @click="download(JSON.stringify(filtered),'audit.json')">{{t('导出','Export')}}</button>
++    <button @click="live=!live">{{live?t('暂停订阅','Pause'):t('订阅审计','Subscribe')}}</button>
++    <label><input type="checkbox" v-model="follow">{{t('自动滚动','Auto-scroll')}}</label>
++    <input v-model.trim="term" :placeholder="t('设备、账号或操作','Device, user or operation')">
++    <select v-model="level"><option value="">{{t('全部','All')}}</option><option value="info">{{t('信息','Info')}}</option><option value="warn">{{t('警告','Warning')}}</option><option value="error">{{t('错误','Error')}}</option></select>
+    </div>
+-   <div class="scroll"><div class="row" v-for="(e,i) in audit" :key="i">
++   <div class="scroll" ref="log"><div class="row" v-for="(e,i) in filtered" :key="i">
+     <time>{{stamp(e.At)}}</time><b>{{e.User}}</b><span>{{e.Method}} {{e.Path}} {{e.Op}} {{devices.find(d=>d.ID===e.Device)?.Label}} {{e.Device.slice(0,8)}} · {{e.Status}}</span>
+    </div></div>
+   </template>
+@@ -48,12 +52,26 @@
+ <script setup lang="ts">
+ import {devices,useFleet} from '../api/fleet'
+ useFleet()
+-import {ref} from 'vue'
++import {ref,computed,onUnmounted} from 'vue'
+ import {t,identity,download,stamp,request} from '../api/admin'
+ type Row=Record<string,any>
+ const message=ref(''),kind=ref('user'),token=ref(''),password=ref(''),secret=ref(''),code=ref('')
+ const form=ref({Name:'',Password:'',Subject:'',Role:'viewer',Days:30})
+ const directory=ref<Row>({}),audit=ref<Row[]>([])
++const role=(s:string)=>t(({viewer:'只读',operator:'操作员',admin:'管理员'} as Record<string,string>)[s]||s,s)
++const term=ref(''),level=ref(''),follow=ref(true),live=ref(false),log=ref<HTMLElement>()
++const filtered=computed(()=>audit.value.filter(e=>(!level.value||level.value===(e.Status>=500?'error':e.Status>=400?'warn':'info'))&&
++ [e.User,e.Path,e.Op,e.Device,e.Status,devices.value.find(d=>d.ID===e.Device)?.Label].join(' ').toLowerCase().includes(term.value.toLowerCase())))
++const timer=window.setInterval(async()=>{
++ if(!live.value||document.hidden||identity.value.role!=='admin')return
++ try{
++  const rows=await request<Row[]>('audit','GET',undefined,true)
++  if(!live.value)return
++  audit.value=rows.reverse()
++  if(follow.value&&log.value)log.value.scrollTop=0
++ }catch(e){message.value=String(e)}
++},5000)
++onUnmounted(()=>window.clearInterval(timer))
+ async function refresh(){
+  directory.value=await request('access')
+  if(identity.value.role==='admin')audit.value=(await request<Row[]>('audit')).reverse()
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index a95533d..5531dec 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -233,8 +233,9 @@ async function build(){
+  await preview(edits)
+ }
+ async function apply(){
+- await request('tools?op=apply','POST',pending.value)
+- invalidate();emit('saved')
++ const edits=pending.value
++ await request('tools?op=apply','POST',edits)
++ invalidate();emit('saved',edits)
+ }
+ async function openForm(){
+  const cfg=JSON.parse(await parse())
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 9af8d6d..f9dd4d9 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -9,6 +9,13 @@
+       <el-button :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+     </div>
+     <el-alert v-if="error" type="error" :title="error" @close="error=''"/>
++    <div v-if="published.length" class="panel">
++     <div class="top"><strong>{{t('批量处理结果','Batch results')}}</strong><el-button @click="published=[]">{{t('关闭','Dismiss')}}</el-button></div>
++     <div class="line" v-for="r in published" :key="r.ID">
++      <button @click="select(r.ID);tab='device'">{{r.Label||r.ClientID}}</button>
++      <span>v{{r.expected}} · {{r.Revision>r.expected?t('已被新版本替代','Superseded'):status(r)}} · {{message(r.Error)}}</span>
++     </div>
++    </div>
+     <details v-if="canEdit" class="panel">
+  <summary>{{t('新设备注册模板','New device template')}}</summary>
+  <p>{{t('核对地址和指纹，填写 Token。首次启动自动保存独立身份，请勿复制设备密钥。','Verify the endpoint and fingerprint, then enter the token. Identity persists on first start. Never clone the device key.') }}</p>
+@@ -213,7 +220,11 @@ const fields=computed(()=>{
+  for(const k of ['name','type','localIP','localPort','remotePort','customDomains','bindAddr','bindPort','serverName','secretKey'])delete f[k]
+  return f
+ })
+-function afterBatch(){tab.value='device';refresh(true)}
++const published=ref<(Device&{expected:number})[]>([])
++function afterBatch(changes:Record<string,any>[]){
++ published.value=changes.map(q=>({...list.value.find(d=>d.ID===q.ID)!,expected:q.Revision+1,Revision:q.Revision+1}))
++ tab.value='device';refresh(true)
++}
+ 
+ const kinds=['proxies','visitors'] as const
+ type Kind=typeof kinds[number]
+@@ -297,6 +308,7 @@ async function refresh(force=false){
+     const rows=await request<Device[]>('devices','GET',undefined,!force)
+     if(n!==generation)return
+     list.value=rows
++    published.value=published.value.map(d=>({...d,...rows.find(row=>d.ID===row.ID)}))
+     if(!id.value){
+       const {id:target,key}=route.query
+       const choices=rows.filter(d=>target?d.ID===target:key?clientKey(d)===key:true)
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index 9d9c19b..f60d911 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -35,7 +35,7 @@ const emit=defineEmits(['saved'])
+ type Task={Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
+ const rows=ref<Task[]>([]),error=ref(''),busy=ref(false),pending=ref(''),revision=ref(0)
+ const words:Record<string,string>={publish:'下发配置',reconcile:'处理漂移',quota:'配额',restore:'恢复',restart:'重启客户端',reload:'重新加载',rotate:'轮换设备密钥',disconnect:'断开连接',pause:'暂停映射',resume:'恢复映射',ban:'禁止接入',unban:'解除禁止',bind:'重新绑定',unbind:'解绑',retry:'重试',cancel:'取消下发',waiting:'等待',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'已回滚',cancelled:'已取消',superseded:'已被新版本替代','client rejected change':'客户端拒绝变更','rolled back':'连接验证失败，已回滚','local configuration changed':'本地配置已变更','not approved':'未授权','requires local':'需要本地授权',invalid:'参数无效','file busy':'文件占用',cannot:'无法应用','missing local secret':'缺少本地密钥','trial pending':'等待验证',conflict:'冲突',registration:'注册失败',blocked:'受策略限制'}
+-const word=(s:string)=>t(words[s]||s,s)
++const word=(s:string)=>t(s==='rolled back'?'验证失败，已回滚':words[s]||s,s)
+ const actions=computed(()=>{
+  const d=props.device
+  const ops=d.Unbound?['bind']:['reload','restart',d.Paused?'resume':'pause','rotate',...(d.Online?['disconnect']:[]),'unbind']

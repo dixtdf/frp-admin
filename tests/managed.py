@@ -591,6 +591,20 @@ localPort = 18080
     report=call(check,dict(Name="router-web"))
     assert report["TCP"]=="ok" and report["DNS"]=="ok" and report["HTTP"]=="n/a"
     assert "fixture-local-key" in path.read_text() and "router-web" in path.read_text()
+    before=path.read_bytes()
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1",0))
+        busy.listen()
+        bad=json.loads(json.dumps(cfg))
+        bad["proxies"][1]["remotePort"]=18234
+        bad["visitors"]=[dict(name="occupied",type="stcp",bindAddr="127.0.0.1",bindPort=busy.getsockname()[1],
+                              serverName="local-private",secretKey="fixture-local-key")]
+        failed=push(bad)
+        wait(lambda:state()["Attempt"]==failed and "rolled back" in state()["Error"])
+        wait(lambda:echo(18233))
+        assert path.read_bytes()==before
+        assert call("/admin/fleet?id="+row["ID"])[row["ID"]][0]["State"]=="rollback"
+    print("OK: failed visitor bind restored the original file and live forwarding")
     cfg["common"]["transport"]["poolCount"]=2
     cfg["common"]["adminCredential"]="next"
     rev=push(cfg)
