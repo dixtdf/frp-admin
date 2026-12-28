@@ -125,6 +125,7 @@ def browser_check():
         def capture(name):
             page.locator("#content").evaluate("e => e.scrollTo({top:0, behavior:'instant'})")
             page.wait_for_timeout(200)
+            assert page.locator("#content").evaluate("e => e.scrollWidth <= e.clientWidth + 1"), name
             page.screenshot(path=str(BIN.parent.parent / f"dashboard-{name}.png"))
 
         page.get_by_text("配置已同步", exact=True).first.wait_for(timeout=20000)
@@ -273,15 +274,18 @@ def browser_check():
         page.goto(ROOT + "/static/#/")
         translated("网络流量", "Network Traffic")
         page.get_by_text("监听端口", exact=True).wait_for()
+        capture("overview")
         page.goto(ROOT + "/static/#/clients")
         translated("查看客户端及其连接状态", "Manage connected clients and their status")
         page.get_by_placeholder("搜索客户端…").wait_for()
         page.locator(".el-pagination__total").filter(has_text="共").wait_for()
+        capture("clients")
         page.locator(".client-card").filter(has_text="node0").first.click()
         translated("首次连接", "First Connected")
         page.goto(ROOT + "/static/#/proxies")
         translated("查看和管理所有代理映射", "View and manage all proxy configurations")
         page.get_by_placeholder("搜索映射…").wait_for()
+        capture("proxies")
         button("清理离线映射")
         page.get_by_text("确定清理所有离线映射吗？", exact=True).wait_for()
         button("取消")
@@ -305,6 +309,11 @@ def browser_check():
         assert page.locator(".sidebar-link.active").count()==1
         assert page.locator(".sidebar-link.active span").inner_text()=="服务端管理"
         capture("server")
+        page.locator(".theme-switch").click()
+        page.locator("html.dark").wait_for()
+        capture("server-dark")
+        page.locator(".theme-switch").click()
+        page.locator("html.dark").wait_for(state="detached")
         page.set_viewport_size({"width":390,"height":900})
         capture("server-mobile")
         page.set_viewport_size({"width":1366,"height":900})

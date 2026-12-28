@@ -1,0 +1,1583 @@
+diff --git a/web/frps/src/AdminRoot.vue b/web/frps/src/AdminRoot.vue
+index 81edff2..6cca040 100644
+--- a/web/frps/src/AdminRoot.vue
++++ b/web/frps/src/AdminRoot.vue
+@@ -1,10 +1,10 @@
+ <template>
+   <div v-if="authError" class="auth-error" role="alert" @click="authError=''">{{authError}}</div>
+-  <ElConfigProvider v-if="signedIn" :locale="english ? en : zhCN"><App/></ElConfigProvider>
++  <ElConfigProvider v-if="signedIn" :locale="english ? en : zhCN"><App v-model:dark="isDark"/></ElConfigProvider>
+   <main v-else class="sign-in">
+     <form v-if="ready" @submit.prevent="login">
+       <div class="mark"><Logo/>frp <span>Admin</span></div>
+-      <a href="#" style="float:right" @click.prevent="language">{{t('English','中文')}}</a>
++      <a class="lang" href="#" @click.prevent="language">{{t('English','中文')}}</a>
+       <h1>{{t('登录管理后台','Sign in')}}</h1>
+       <label>{{t('用户名','Username')}}<input v-model="user" autocomplete="username" required autofocus maxlength="256"></label>
+       <label>{{t('密码','Password')}}<input v-model="password" type="password" autocomplete="current-password" required maxlength="2048"></label>
+@@ -17,6 +17,7 @@
+   </main>
+ </template>
+ <script setup lang="ts">
++import { useDark } from '@vueuse/core'
+ import { ElConfigProvider } from 'element-plus'
+ import zhCN from 'element-plus/es/locale/lang/zh-cn'
+ import en from 'element-plus/es/locale/lang/en'
+@@ -32,6 +33,7 @@ watchEffect(()=>{
+  document.title=t('frp 服务端管理','frp Server Dashboard')
+ })
+ const router=useRouter()
++const isDark=useDark()
+ const code=ref(''),oidc=ref(false)
+ const user=ref(''),password=ref(''),error=ref('')
+ const remember=ref(false),ready=ref(false),busy=ref(false)
+@@ -60,17 +62,21 @@ async function login(){
+ }
+ </script>
+ <style scoped>
+-.sign-in{min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at 20% 0%,#2484ff1c,transparent 58%),var(--content-bg);color:var(--text-primary);padding:20px;box-sizing:border-box}
+-form{box-sizing:border-box;width:min(100%,400px);background:var(--header-bg);padding:36px;border-radius:20px;border:1px solid var(--header-border);box-shadow:0 12px 50px #1229450d}
+-.mark{display:flex;align-items:center;gap:8px;font-size:21px;font-weight:650}
+-.mark svg{width:34px;height:34px}
+-.mark span{color:#3985e5}
+-h1{font-size:23px;margin:26px 0}
+-label{display:block;font-size:14px;margin:18px 0}
+-input:not([type=checkbox]),button{box-sizing:border-box;display:block;width:100%;margin-top:8px;border:1px solid var(--header-border);background:transparent;color:inherit;padding:12px;border-radius:8px;font:inherit}
+-input:focus{outline:2px solid #4988e1}
+-button{background:#2066ce;color:white;border:0;cursor:pointer}
+-.remember{font-size:12px;display:flex;gap:6px;align-items:center}
+-p,.auth-error{color:#c53d39;font-size:14px}
+-.auth-error{position:fixed;top:10px;z-index:999;background:white;padding:10px;cursor:pointer}
++.sign-in{
++  min-height:100%;height:100dvh;display:grid;align-items:safe center;justify-items:center;overflow:auto;
++  padding:20px;background:radial-gradient(ellipse at 50% 0%,var(--tint),transparent 65%),var(--canvas)
++}
++form{width:min(100%,410px);background:var(--surface);padding:clamp(22px,6vw,36px);border:1px solid var(--line);border-radius:18px;box-shadow:var(--lift)}
++.mark{display:inline-flex;align-items:center;gap:5px;font-size:21px;letter-spacing:-.5px;font-weight:700}
++.mark svg{width:34px;height:34px;margin-right:5px}
++.mark span,.sign-in a{color:var(--accent)}
++.lang{float:right;padding:8px 0;text-decoration:none;font-size:13px}
++h1{font-size:23px;margin:24px 0}
++label{display:block;color:var(--sub);font-weight:500;margin:16px 0}
++input:not([type=checkbox]),button{display:block;width:100%;margin-top:7px;min-height:42px;border:1px solid var(--edge);background:var(--surface);color:var(--ink);font:inherit;padding:9px 12px;border-radius:var(--control)}
++button{background:var(--solid);color:white;cursor:pointer;border:none;font-weight:600}
++button:disabled{opacity:.6}
++.remember{font-size:12px;display:flex;align-items:center;gap:6px}
++[role=alert]{color:var(--danger);font-size:13px}
++.auth-error{position:fixed;top:10px;z-index:999;background:var(--negative);padding:10px;cursor:pointer}
+ </style>
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index 689aa5b..ee493af 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -1,27 +1,24 @@
+ <template>
+-  <div id="app">
++  <div class="console" @keydown.esc="closeSidebar">
+     <header class="header">
+       <div class="header-content">
+         <div class="brand-section">
+           <button
+             v-if="isMobile"
+             class="hamburger-btn"
+-            @click="toggleSidebar"
++            @click="toggleSidebar" :aria-expanded="sidebarOpen" aria-controls="primary-nav"
+             :aria-label="t('切换菜单','Toggle menu')"
+           >
+             <span class="hamburger-icon">&#9776;</span>
+           </button>
+-          <div class="logo-wrapper">
+-            <LogoIcon class="logo-icon" />
+-          </div>
+-          <span class="divider">/</span>
+-          <span class="brand-name">frp</span>
+-          <span class="badge server-badge">Admin</span>
++          <router-link :to="identity.role==='viewer'?'/devices/summary':'/'" class="brand" @click="closeSidebar">
++            <LogoIcon class="logo-icon" aria-hidden="true"/>
++            <span>frp <b>Admin</b></span>
++          </router-link>
+         </div>
+ 
+         <div class="header-controls">
+-          <button class="lang" @click="language">{{t('EN','中')}}</button>
+-          <el-button text @click="logout">{{t('退出登录','Sign out')}}</el-button>
++          <button class="lang" @click="language" :title="t('切换至英文','Switch to Chinese')">{{t('EN','中')}}</button>
+           <a
+             class="github-link"
+             href="https://github.com/dixtdf/frp-admin"
+@@ -35,8 +32,13 @@
+             inline-prompt
+             :active-icon="Moon"
+             :inactive-icon="Sunny"
+-            class="theme-switch"
++            class="theme-switch" :aria-label="t('深色模式','Dark mode')"
+           />
++          <div class="account">
++            <span class="avatar" aria-hidden="true">{{identity.user.slice(0,1).toUpperCase()}}</span>
++            <span class="username" :title="identity.user">{{identity.user}}</span>
++            <button class="sign-out" @click="logout"><SwitchButton aria-hidden="true"/>{{t('退出登录','Sign out')}}</button>
++          </div>
+         </div>
+       </div>
+     </header>
+@@ -50,7 +52,7 @@
+       />
+ 
+       <aside
+-        class="sidebar"
++        id="primary-nav" class="sidebar"
+         :class="{ 'mobile-open': isMobile && sidebarOpen }"
+       >
+         <nav class="sidebar-nav" :aria-label="t('主菜单','Main navigation')">
+@@ -79,14 +81,13 @@ import { logout,t,language,identity } from './api/admin'
+ import { Monitor, Operation, Connection, User, Lock, Document, Plus, Files, Grid } from '@element-plus/icons-vue'
+ import './workspace.css'
+ import { useRoute } from 'vue-router'
+-import { useDark } from '@vueuse/core'
+-import { Moon, Sunny } from '@element-plus/icons-vue'
++import { Moon, Sunny, SwitchButton } from '@element-plus/icons-vue'
+ import GitHubIcon from './assets/icons/github.svg?component'
+ import LogoIcon from './assets/icons/logo.svg?component'
+ import { useResponsive } from './composables/useResponsive'
+ 
+ const route = useRoute()
+-const isDark = useDark()
++const isDark = defineModel<boolean>('dark',{required:true})
+ const { isMobile } = useResponsive()
+ 
+ const menu=computed(()=>route.meta.menu || (route.path.startsWith('/clients')?'clients':route.path.startsWith('/prox')?'proxies':'overview'))
+@@ -134,412 +135,65 @@ watch(
+ </script>
+ 
+ <style>
+-.lang{background:none;border:none;color:var(--text-primary);cursor:pointer;padding:3px}
+-@media(max-width:540px){.header .header-controls{gap:4px}.header .github-link,.header .divider,.header .server-badge{display:none}.header .header-controls .el-button{padding:4px}}
+-:root {
+-  --header-height: 50px;
+-  --sidebar-width: 216px;
+-  --header-bg: #ffffff;
+-  --header-border: #e4e7ed;
+-  --sidebar-bg: #ffffff;
+-  --text-primary: #303133;
+-  --text-secondary: #606266;
+-  --text-muted: #909399;
+-  --hover-bg: #efefef;
+-  --content-bg: #f4f6fa;
+-}
+-
+-html.dark {
+-  --header-bg: #1e1e2e;
+-  --header-border: #3a3d5c;
+-  --sidebar-bg: #1e1e2e;
+-  --text-primary: #e5e7eb;
+-  --text-secondary: #b0b0b0;
+-  --text-muted: #888888;
+-  --hover-bg: #2a2a3e;
+-  --content-bg: #181825;
+-}
+-
+-body {
+-  margin: 0;
+-  font-family:
+-    ui-sans-serif, -apple-system, system-ui, Segoe UI, Helvetica, Arial,
+-    sans-serif;
+-}
+-
+-*,
+-:after,
+-:before {
+-  box-sizing: border-box;
+-  -webkit-tap-highlight-color: transparent;
+-}
+-
+-html,
+-body {
+-  height: 100%;
+-  overflow: hidden;
+-}
+-
+-#app {
+-  height: 100vh;
+-  height: 100dvh;
+-  display: flex;
+-  flex-direction: column;
+-  background-color: var(--content-bg);
+-}
+-
+-/* Header */
+-.header {
+-  flex-shrink: 0;
+-  background: var(--header-bg);
+-  border-bottom: 1px solid var(--header-border);
+-  height: var(--header-height);
+-}
+-
+-.header-content {
+-  display: flex;
+-  align-items: center;
+-  justify-content: space-between;
+-  height: 100%;
+-  padding: 0 20px;
+-}
+-
+-.brand-section {
+-  display: flex;
+-  align-items: center;
+-  gap: 12px;
+-}
+-
+-.logo-wrapper {
+-  display: flex;
+-  align-items: center;
+-}
+-
+-.logo-icon {
+-  width: 28px;
+-  height: 28px;
+-}
+-
+-.divider {
+-  color: var(--header-border);
+-  font-size: 22px;
+-  font-weight: 200;
+-}
+-
+-.brand-name {
+-  font-weight: 600;
+-  font-size: 18px;
+-  color: var(--text-primary);
+-  letter-spacing: -0.5px;
+-}
+-
+-.badge {
+-  font-size: 11px;
+-  font-weight: 500;
+-  color: var(--text-muted);
+-  background: var(--hover-bg);
+-  padding: 2px 8px;
+-  border-radius: 4px;
+-}
+-
+-.badge.server-badge {
+-  background: linear-gradient(135deg, #3b82f6 0%, #06b6d4 100%);
+-  color: white;
+-  border: none;
+-  font-weight: 500;
+-}
+-
+-html.dark .badge.server-badge {
+-  background: linear-gradient(135deg, #60a5fa 0%, #22d3ee 100%);
+-}
+-
+-.header-controls {
+-  display: flex;
+-  align-items: center;
+-  gap: 16px;
+-}
+-
+-.github-link {
+-  display: flex;
+-  align-items: center;
+-  justify-content: center;
+-  width: 28px;
+-  height: 28px;
+-  border-radius: 6px;
+-  color: var(--text-secondary);
+-  transition: all 0.15s ease;
+-  text-decoration: none;
+-}
+-
+-.github-link:hover {
+-  background: var(--hover-bg);
+-  color: var(--text-primary);
+-}
+-
+-.github-icon {
+-  width: 18px;
+-  height: 18px;
+-}
+-
+-.theme-switch {
+-  --el-switch-on-color: #2c2c3a;
+-  --el-switch-off-color: #f2f2f2;
+-  --el-switch-border-color: var(--header-border);
+-}
+-
+-html.dark .theme-switch {
+-  --el-switch-off-color: #333;
+-}
+-
+-.theme-switch .el-switch__core .el-switch__inner .el-icon {
+-  color: #909399 !important;
+-}
+-
+-/* Layout */
+-.layout {
+-  flex: 1;
+-  display: flex;
+-  overflow: hidden;
+-}
+-
+-/* Sidebar */
+-.sidebar {
+-  width: var(--sidebar-width);
+-  flex-shrink: 0;
+-  background: var(--sidebar-bg);
+-  border-right: 1px solid var(--header-border);
+-  padding: 16px 12px;
+-  overflow-y: auto;
+-  display: flex;
+-  flex-direction: column;
+-}
+-
+-.sidebar-nav {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 2px;
+-}
+-
+-.sidebar-nav section+section {margin-top:16px;border-top:1px solid var(--header-border);padding-top:12px}
+-.sidebar-nav h2 {margin:4px 12px 8px;color:var(--text-secondary);font-size:12px;letter-spacing:.06em;font-weight:600}
+-.sidebar-link svg {width:18px;height:18px;flex-shrink:0}
+-.sidebar-link {
+-  display:flex;
+-  align-items:center;
+-  gap:10px;
+-  min-height:42px;
+-  text-decoration: none;
+-  font-size: 15px;
+-  color: var(--text-secondary);
+-  padding: 10px 12px;
+-  border-radius: 6px;
+-  transition: all 0.15s ease;
+-}
+-
+-.sidebar-link:hover {
+-  color: var(--text-primary);
+-  background: var(--hover-bg);
+-}
+-
+-.sidebar-link.active {
+-  color:var(--el-color-primary);
+-  background:var(--el-color-primary-light-9);
+-  font-weight:600;
+-}
+-
+-/* Hamburger button (mobile only) */
+-.hamburger-btn {
+-  display: flex;
+-  align-items: center;
+-  justify-content: center;
+-  width: 36px;
+-  height: 36px;
+-  border: none;
+-  border-radius: 6px;
+-  background: transparent;
+-  cursor: pointer;
+-  padding: 0;
+-  transition: background 0.15s ease;
+-}
+-
+-.hamburger-btn:hover {
+-  background: var(--hover-bg);
+-}
+-
+-.hamburger-icon {
+-  font-size: 20px;
+-  line-height: 1;
+-  color: var(--text-primary);
+-}
+-
+-/* Mobile overlay */
+-.sidebar-overlay {
+-  position: fixed;
+-  inset: 0;
+-  background: rgba(0, 0, 0, 0.5);
+-  z-index: 99;
+-}
+-
+-/* Content */
+-#content {
+-  flex: 1;
+-  min-width: 0;
+-  overflow-y: auto;
+-  padding: clamp(18px, 2.4vw, 36px);
+-}
+-
+-#content > * {
+-  max-width: 1340px;
+-  margin: 0 auto;
+-}
+-
+-/* Common page styles */
+-.page-title {
+-  font-size: 20px;
+-  font-weight: 600;
+-  color: var(--color-text-primary, var(--text-primary));
+-  margin: 0;
+-}
+-
+-.page-subtitle {
+-  font-size: 14px;
+-  color: var(--color-text-muted, var(--text-muted));
+-  margin: 8px 0 0;
+-}
+-
+-/* Element Plus global overrides */
+-.el-button {
+-  font-weight: 500;
+-}
+-
+-.el-tag {
+-  font-weight: 500;
+-}
+-
+-.el-switch {
+-  --el-switch-on-color: #606266;
+-  --el-switch-off-color: #dcdfe6;
+-}
+-
+-html.dark .el-switch {
+-  --el-switch-on-color: #b0b0b0;
+-  --el-switch-off-color: #3a3d5c;
+-}
+-
+-.el-form-item {
+-  margin-bottom: 16px;
+-}
+-
+-.el-loading-mask {
+-  border-radius: 8px;
+-}
+-
+-/* Select overrides */
+-.el-select__wrapper {
+-  border-radius: 8px !important;
+-  box-shadow: 0 0 0 1px var(--color-border-light, #e4e7ed) inset !important;
+-  transition: all 0.15s ease;
+-}
+-
+-.el-select__wrapper:hover {
+-  box-shadow: 0 0 0 1px var(--color-border, #dcdfe6) inset !important;
+-}
+-
+-.el-select__wrapper.is-focused {
+-  box-shadow: 0 0 0 1px var(--color-border, #dcdfe6) inset !important;
+-}
+-
+-.el-select-dropdown {
+-  border-radius: 12px !important;
+-  border: 1px solid var(--color-border-light, #e4e7ed) !important;
+-  box-shadow:
+-    0 10px 25px -5px rgba(0, 0, 0, 0.1),
+-    0 8px 10px -6px rgba(0, 0, 0, 0.1) !important;
+-  padding: 4px !important;
+-}
+-
+-.el-select-dropdown__item {
+-  border-radius: 6px;
+-  margin: 2px 0;
+-  transition: background 0.15s ease;
+-}
+-
+-.el-select-dropdown__item.is-selected {
+-  color: var(--color-text-primary, var(--text-primary));
+-  font-weight: 500;
+-}
+-
+-/* Input overrides */
+-.el-input__wrapper {
+-  border-radius: 8px !important;
+-  box-shadow: 0 0 0 1px var(--color-border-light, #e4e7ed) inset !important;
+-  transition: all 0.15s ease;
+-}
+-
+-.el-input__wrapper:hover {
+-  box-shadow: 0 0 0 1px var(--color-border, #dcdfe6) inset !important;
+-}
+-
+-.el-input__wrapper.is-focus {
+-  box-shadow: 0 0 0 1px var(--color-border, #dcdfe6) inset !important;
+-}
+-
+-/* Card overrides */
+-.el-card {
+-  border-radius: 12px;
+-  border: 1px solid var(--color-border-light, #e4e7ed);
+-  transition: all 0.2s ease;
+-}
+-
+-/* Scrollbar */
+-::-webkit-scrollbar {
+-  width: 6px;
+-  height: 6px;
+-}
+-
+-::-webkit-scrollbar-track {
+-  background: transparent;
+-}
+-
+-::-webkit-scrollbar-thumb {
+-  background: #d1d1d1;
+-  border-radius: 3px;
+-}
+-
+-/* Mobile */
+-@media (max-width: 520px) {
+-  .header-controls .github-link { display:none }
+-  .header-controls, .brand-section { gap:6px }
+-  .header-controls .el-button { padding:0 6px }
+-}
+-@media (max-width: 359px) {
+-  .brand-section .badge { display:none }
+-}
+-@media (max-width: 767px) {
+-  .header-content {
+-    padding: 0 16px;
+-  }
+-
+-  .sidebar {
+-    position: fixed;
+-    top: var(--header-height);
+-    left: 0;
+-    bottom: 0;
+-    z-index: 100;
+-    background: var(--sidebar-bg);
+-    transform: translateX(-100%);
+-    transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+-    border-right: 1px solid var(--header-border);
+-  }
+-
+-  .sidebar.mobile-open {
+-    transform: translateX(0);
+-  }
+-
+-  #content {
+-    width: 100%;
+-    padding: 15px;
+-  }
++.console{
++  height:100vh;height:100dvh;display:flex;flex-direction:column;
++  --header-height:62px;--sidebar-width:222px;
++}
++.header{height:var(--header-height);background:var(--surface);border-bottom:1px solid var(--line);flex:none}
++.header-content,.brand-section,.header-controls,.brand,.account,.sign-out{display:flex;align-items:center}
++.header-content{height:100%;padding:0 26px;justify-content:space-between}
++.brand{font-size:21px;letter-spacing:-.7px;font-weight:750;color:var(--ink);gap:10px;text-decoration:none}
++.brand b{color:var(--accent);font-weight:650}
++.logo-icon{width:32px;height:32px}
++.header-controls{gap:12px}
++.account{padding-left:18px;margin-left:6px;border-left:1px solid var(--line);gap:10px}
++.avatar{display:grid;place-items:center;width:30px;height:30px;background:var(--tint);border-radius:50%;font-weight:650;color:var(--accent)}
++.username{max-width:16vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
++.header .lang,.github-link,.sign-out,.hamburger-btn{
++  display:inline-flex;align-items:center;justify-content:center;min-height:34px;
++  min-width:34px;border:none;background:transparent;color:var(--muted);border-radius:8px;
++  padding:0 6px;cursor:pointer;font:inherit;gap:6px
++}
++.header .lang{font-size:13px;font-weight:600}
++.github-icon,.sign-out svg{width:17px;height:17px}
++.header :is(button,.github-link):hover{background:var(--soft);color:var(--ink)}
++.header .sign-out:hover{color:var(--danger);background:var(--negative)}
++.header .theme-switch{--el-switch-on-color:var(--accent);--el-switch-off-color:var(--soft);--el-switch-border-color:var(--line)}
++.header .theme-switch.is-checked{--el-switch-border-color:var(--accent)}
++.header .theme-switch:not(.is-checked) .el-switch__inner .el-icon{color:var(--muted)}
++.layout{display:flex;flex:1;min-height:0}
++.sidebar{flex:none;width:var(--sidebar-width);padding:22px 14px;overflow:auto;background:var(--surface);border-right:1px solid var(--line)}
++.sidebar-nav section+section{padding-top:18px;margin-top:18px;border-top:1px solid var(--line)}
++.sidebar-nav h2{color:var(--muted);font-size:12px;letter-spacing:.07em;margin:0 14px 8px;font-weight:550}
++.sidebar-link{
++  text-decoration:none;color:var(--sub);display:flex;gap:12px;align-items:center;font-size:14px;
++  min-height:42px;padding:8px 14px;border-radius:9px;margin:3px 0;transition:background .15s,color .15s
++}
++.sidebar-link svg{width:18px;height:18px;flex-shrink:0}
++.sidebar-link:hover{background:var(--soft);color:var(--ink)}
++.sidebar-link.active{color:var(--accent);background:var(--tint);font-weight:650}
++.sidebar-link.active:after{content:'';margin-left:auto;background:currentColor;width:5px;height:5px;border-radius:50%}
++.sidebar-overlay{position:fixed;inset:var(--header-height) 0 0;background:#08132466;z-index:99}
++.hamburger-icon{font-size:20px;line-height:1}
++#content{flex:1;min-width:0;overflow-y:auto;padding:clamp(20px,2.4vw,36px)}
++#content>*{max-width:1340px;margin:0 auto}
++@media(min-width:768px) and (max-width:1040px){
++  .console{--sidebar-width:190px}
++  .sidebar{padding:18px 10px}
++  .sidebar-link{padding:8px;gap:8px}
++}
++@media(max-width:767px){
++  .console{--header-height:55px}
++  .header-content{padding:0 12px 0 7px}
++  .brand-section,.header-controls,.account{gap:5px}
++  .header .github-link,.avatar,.username{display:none}
++  .brand{gap:6px;font-size:18px}
++  .logo-icon{width:26px;height:26px}
++  .account{padding-left:5px;margin-left:2px}
++  .header .sign-out{font-size:13px}
++  .sidebar{position:fixed;inset:var(--header-height) auto 0 0;z-index:100;width:min(78vw,270px);box-shadow:var(--lift)}
+   .sidebar:not(.mobile-open){visibility:hidden}
++  #content{padding:16px 13px 28px}
+ }
++@media(max-width:370px){.sign-out svg,.brand .logo-icon{display:none}}
+ </style>
+diff --git a/web/frps/src/components/ProxyCard.vue b/web/frps/src/components/ProxyCard.vue
+index 6d60e49..cf78002 100644
+--- a/web/frps/src/components/ProxyCard.vue
++++ b/web/frps/src/components/ProxyCard.vue
+@@ -4,7 +4,7 @@
+       <div class="card-left">
+         <div class="card-header">
+           <span class="proxy-name">{{ proxy.name }}</span>
+-          <button v-if="proxy.clientID" type="button" class="manage-link" @click.stop.prevent="router.push(manageLink(proxy,'edit'))">{{managed(proxy)?.Label}} · {{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</button>
++          <button v-if="proxy.clientID" type="button" class="manage-link" @click.stop.prevent="router.push(manageLink(proxy,'edit'))"><template v-if="managed(proxy)?.Label">{{managed(proxy)?.Label}} · </template>{{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</button>
+           <span v-if="showType" class="type-tag">{{
+             proxy.type.toUpperCase()
+           }}</span>
+diff --git a/web/frps/src/components/StatCard.vue b/web/frps/src/components/StatCard.vue
+index c62c123..d8d26e7 100644
+--- a/web/frps/src/components/StatCard.vue
++++ b/web/frps/src/components/StatCard.vue
+@@ -2,7 +2,9 @@
+   <el-card
+     class="stat-card"
+     :class="{ clickable: !!to }"
+-    :body-style="{ padding: '20px' }"
++    :tabindex="to ? 0 : undefined"
++    :role="to ? 'link' : undefined"
++    @keydown.enter="handleClick"
+     shadow="hover"
+     @click="handleClick"
+   >
+@@ -68,135 +70,24 @@ const handleClick = () => {
+ </script>
+ 
+ <style scoped>
+-.stat-card {
+-  border-radius: 12px;
+-  transition: all 0.3s ease;
+-  border: 1px solid #e4e7ed;
+-}
+-
+-.stat-card.clickable {
+-  cursor: pointer;
+-}
+-
+-.stat-card.clickable:hover {
+-  transform: translateY(-4px);
+-  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.1);
+-}
+-
+-.stat-card.clickable:hover .arrow-icon {
+-  transform: translateX(4px);
+-}
+-
+-html.dark .stat-card {
+-  border-color: #3a3d5c;
+-  background: #27293d;
+-}
+-
+-.stat-card-content {
+-  display: flex;
+-  align-items: center;
+-  gap: 16px;
+-}
+-
+-.arrow-icon {
+-  color: #909399;
+-  font-size: 18px;
+-  transition: transform 0.2s ease;
+-  flex-shrink: 0;
+-}
+-
+-html.dark .arrow-icon {
+-  color: #9ca3af;
+-}
+-
+-.stat-icon {
+-  width: 56px;
+-  height: 56px;
+-  border-radius: 12px;
+-  display: flex;
+-  align-items: center;
+-  justify-content: center;
+-  flex-shrink: 0;
+-}
+-
+-.stat-icon .icon {
+-  width: 28px;
+-  height: 28px;
+-}
+-
+-.icon-clients {
+-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+-  color: white;
+-}
+-
+-.icon-proxies {
+-  background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+-  color: white;
+-}
+-
+-.icon-connections {
+-  background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
+-  color: white;
+-}
+-
+-.icon-traffic {
+-  background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
+-  color: white;
+-}
+-
+-html.dark .icon-clients {
+-  background: linear-gradient(135deg, #818cf8 0%, #a78bfa 100%);
+-}
+-
+-html.dark .icon-proxies {
+-  background: linear-gradient(135deg, #fb7185 0%, #f43f5e 100%);
+-}
+-
+-html.dark .icon-connections {
+-  background: linear-gradient(135deg, #60a5fa 0%, #3b82f6 100%);
+-}
+-
+-html.dark .icon-traffic {
+-  background: linear-gradient(135deg, #34d399 0%, #10b981 100%);
+-}
+-
+-.stat-info {
+-  flex: 1;
+-  min-width: 0;
+-}
+-
+-.stat-value {
+-  font-size: 28px;
+-  font-weight: 500;
+-  line-height: 1.2;
+-  color: #303133;
+-  margin-bottom: 4px;
+-}
+-
+-html.dark .stat-value {
+-  color: #e5e7eb;
+-}
+-
+-.stat-label {
+-  font-size: 14px;
+-  color: #909399;
+-  font-weight: 500;
+-}
+-
+-html.dark .stat-label {
+-  color: #9ca3af;
+-}
+-
+-.stat-subtitle {
+-  margin-top: 12px;
+-  padding-top: 12px;
+-  border-top: 1px solid #e4e7ed;
+-  font-size: 12px;
+-  color: #909399;
+-}
+-
+-html.dark .stat-subtitle {
+-  border-top-color: #3a3d5c;
+-  color: #9ca3af;
++.stat-card{height:100%}
++.clickable{cursor:pointer}
++.stat-card-content{display:flex;align-items:center;gap:14px}
++.stat-icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px;background:var(--tint);color:var(--accent);flex-shrink:0}
++.icon-proxies{background:var(--positive);color:var(--success)}
++.icon-connections{background:var(--caution);color:var(--warning)}
++.icon-traffic{background:var(--soft);color:var(--sub)}
++.icon{width:23px;height:23px}
++.stat-info{min-width:0;display:flex;flex-direction:column-reverse}
++.stat-value{color:var(--ink);font-weight:680;letter-spacing:-.03em;font-size:clamp(22px,1.9vw,30px);line-height:1.35}
++.stat-label{color:var(--sub);font-weight:550;font-size:13px}
++.arrow-icon{margin-left:auto;color:var(--muted)}
++.stat-subtitle{margin-top:12px;color:var(--muted);font-size:13px}
++@media(max-width:580px){
++ .stat-card-content{align-items:flex-start;flex-wrap:wrap;gap:9px}
++ .stat-icon{width:32px;height:32px;border-radius:9px}
++ .icon{width:18px;height:18px}
++ .stat-info{width:100%;order:1}
++ .stat-subtitle{display:none}
+ }
+ </style>
+diff --git a/web/frps/src/main.ts b/web/frps/src/main.ts
+index 7dbb155..90ccc17 100644
+--- a/web/frps/src/main.ts
++++ b/web/frps/src/main.ts
+@@ -5,6 +5,7 @@ import router from './router'
+ 
+ import './assets/css/var.css'
+ import './assets/css/dark.css'
++import './theme.css'
+ 
+ const app = createApp(App)
+ 
+diff --git a/web/frps/src/theme.css b/web/frps/src/theme.css
+new file mode 100644
+index 0000000..b3d90a5
+--- /dev/null
++++ b/web/frps/src/theme.css
+@@ -0,0 +1,124 @@
++/* Shared dashboard palette. Surfaces, native controls and Element Plus use the same tokens. */
++html:root {
++  --canvas:#f4f6fb; --surface:#fff; --soft:#f6f8fc; --line:#e1e6ef; --edge:#ced7e5;
++  --ink:#17243a; --sub:#445570; --muted:#64738c;
++  --accent:#255ecb; --solid:#245fce; --solid-hover:#174db7; --tint:#eaf1ff;
++  --success:#087759; --positive:#e5f7ef;
++  --warning:#92520c; --caution:#fff4de;
++  --danger:#bc3047; --negative:#ffedf0;
++  --shadow:0 2px 4px #182f5505,0 1px 2px #182f5504;
++  --lift:0 10px 32px #243a5c12,0 2px 6px #243a5c08;
++  --radius:13px; --control:8px; --pad:clamp(16px,1.55vw,24px);
++  --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
++}
++html:root.dark{
++  color-scheme:dark;
++  --canvas:#0e1523; --surface:#172132; --soft:#1d2a3e; --line:#2c3b52; --edge:#41526c;
++  --ink:#e8effb; --sub:#c0cde0; --muted:#9aadc6;
++  --accent:#94bcff; --solid:#3168ce; --solid-hover:#295ebd; --tint:#213960;
++  --success:#63deaf; --positive:#133d35;
++  --warning:#ffc675; --caution:#473522;
++  --danger:#ff94a0; --negative:#482635;
++  --shadow:0 2px 5px #0001; --lift:0 16px 38px #0003;
++}
++html:root,html:root.dark{
++  --header-bg:var(--surface);--sidebar-bg:var(--surface);--content-bg:var(--canvas);
++  --header-border:var(--line);--hover-bg:var(--soft);
++  --text-primary:var(--ink);--text-secondary:var(--sub);--text-muted:var(--muted);
++  --color-text-primary:var(--ink);--color-text-secondary:var(--sub);--color-text-muted:var(--muted);
++  --color-bg-primary:var(--surface);--color-bg-secondary:var(--canvas);--color-bg-input:var(--surface);
++  --color-bg-hover:var(--soft);--color-bg-tertiary:var(--soft);--color-bg-surface:var(--surface);--color-bg-active:var(--tint);
++  --color-primary:var(--accent);--color-primary-light:var(--tint);--color-border:var(--edge);--color-border-light:var(--line);
++  --el-color-primary:var(--accent);--el-color-primary-light-9:var(--tint);--el-color-primary-light-8:var(--tint);
++  --el-color-success:var(--success);--el-color-warning:var(--warning);--el-color-danger:var(--danger);--el-color-info:var(--sub);
++  --el-text-color-primary:var(--ink);--el-text-color-regular:var(--sub);--el-text-color-secondary:var(--muted);--el-text-color-placeholder:var(--muted);
++  --el-border-radius-base:var(--control);--el-border-color:var(--edge);--el-border-color-light:var(--line);--el-border-color-lighter:var(--line);
++  --el-bg-color:var(--surface);--el-bg-color-overlay:var(--surface);--el-bg-color-page:var(--canvas);--el-fill-color-blank:var(--surface);
++  --el-fill-color-light:var(--soft);--el-fill-color:var(--soft);--el-fill-color-darker:var(--tint);
++  --el-font-size-base:14px;--el-component-size:36px;
++  color:var(--ink);background:var(--canvas);accent-color:var(--solid)
++}
++*,:before,:after{box-sizing:border-box}
++html,body,#app{height:100%;margin:0;overflow:hidden}
++body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
++button,input,textarea,select{font-family:inherit}
++button,a,input,select,summary,textarea{-webkit-tap-highlight-color:transparent}
++:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
++:where(input,textarea,select):focus-visible{outline-offset:1px}
++#content a:not(.proxy-card){color:var(--accent);text-decoration:none;font-weight:500}
++#content a:not(.proxy-card):hover{text-decoration:underline;text-underline-offset:3px}
++#content :is(.tabs,.breadcrumb) a{text-decoration:none}
++#content .tabs a:not(.active){color:var(--sub)}
++#content .tabs a:hover{color:var(--accent);text-decoration:none}
++#content :is(.page-head,.page-header) h1{font-size:24px;line-height:1.35;color:var(--ink);letter-spacing:-.025em;font-weight:700;margin:0}
++#content :is(.page-head p,.page-subtitle){margin:5px 0 0;color:var(--muted);font-size:13px}
++#content :is(.title-section,.page-head>div){min-width:0}
++#content .title-section{gap:0}
++#content :is(.clients-page,.proxies-page,.page-header){gap:18px}
++#content :is(.clients-list,.proxies-list){gap:12px}
++#content :is(.panel,.surface,.picker,.el-card,.client-card,.proxy-card,.header-card,.proxies-card,.traffic-card,.stats-bar){
++  border-radius:var(--radius);background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);
++  color:var(--ink);min-width:0
++}
++#content :is(.panel,.surface,.header-card,.client-card){padding:var(--pad)}
++#content :is(.proxy-card,.client-card,.stat-card.clickable):hover{
++  box-shadow:var(--lift);border-color:color-mix(in srgb,var(--accent) 42%,var(--line));transform:none
++}
++#content :is(.client-main-id,.proxy-name,.client-name,.meta-value,.header-right,.breadcrumb,.card-header){overflow-wrap:anywhere;min-width:0}
++#content .header-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
++#content :is(.client-name,.header-title-row .proxy-name){font-size:22px}
++#content :is(.card-title,.proxies-title h2,.traffic-header h2,.config-section-header h2,.panel h2){font-size:16px;font-weight:650;color:var(--ink)}
++#content :is(.card-icon-wrapper,.client-avatar,.proxy-icon,.config-item-icon){background:var(--tint);color:var(--accent);box-shadow:none;border-radius:10px}
++#content :is(.type-tag,.hostname-badge,.proxies-count,.protocol){background:var(--soft);color:var(--sub);border:1px solid var(--line);border-radius:6px;padding:2px 7px;font:600 11px/1.4 var(--mono)}
++#content :is(.status-badge,.el-tag,.phase){
++  display:inline-flex;align-items:center;gap:6px;max-width:100%;height:auto;
++  padding:4px 9px;border-radius:7px;border:0;
++  font-family:inherit;font-weight:550;line-height:1.35;font-size:12px;background:var(--soft);color:var(--sub)
++}
++#content :is(.el-tag--success,.status-badge.online,.phase.good){background:var(--positive);color:var(--success)}
++#content :is(.el-tag--warning,.phase.pending){background:var(--caution);color:var(--warning)}
++#content :is(.el-tag--danger,.phase.failed){background:var(--negative);color:var(--danger)}
++#content :is(.status-badge,.phase):before{content:'';flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
++#content :is(.type-tab,.status-tab){background:var(--surface);color:var(--sub);min-height:34px;border-radius:var(--control);border:1px solid var(--line);padding:6px 13px;font-size:13px}
++#content :is(.type-tab,.status-tab):is(:hover,.active){background:var(--tint);border-color:transparent;color:var(--accent)}
++#content .type-tabs{flex-wrap:wrap;overflow:visible}
++#content :is(.status-dot,.status-dot-large).online{background:var(--success);box-shadow:none}
++#content :is(.status-dot,.status-dot-large).offline{background:var(--muted);box-shadow:none}
++#content .manage-link{color:var(--accent);font-size:13px;padding:4px}
++#content .el-button:not(.is-link),.el-dialog .el-button:not(.is-link){border-radius:var(--control);height:36px;font-weight:550;padding:0 13px}
++#content .el-button--primary:not(.is-link,.is-plain),.el-dialog .el-button--primary{--el-button-bg-color:var(--solid);--el-button-border-color:var(--solid);--el-button-hover-bg-color:var(--solid-hover);--el-button-hover-border-color:var(--solid-hover)}
++#content .el-button.is-link{font-size:13px;font-weight:550;padding:4px 0}
++#content .el-button.is-link:hover{text-decoration:underline;text-underline-offset:3px}
++#content :is(.el-select__wrapper,.el-input__wrapper),.el-dialog .el-input__wrapper{
++  background:var(--surface);border:0;box-shadow:inset 0 0 0 1px var(--edge);
++  border-radius:var(--control);height:38px;min-height:36px;font-size:14px;padding:0 12px
++}
++#content :is(.el-input__wrapper.is-focus,.el-select__wrapper.is-focused){box-shadow:inset 0 0 0 1px var(--accent),0 0 0 3px var(--tint)}
++.el-dialog{--el-dialog-border-radius:var(--radius);--el-dialog-padding-primary:22px}
++.el-dialog .el-dialog__header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}
++.el-dialog .el-dialog__footer{padding-top:18px}
++.el-dialog .el-dialog__body{max-height:66dvh;overflow:auto;padding:3px}
++.el-dialog .el-dialog__body .fields{margin:0 0 12px}
++#content .breadcrumb{flex-wrap:wrap;font-size:13px}
++#content .proxy-card .card-main{padding:18px 20px}
++#content .card-header{gap:10px}
++#content .card-meta{gap:8px 18px}
++#content .client-card .card-header small:empty{display:none}
++#content .client-card .card-header a{font-size:13px}
++#content .card-meta .meta-label{color:var(--muted)}
++#content .stats-bar{overflow-wrap:anywhere;flex-wrap:wrap}
++#content .stats-item{min-width:0}
++@media(max-width:767px){
++  html:root{--pad:14px;--radius:11px}
++  #content :is(.page-head,.page-header) h1{font-size:20px}
++  #content :is(.clients-page,.proxies-page,.page-header){gap:14px}
++  #content .proxy-card .card-main{padding:var(--pad)}
++  #content .header-main{flex-wrap:wrap}
++  #content :is(.client-name,.header-title-row .proxy-name){font-size:18px}
++  #content .type-tab{padding:6px 10px}
++  #content :is(.type-tabs,.status-tabs){gap:6px}
++  #content .card-header{gap:8px}
++}
++@media(prefers-reduced-motion:reduce){
++  *,:before,:after{transition-duration:0s!important;animation-duration:0s!important;scroll-behavior:auto!important}
++}
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 41c9563..bea6a1e 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -43,11 +43,12 @@
+     </div>
+    </template>
+    <div class="bar" v-if="!visual">
+-    <select :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
+     <button @click="run(exportSafe)">{{t('导出脱敏模板','Export redacted template')}}</button>
+-    <input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile">
++    <label class="file-import"><Upload aria-hidden="true"/>{{t('导入配置','Import file')}}<input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile"></label>
+    </div>
+-   <SourceEditor v-if="!visual" v-model="source" label="Configuration" :error="error" @format="changeFormat(format)"/>
++   <SourceEditor v-if="!visual" v-model="source" label="Configuration" :error="error" @format="changeFormat(format)">
++    <select :aria-label="t('配置格式','Configuration format')" :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
++   </SourceEditor>
+    <div v-if="mode==='template'" class="bar">
+     <label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.Label||d.ClientID}} · {{d.ClientID}}</label>
+     <input v-model.trim="newName" :placeholder="t('批量名称，如 路由-{clientID}','Name pattern, e.g. Router-{clientID}')">
+@@ -77,7 +78,7 @@
+   <template v-if="mode==='backup'">
+    <p>{{t('备份已脱敏，恢复时沿用同一设备的现有凭据。先校验并预览，确认前不会写入。','Redacted backup. Restore reuses current secrets on the same device. Preview is a dry run until confirmed.')}}</p>
+    <button @click="run(backup)">{{t('下载备份','Download backup')}}</button>
+-   <input type="file" accept=".json" @change="loadFile">
++   <label class="file-import"><Upload aria-hidden="true"/>{{t('导入备份','Import backup')}}<input type="file" accept=".json" @change="loadFile"></label>
+   </template>
+   <div class="bar">
+    <button v-if="mode!=='history'" @click="run(build)" :disabled="busy">{{t('校验并预览','Validate and preview')}}</button>
+@@ -103,6 +104,7 @@
+ import {computed,ref,watch} from 'vue'
+ import {useRoute,useRouter} from 'vue-router'
+ import {request,identity,t,download,stamp} from '../api/admin'
++import { Upload } from '@element-plus/icons-vue'
+ import SourceEditor from './SourceEditor.vue'
+ import OptionFields from './OptionFields.vue'
+ type Data=Record<string,any>
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index a05be1c..ae1f10b 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -124,14 +124,14 @@
+             <p v-if="!device.Online">{{t('设备离线，修改将在重连后下发。','Offline. Changes will be sent on reconnect.')}}</p>
+             <div class="top">
+               <strong>{{kind==='proxies'?t('代理映射','Proxies'):'Visitor'}} · {{config[kind]?.length||0}}</strong>
+-              <el-button type="primary" plain size="small" @click="edit(kind,-1)">{{t('添加','Add ')}}{{kind==='proxies'?t('映射','proxy'):' Visitor'}}</el-button>
++              <el-button type="primary" @click="edit(kind,-1)">{{t('添加','Add ')}}{{kind==='proxies'?t('映射','proxy'):' Visitor'}}</el-button>
+             </div>
+             <div v-if="!config[kind].length" class="placeholder">{{kind==='proxies'?t('暂无代理映射','No proxies configured'):t('暂无 Visitor','No visitors configured')}}</div>
+-            <div class="line" v-for="(entry,index) in config[kind]" :key="entry.name">
+-              <div><b>{{entry.name}}</b> · {{entry.type.toUpperCase()}}
++            <div class="line mapping-row" v-for="(entry,index) in config[kind]" :key="entry.name">
++              <div><b>{{entry.name}}</b> <span class="protocol">{{entry.type.toUpperCase()}}</span>
+                 <small>{{address(entry,kind)}}</small>
+               </div>
+-              <span>{{phase(entry,kind)}}</span>
++              <span class="phase" :class="phase(entry,kind).tone">{{phase(entry,kind).label}}</span>
+               <div>
+                 <el-button link type="primary" @click="edit(kind,index)">{{t('编辑','Edit')}}</el-button>
+                 <el-button link @click="duplicate(kind,index)">{{t('复制','Copy')}}</el-button>
+@@ -303,12 +303,13 @@ function address(e:Entry,k:Kind){
+ }
+ function phase(e:Entry,k:Kind){
+   const d=device.value
+-  if(!d?.Online)return t('离线','Offline')
+-  if(d.Revision!==d.Applied)return d.Error?t('未应用','Not applied'):t('待同步','Pending')
+-  if(e.enabled===false)return t('已停用','Disabled')
++  if(!d?.Online)return {label:t('离线','Offline'),tone:''}
++  if(d.Revision!==d.Applied)return d.Error?{label:t('未应用','Not applied'),tone:'failed'}:{label:t('待同步','Pending'),tone:'pending'}
++  if(e.enabled===false)return {label:t('已停用','Disabled'),tone:''}
+   const state=d.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&s.Name===e.name)
+   const phases:Record<string,string>={new:t('启动中','Starting'),running:t('运行中','Running'),'start error':t('启动失败','Start failed'),'wait start':t('等待注册','Registering'),'check failed':t('健康检查失败','Health check failed')}
+-  return message(state?.Error)||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')
++  const tone=state?.Error||['start error','check failed'].includes(state?.Phase||'')?'failed':state?.Phase==='running'?'good':'pending'
++  return {tone,label:message(state?.Error)||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')}
+ }
+ let generation=0,timer:number|undefined
+ function go(section:string,target=mapping){
+@@ -476,7 +477,7 @@ small,p{display:block;color:var(--text-secondary);font-size:13px}
+ .picker .el-select{width:clamp(210px,36%,450px);min-width:0;margin-right:auto}
+ .picker :deep(.el-select__selected-item){max-width:100%}
+ .enrollment textarea{min-height:240px;line-height:1.6}
+-.enrollment button{cursor:pointer;padding:9px 14px;border:0;border-radius:7px;color:white;background:#2066ce;margin:12px 16px 0 0}
++.enrollment button{cursor:pointer;padding:9px 14px;border:0;border-radius:7px;color:white;background:var(--solid);margin:12px 16px 0 0}
+ .placeholder{padding:44px 12px;text-align:center;background:var(--content-bg);border-radius:8px;color:var(--text-secondary)}
+ .panel{padding:18px;background:var(--header-bg);border-radius:14px;border:1px solid var(--header-border);margin-bottom:16px}
+ .empty{padding:50px 24px;text-align:center}
+@@ -485,7 +486,7 @@ i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab3
+ .metrics,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
+ .metrics{grid-template-columns:repeat(auto-fit,minmax(158px,1fr))}
+ @media(max-width:520px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.metrics div{font-size:12px}.metrics small{font-size:11px}}
+-.metrics div{background:var(--content-bg);font-weight:600;padding:14px;border-radius:10px}
++.metrics div{background:var(--soft);font-weight:600;padding:14px;border-radius:10px}
+ .metrics small{font-weight:400;margin-bottom:6px}
+ summary{cursor:pointer;color:var(--el-color-primary);margin-top:16px}
+ dl{display:grid;grid-template-columns:110px 1fr;gap:6px}dd{margin:0}dt{color:var(--text-secondary)}
+@@ -498,4 +499,13 @@ dl{display:grid;grid-template-columns:110px 1fr;gap:6px}dd{margin:0}dt{color:var
+ input,textarea,select{width:100%;box-sizing:border-box;border-radius:6px;border:1px solid var(--header-border);background:var(--content-bg);color:inherit;padding:10px;margin-top:6px}
+ textarea{min-height:130px;resize:vertical;font-family:monospace}
+ @media(max-width:850px){.panel{padding:12px}.line span{max-width:100%}.picker .el-select{width:100%}.picker label{display:none}.picker{gap:7px;padding:10px}.picker .el-button{margin-left:auto}.line .el-button{margin:4px 10px 4px 0}}
++.mapping-row b{margin-right:5px}
++.mapping-row small{margin-top:5px;font:13px/1.5 var(--mono);color:var(--muted)}
++.mapping-row div:last-child{margin-left:auto}
++@media(min-width:1050px){
++ .mapping-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.65fr) minmax(0,1.55fr)}
++ .mapping-row .phase{justify-self:start}
++ .mapping-row div:last-child{justify-content:flex-end}
++}
++@media(max-width:850px){.mapping-row div:last-child{width:100%;margin-left:0}}
+ </style>
+diff --git a/web/frps/src/views/ProxyDetail.vue b/web/frps/src/views/ProxyDetail.vue
+index 7a09b6e..1840aff 100644
+--- a/web/frps/src/views/ProxyDetail.vue
++++ b/web/frps/src/views/ProxyDetail.vue
+@@ -35,14 +35,13 @@
+           <div class="header-main">
+             <div
+               class="proxy-icon"
+-              :style="{ background: proxyIconConfig.gradient }"
+             >
+-              <el-icon><component :is="proxyIconConfig.icon" /></el-icon>
++              <el-icon><component :is="proxyIcon" /></el-icon>
+             </div>
+             <div class="header-info">
+               <div class="header-title-row">
+                 <h1 class="proxy-name">{{ proxy.name }}</h1>
+-                <router-link v-if="proxy.clientID" :to="manageLink(proxy,'edit')">{{managed(proxy)?.Label}} · {{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</router-link>
++                <router-link v-if="proxy.clientID" :to="manageLink(proxy,'edit')"><template v-if="managed(proxy)?.Label">{{managed(proxy)?.Label}} · </template>{{managed(proxy)?tr('编辑映射','Edit mapping'):tr('注册指引','Registration')}}</router-link>
+                 <span class="type-tag">{{ proxy.type.toUpperCase() }}</span>
+                 <span class="status-badge" :class="proxy.status">
+                   {{ proxyStatus(proxy.status) }}
+@@ -290,49 +289,11 @@ const clientLink = computed(() => {
+   return `/clients/${key}`
+ })
+ 
+-const proxyIconConfig = computed(() => {
+-  const type = proxy.value?.type?.toLowerCase() || ''
+-  const configs: Record<string, { icon: any; gradient: string }> = {
+-    tcp: {
+-      icon: Connection,
+-      gradient: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)',
+-    },
+-    udp: {
+-      icon: Promotion,
+-      gradient: 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
+-    },
+-    http: {
+-      icon: Link,
+-      gradient: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)',
+-    },
+-    https: {
+-      icon: Lock,
+-      gradient: 'linear-gradient(135deg, #14b8a6 0%, #0d9488 100%)',
+-    },
+-    stcp: {
+-      icon: Lock,
+-      gradient: 'linear-gradient(135deg, #f97316 0%, #ea580c 100%)',
+-    },
+-    sudp: {
+-      icon: Lock,
+-      gradient: 'linear-gradient(135deg, #f97316 0%, #ea580c 100%)',
+-    },
+-    tcpmux: {
+-      icon: Grid,
+-      gradient: 'linear-gradient(135deg, #06b6d4 0%, #0891b2 100%)',
+-    },
+-    xtcp: {
+-      icon: Connection,
+-      gradient: 'linear-gradient(135deg, #ec4899 0%, #db2777 100%)',
+-    },
+-  }
+-  return (
+-    configs[type] || {
+-      icon: Connection,
+-      gradient: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)',
+-    }
+-  )
+-})
++const proxyIcons: Record<string, import('vue').Component> = {
++  tcp: Connection, udp: Promotion, http: Link, https: Lock,
++  stcp: Lock, sudp: Lock, tcpmux: Grid, xtcp: Connection,
++}
++const proxyIcon = computed(() => proxyIcons[proxy.value?.type?.toLowerCase() || ''] || Connection)
+ 
+ const formatTrafficValue = (bytes: number): string => {
+   if (bytes === 0) return '0'
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index 968fcae..2cf5983 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -38,10 +38,10 @@
+    </div>
+    <div class="bar">
+     <template v-if="section==='config'">
+-    <button @click="run(load)">{{t('重新载入','Reload')}}</button>
++    <button @click="run(load)"><Refresh aria-hidden="true"/>{{t('重新载入','Reload')}}</button>
+     <button @click="switchMode">{{visual?t('文本编辑','Source'):t('可视化编辑','Form')}}</button>
+-    <button @click="download(doc.text,'frps.redacted.'+doc.format)">{{t('导出脱敏配置','Export redacted file')}}</button>
+-    <input type="file" accept=".json,.toml,.yaml,.yml" @change="upload">
++    <button @click="download(doc.text,'frps.redacted.'+doc.format)"><Download aria-hidden="true"/>{{t('导出脱敏配置','Export redacted file')}}</button>
++    <label class="file-import"><Upload aria-hidden="true"/>{{t('导入配置','Import file')}}<input type="file" accept=".json,.toml,.yaml,.yml" @change="upload"></label>
+     </template>
+     <select v-else :aria-label="t('选择备份','Choose backup')" :value="backup" @change="run(()=>restore(($event.target as HTMLSelectElement).value))">
+      <option value="">{{t('当前配置','Current file')}}</option>
+@@ -53,8 +53,9 @@
+    <p v-if="backup">{{t('将恢复所选备份，包括当时的凭据。','Restoring this backup also restores its original credentials.')}}</p>
+    <OptionFields v-if="visual" :fields="doc.schema" :schema="{}" kind="frps" :value="fields" @change="setFields"/>
+    <template v-else>
+-    <select v-if="section==='config'" :value="format" :disabled="!!backup" @change="run(()=>convert(($event.target as HTMLSelectElement).value))"><option v-for="item in ['json','toml','yaml']" :key="item">{{item}}</option></select>
+-    <SourceEditor label="frps source" v-model="text" :readonly="section==='history'" :error="message" @update:modelValue="invalidate" @format="run(()=>convert(format))"/>
++    <SourceEditor label="frps source" v-model="text" :readonly="section==='history'" :error="message" @update:modelValue="invalidate" @format="run(()=>convert(format))">
++     <select :aria-label="t('配置格式','Configuration format')" v-if="section==='config'" :value="format" :disabled="!!backup" @change="run(()=>convert(($event.target as HTMLSelectElement).value))"><option v-for="item in ['json','toml','yaml']" :key="item" :value="item">{{item.toUpperCase()}}</option></select>
++    </SourceEditor>
+    </template>
+    <div class="bar" v-if="section==='config'||backup">
+     <button class="active" :disabled="busy||!!doc.deadline" @click="run(preview)">{{t('校验并预览服务端配置','Validate server configuration')}}</button>
+@@ -75,6 +76,7 @@
+ import {ref,computed,onMounted} from 'vue'
+ import {t,stamp,request,download} from '../api/admin'
+ import OptionFields from './OptionFields.vue'
++import { Upload, Download, Refresh } from '@element-plus/icons-vue'
+ import SourceEditor from './SourceEditor.vue'
+ import {useRoute} from 'vue-router'
+ import PolicyDesk from './PolicyDesk.vue'
+@@ -166,11 +168,9 @@ async function finish(action:string){
+ onMounted(()=>run(load))
+ </script>
+ <style scoped>
+-.hash{margin-left:auto;font:12px monospace;color:var(--text-secondary)}
++.hash{margin-left:auto;font:12px/1.6 var(--mono);color:var(--muted)}
+ .surface>.bar:first-of-type{margin-top:0}
+-section{min-width:0;overflow-wrap:anywhere}
+-textarea,pre{box-sizing:border-box;width:100%;padding:12px;background:var(--content-bg);color:inherit;border:1px solid var(--header-border);border-radius:8px;font:14px/1.6 monospace;overflow:auto}
+-.bar,.trial{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0}
+-.trial{padding:14px;border:1px solid var(--el-color-warning)}
+-button,select{cursor:pointer;padding:7px 10px;color:inherit;background:var(--content-bg);border:1px solid var(--header-border);border-radius:6px;max-width:100%}
++.surface>.bar strong{font-size:16px}
++.trial{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0;padding:14px;background:var(--caution);color:var(--warning);border-radius:var(--control)}
++@media(max-width:600px){.hash{margin-left:0}}
+ </style>
+diff --git a/web/frps/src/views/ServerOverview.vue b/web/frps/src/views/ServerOverview.vue
+index 4bf64bc..09e64de 100644
+--- a/web/frps/src/views/ServerOverview.vue
++++ b/web/frps/src/views/ServerOverview.vue
+@@ -1,6 +1,13 @@
+ <template>
+-  <div class="server-overview">
+-    <el-row :gutter="20" class="stats-row">
++  <div class="server-overview workspace">
++    <header class="page-head">
++      <div>
++        <h1>{{ tr('服务概览','Overview') }}</h1>
++        <p>{{ tr('查看 frps 的连接、流量和监听端口','Connections, traffic and listening ports on frps') }}</p>
++      </div>
++      <button class="action" @click="fetchData"><Refresh aria-hidden="true"/>{{ tr('刷新','Refresh') }}</button>
++    </header>
++    <el-row class="stats-row">
+       <el-col :xs="24" :sm="12" :lg="6">
+         <StatCard
+           :label="tr('客户端', 'Clients')"
+@@ -37,7 +44,7 @@
+       </el-col>
+     </el-row>
+ 
+-    <el-row :gutter="20" class="charts-row">
++    <el-row class="charts-row">
+       <el-col :xs="24" :md="12">
+         <el-card class="chart-card" shadow="hover">
+           <template #header>
+@@ -165,7 +172,7 @@ import { t as tr } from '../api/admin'
+ import { ref, onMounted, computed } from 'vue'
+ import { ElMessage } from 'element-plus'
+ import { formatFileSize } from '../utils/format'
+-import { Download, Upload } from '@element-plus/icons-vue'
++import { Download, Upload, Refresh } from '@element-plus/icons-vue'
+ import StatCard from '../components/StatCard.vue'
+ import { getServerInfo } from '../api/server'
+ import type { ServerInfo } from '../types/server'
+@@ -236,217 +243,35 @@ onMounted(() => {
+ </script>
+ 
+ <style scoped>
+-.server-overview {
+-  padding: 0;
+-}
+-
+-.stats-row {
+-  margin-bottom: 20px;
+-}
+-
+-.charts-row {
+-  margin-bottom: 20px;
+-}
+-
+-.chart-card {
+-  border-radius: 12px;
+-  border: 1px solid #e4e7ed;
+-  height: 100%;
+-}
+-
+-html.dark .chart-card {
+-  border-color: #3a3d5c;
+-  background: #27293d;
+-}
+-
+-.config-card {
+-  border-radius: 12px;
+-  border: 1px solid #e4e7ed;
+-  margin-bottom: 20px;
+-}
+-
+-html.dark .config-card {
+-  border-color: #3a3d5c;
+-  background: #27293d;
+-}
+-
+-.card-header {
+-  display: flex;
+-  justify-content: space-between;
+-  align-items: center;
+-}
+-
+-.card-title {
+-  font-size: 16px;
+-  font-weight: 500;
+-  color: #303133;
+-}
+-
+-html.dark .card-title {
+-  color: #e5e7eb;
+-}
+-
+-.traffic-summary {
+-  display: flex;
+-  align-items: center;
+-  justify-content: space-around;
+-  min-height: 120px;
+-  padding: 10px 0;
+-}
+-
+-.traffic-item {
+-  display: flex;
+-  align-items: center;
+-  gap: 16px;
+-}
+-
+-.traffic-icon {
+-  width: 48px;
+-  height: 48px;
+-  border-radius: 50%;
+-  display: flex;
+-  align-items: center;
+-  justify-content: center;
+-  font-size: 24px;
+-}
+-
+-.traffic-item.in .traffic-icon {
+-  background: rgba(84, 112, 198, 0.1);
+-  color: #5470c6;
+-}
+-
+-.traffic-item.out .traffic-icon {
+-  background: rgba(145, 204, 117, 0.1);
+-  color: #91cc75;
+-}
+-
+-.traffic-info {
+-  display: flex;
+-  flex-direction: column;
+-}
+-
+-.traffic-info .label {
+-  font-size: 14px;
+-  color: #909399;
+-}
+-
+-.traffic-info .value {
+-  font-size: 24px;
+-  font-weight: 500;
+-  color: #303133;
+-}
+-
+-html.dark .traffic-info .value {
+-  color: #e5e7eb;
+-}
+-
+-.traffic-divider {
+-  width: 1px;
+-  height: 60px;
+-  background: #e4e7ed;
+-}
+-
+-html.dark .traffic-divider {
+-  background: #3a3d5c;
+-}
+-
+-.proxy-types-grid {
+-  display: grid;
+-  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+-  gap: 16px;
+-  min-height: 120px;
+-  align-content: center;
+-  padding: 10px 0;
+-}
+-
+-.proxy-type-item {
+-  display: flex;
+-  flex-direction: column;
+-  align-items: center;
+-  padding: 12px;
+-  background: #f8f9fa;
+-  border-radius: 8px;
+-}
+-
+-html.dark .proxy-type-item {
+-  background: #1e1e2d;
+-}
+-
+-.proxy-type-name {
+-  font-size: 12px;
+-  color: #909399;
+-  font-weight: 500;
+-  margin-bottom: 4px;
+-}
+-
+-.proxy-type-count {
+-  font-size: 20px;
+-  font-weight: 500;
+-  color: #303133;
+-}
+-
+-html.dark .proxy-type-count {
+-  color: #e5e7eb;
+-}
+-
+-.no-data {
+-  grid-column: 1 / -1;
+-  display: flex;
+-  align-items: center;
+-  justify-content: center;
+-  height: 100%;
+-  color: #909399;
+-  font-size: 14px;
+-}
+-
+-.config-grid {
+-  display: grid;
+-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+-  gap: 16px;
+-}
+-
+-.config-item {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 4px;
+-  padding: 12px;
+-  background: #f8f9fa;
+-  border-radius: 8px;
+-  transition: background 0.2s;
+-}
+-
+-html.dark .config-item {
+-  background: #1e1e2d;
+-}
+-
+-.config-label {
+-  font-size: 12px;
+-  color: #909399;
+-  font-weight: 500;
+-}
+-
+-html.dark .config-label {
+-  color: #9ca3af;
+-}
+-
+-.config-value {
+-  font-size: 14px;
+-  color: #303133;
+-  font-weight: 500;
+-  word-break: break-all;
+-}
+-
+-html.dark .config-value {
+-  color: #e5e7eb;
+-}
+-
+-@media (max-width: 768px) {
+-  .chart-container {
+-    height: 250px;
+-  }
+-
+-  .config-grid {
+-    grid-template-columns: repeat(2, 1fr);
+-  }
++.server-overview{--gap:clamp(12px,1.25vw,18px)}
++.stats-row,.charts-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--gap);margin-bottom:var(--gap)}
++.charts-row{grid-template-columns:repeat(2,minmax(0,1fr))}
++.server-overview .el-col{max-width:none;min-width:0}
++.chart-card{height:100%}
++.server-overview :deep(.el-card__header){padding:15px var(--pad)}
++.server-overview :deep(.el-card__body){padding:var(--pad)}
++.card-header,.traffic-summary,.traffic-item,.proxy-type-item{display:flex;align-items:center;justify-content:space-between;gap:12px}
++.traffic-summary{min-height:68px;justify-content:space-evenly}
++.traffic-divider{height:42px;width:1px;background:var(--line)}
++.traffic-icon{display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:11px;width:40px;height:40px;flex-shrink:0;font-size:20px}
++.in .traffic-icon{color:var(--success);background:var(--positive)}
++.label,.config-label,.no-data{color:var(--muted);font-size:13px}
++.value,.proxy-type-count{font-size:20px;font-weight:650}
++.proxy-types-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:10px}
++.proxy-type-item{padding:10px 14px;min-height:68px;border-radius:var(--control);background:var(--soft)}
++.proxy-type-name{font:600 13px var(--mono);color:var(--sub)}
++.no-data{text-align:center;padding:20px}
++.config-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(182px,100%),1fr));gap:18px}
++.config-item{display:grid;align-content:start;justify-items:start;gap:6px;min-width:0}
++.config-value{font-size:16px;font-weight:600}
++@media(max-width:1120px){
++  .stats-row{grid-template-columns:repeat(2,minmax(0,1fr))}
++  .charts-row{grid-template-columns:1fr}
++}
++@media(max-width:580px){
++  .config-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
++  .traffic-item,.traffic-summary{gap:7px}
++  .traffic-icon{width:30px;height:30px;font-size:16px}
++  .value,.proxy-type-count{font-size:17px}
+ }
+ </style>
+diff --git a/web/frps/src/views/SourceEditor.vue b/web/frps/src/views/SourceEditor.vue
+index 5dd5617..01640b5 100644
+--- a/web/frps/src/views/SourceEditor.vue
++++ b/web/frps/src/views/SourceEditor.vue
+@@ -1,9 +1,10 @@
+ <template>
+  <div class="source" :class="{expanded}" @keydown.esc="expanded=false">
+   <div class="bar">
++   <slot/>
+    <button @click="expanded=!expanded">{{expanded?t('收起','Exit fullscreen'):t('全屏','Fullscreen')}}</button>
+    <button :disabled="readonly" @click="emit('format')">{{t('格式化','Format')}}</button>
+-   <small>{{t('转换或格式化可能丢失注释和原排版。','Converting or formatting can remove comments and layout.')}}</small>
++   <small v-if="!readonly">{{t('转换或格式化可能丢失注释和原排版。','Converting or formatting can remove comments and layout.')}}</small>
+    <button v-if="line" class="warning" @click="locate">{{t('定位到第 ','Go to line ')}}{{line}}{{t(' 行','')}}</button>
+   </div>
+   <div class="code">
+@@ -43,14 +44,17 @@ function locate(){
+ watch(()=>props.modelValue,()=>nextTick(scroll))
+ </script>
+ <style scoped>
+-.source{min-width:0;background:var(--header-bg);border-radius:8px}
++.source{min-width:0;background:var(--surface);border:1px solid var(--edge);border-radius:10px;overflow:hidden}
++.source:focus-within{border-color:var(--accent)}
++.source .bar{margin:0;padding:9px 12px;background:var(--soft);border-bottom:1px solid var(--line)}
++.source .bar small{font-size:12px;color:var(--muted);margin-left:auto}
+ .expanded{position:fixed;inset:0;z-index:2100;display:flex;flex-direction:column;padding:14px}
+-.code{position:relative;height:clamp(280px,44vh,600px);border:1px solid var(--header-border);border-radius:8px;overflow:hidden;background:var(--content-bg)}
++.code{position:relative;height:clamp(280px,44vh,600px);overflow:hidden;background:linear-gradient(to right,var(--soft) 48px,var(--line) 48px 49px,var(--surface) 49px)}
+ .expanded .code{flex:1}
+-.code pre,.code textarea{position:absolute;inset:0;font:13px/22px Consolas,monospace!important;white-space:pre!important;overflow-wrap:normal!important;tab-size:2;box-sizing:border-box;width:100%;height:100%;margin:0!important;padding:12px 12px 12px 64px!important;border:none;resize:none;overflow:auto;background:transparent!important;scrollbar-gutter:stable}
++.code pre,.code textarea{position:absolute;inset:0;font:13px/22px var(--mono)!important;white-space:pre!important;overflow-wrap:normal!important;tab-size:2;box-sizing:border-box;width:100%;height:100%;margin:0!important;padding:12px 12px 12px 64px!important;border:none!important;border-radius:0!important;box-shadow:none!important;resize:none;overflow:auto;background:transparent!important;scrollbar-gutter:stable}
+ .code textarea{color:transparent!important;caret-color:var(--text-primary)}
+ .code textarea::selection{background:#428bf350}
+ .code pre{pointer-events:none;color:var(--text-primary)}
+-i{display:inline-block;width:42px;text-align:right;margin:0 12px 0 -54px;font-style:normal;color:var(--text-secondary)}
++i{display:inline-block;width:42px;text-align:right;margin:0 12px 0 -54px;font-style:normal;color:var(--muted)}
+ b{font-weight:400}.key{color:var(--el-color-primary)}.comment{color:var(--el-color-success)}
+ </style>
+diff --git a/web/frps/src/workspace.css b/web/frps/src/workspace.css
+index 44d8c39..b68a254 100644
+--- a/web/frps/src/workspace.css
++++ b/web/frps/src/workspace.css
+@@ -1,14 +1,30 @@
+-.desk .bar,.desk .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
+-.desk button,.desk input:not([type=checkbox]),.desk select,.desk textarea{border:1px solid var(--header-border);border-radius:8px;color:inherit;background:var(--header-bg);padding:9px;min-width:0;max-width:100%;font:inherit;box-sizing:border-box}
+-.desk button{cursor:pointer}
+-.desk button.active{background:#2066ce;color:white;border-color:#2066ce}
+-.desk button:disabled{opacity:.5;cursor:default}
++.desk .bar,.desk .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0}
++.desk :is(button,input:not([type=checkbox],[type=radio]),select,textarea,.file-import),.workspace .action{
++ border:1px solid var(--edge);border-radius:var(--control);color:var(--ink);background:var(--surface);
++ padding:7px 11px;min-height:36px;min-width:0;max-width:100%;font:inherit;line-height:20px;
++ transition:background .15s,border-color .15s,box-shadow .15s
++}
++.desk :is(button,.file-import),.workspace .action{
++ display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;font-weight:550;color:var(--sub)
++}
++.desk :is(button,.file-import) svg,.workspace .action svg{width:16px;height:16px;flex-shrink:0}
++.desk .file-import{position:relative;overflow:hidden}
++.desk .file-import input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%;margin:0;padding:0}
++.desk select{cursor:pointer}
++.desk :is(button,.file-import,select):hover:not(:disabled,.active),.workspace .action:hover{border-color:var(--accent);color:var(--accent);background:var(--tint)}
++.desk :is(input,textarea,select):focus-visible,.desk .file-import:focus-within{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px var(--tint)}
++.desk button.active{background:var(--solid);color:white;border-color:var(--solid)}
++.desk button.active:hover:enabled{background:var(--solid-hover)}
++.desk :disabled{opacity:.55;cursor:not-allowed}
+ .desk .row{justify-content:space-between;border-top:1px solid var(--header-border);padding-top:8px}
+ .desk .fields,.desk .columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:14px;margin:16px 0}
+-.desk .fields input,.desk .fields select,.desk textarea{display:block;width:100%;margin-top:5px;background:var(--content-bg)}
+-.desk textarea,.desk pre,.desk code{font:13px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
++.desk .fields input,.desk .fields select,.desk textarea{display:block;width:100%;margin-top:5px}
++.desk textarea,.desk pre,.desk code{font:13px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+ .desk .scroll{overflow:auto;max-height:280px;font-size:13px}
+-.desk .warning,.desk [role=alert]{color:#e15f47}
++.workspace .desk :is(.warning,[role=alert]){color:var(--danger)}
++.workspace .desk p[role=alert]:not(:empty){border-radius:var(--control);padding:10px 12px;background:var(--negative)}
++.desk .bar:last-child{margin-bottom:0}
++.desk .fields label{color:var(--sub);font-size:13px}
+ .desk time{color:var(--text-secondary)}
+ .desk h3{font-size:15px;margin:22px 0 8px}
+ .desk pre{background:var(--content-bg);border-radius:8px;padding:12px}
+@@ -18,26 +34,21 @@
+ .workspace .page-head h1{margin:0;font-size:23px;letter-spacing:-.02em}
+ .workspace .page-head p{margin:4px 0 0;font-size:13px;color:var(--text-secondary)}
+ .workspace .surface{border:1px solid var(--header-border);border-radius:12px;background:var(--header-bg);padding:clamp(14px,1.6vw,24px);min-width:0}
+-.workspace .tabs{display:flex;gap:4px 18px;flex-wrap:wrap;border-bottom:1px solid var(--header-border);margin:0 0 16px}
+-.workspace .tabs a,.workspace .tabs button{border:0;border-bottom:3px solid transparent;cursor:pointer;background:none;color:var(--text-secondary);font:inherit;text-decoration:none;padding:9px 2px;white-space:nowrap;margin-bottom:-1px}
++.workspace .tabs{display:flex;gap:4px 22px;flex-wrap:wrap;border-bottom:1px solid var(--header-border);margin:0 0 16px}
++.workspace .tabs a,.workspace .tabs button{border:0;border-bottom:2px solid transparent;cursor:pointer;background:none;color:var(--text-secondary);font:inherit;text-decoration:none;padding:9px 2px;white-space:nowrap;margin-bottom:-1px}
+ .workspace .tabs .active,.workspace .tabs a:hover,.workspace .tabs button:hover{color:var(--el-color-primary);border-color:currentColor;font-weight:600}
+ .workspace .desk>p:empty,.desk [role=status]:empty{display:none}
+-.workspace .desk p{color:var(--text-secondary);font-size:13px}
+-.workspace .desk button:hover:not(:disabled):not(.active){border-color:var(--el-color-primary);color:var(--el-color-primary)}
+-.workspace .desk button:disabled{cursor:default}
++.workspace .desk p{color:var(--muted);font-size:13px}
+ .workspace .desk .bar>*,.workspace .desk .row>*,.workspace .desk .fields>*,.workspace .desk .columns>*{max-width:100%;min-width:0}
+ .workspace .desk .row>span{overflow-wrap:anywhere}
+ .workspace .desk summary{cursor:pointer;color:var(--el-color-primary)}
+-.workspace .desk .bar{gap:8px}
+-.workspace .desk input[type=file]{font-size:12px;max-width:100%}
+-.workspace .desk .bar button,.workspace .desk .bar select{padding:7px 12px}
+ @media(max-width:767px){
+  .workspace .page-head{margin-bottom:12px;gap:8px}
+  .workspace .page-head h1{font-size:20px}
+  .workspace .tabs{gap:4px 12px;font-size:13px}
+  .workspace .tabs a,.workspace .tabs button{padding:8px 0}
+  .workspace .desk .bar{gap:6px}
+- .workspace .desk .bar button,.workspace .desk .bar select{font-size:13px;padding:8px}
++ .workspace .desk .bar :is(button,select,.file-import){font-size:13px;padding:7px 9px}
+  .workspace .desk .row{gap:6px}
+ }
+ 
