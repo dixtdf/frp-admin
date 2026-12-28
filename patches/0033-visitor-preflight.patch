@@ -1,0 +1,223 @@
+diff --git a/server/admin_dependencies.go b/server/admin_dependencies.go
+new file mode 100644
+index 0000000..df12522
+--- /dev/null
++++ b/server/admin_dependencies.go
+@@ -0,0 +1,92 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/json"
++	"slices"
++)
++
++type dependency struct {
++	ID, Name, Type, User, Target, Owner string
++	Ready                               bool
++}
++
++type serviceRef struct{ User, Name, Type string }
++
++// Resolve against the final batch. A missing target may be hosted by an
++// unmanaged client. Report it for review without blocking such a deployment.
++func (h *adminHub) dependencies(edits []editRequest) []dependency {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	changed := map[string]editRequest{}
++	for _, q := range edits {
++		if q.Config != nil {
++			changed[q.ID] = q
++		}
++	}
++	services := map[serviceRef]string{}
++	var visitors []dependency
++	affected := map[serviceRef]bool{}
++	for id, d := range h.items {
++		user := d.disk.Info.User
++		cfg := d.disk.Config
++		if q, ok := changed[id]; ok {
++			for _, raw := range cfg.Proxies {
++				var p struct{ Name, Type string }
++				if json.Unmarshal(raw, &p) == nil {
++					affected[serviceRef{user, p.Name, p.Type}] = true
++				}
++			}
++			cfg = *q.Config
++		}
++		if cfg.Common != nil && cfg.Common.ClientID != "" {
++			user = cfg.Common.User
++		}
++		for _, raw := range cfg.Proxies {
++			var p struct {
++				Name, Type string
++				Enabled    *bool
++			}
++			if json.Unmarshal(raw, &p) != nil || p.Enabled != nil && !*p.Enabled {
++				continue
++			}
++			k := serviceRef{user, p.Name, p.Type}
++			services[k] = id
++			if _, ok := changed[id]; ok {
++				affected[k] = true
++			}
++		}
++		for _, raw := range cfg.Visitors {
++			var v struct {
++				Name, Type, ServerUser, ServerName string
++				Enabled                            *bool
++			}
++			if json.Unmarshal(raw, &v) != nil || v.Enabled != nil && !*v.Enabled {
++				continue
++			}
++			if v.ServerUser == "" {
++				v.ServerUser = user
++			}
++			visitors = append(visitors, dependency{ID: id, Name: v.Name, Type: v.Type, User: v.ServerUser, Target: v.ServerName})
++		}
++	}
++	result := []dependency{}
++	for _, v := range visitors {
++		k := serviceRef{v.User, v.Target, v.Type}
++		if _, ok := changed[v.ID]; !ok && !affected[k] {
++			continue
++		}
++		v.Owner, v.Ready = services[k]
++		result = append(result, v)
++	}
++	slices.SortFunc(result, func(a, b dependency) int {
++		if a.ID+a.Name < b.ID+b.Name {
++			return -1
++		}
++		if a.ID+a.Name > b.ID+b.Name {
++			return 1
++		}
++		return 0
++	})
++	return result
++}
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index bd02873..333e629 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -106,8 +106,9 @@ func (d *device) stateEvents(states []admin.Status) {
+ 		}
+ 		delete(old, k)
+ 	}
+-	if len(old) > 0 {
+-		d.event("mapping removed", len(old))
++	for key := range old {
++		d.event("mapping removed", 1)
++		d.events[len(d.events)-1].Mapping = key[1]
+ 	}
+ }
+ 
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 30999a6..9dc7d98 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -187,9 +187,17 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 	if !immediate {
+ 		i.Revision++
+ 	}
+-	v.begin(action)
+-	if immediate {
+-		v.advance("success", "")
++	if immediate && len(v.Tasks) > 0 && !v.Tasks[0].finished() {
++		// A temporary disconnect or access change must not consume the
++		// pending revision. Keep its delivery state at the head of the queue.
++		now := time.Now().Unix()
++		event := task{Revision: i.Revision, Action: action, At: now, Updated: now, State: "success", Steps: []string{"success"}}
++		v.Tasks = append([]task{v.Tasks[0], event}, v.Tasks[1:min(99, len(v.Tasks))]...)
++	} else {
++		v.begin(action)
++		if immediate {
++			v.advance("success", "")
++		}
+ 	}
+ 	if h.store(v) != nil {
+ 		fail(w, 500, "cannot persist task")
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index 6c4b76c..bb2fd3f 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -395,6 +395,11 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		reply(w, 200, s)
++	case "dependencies":
++		var edits []editRequest
++		if parseBody(w, r, &edits, 16<<20) {
++			reply(w, 200, h.dependencies(edits))
++		}
+ 	case "preview", "apply":
+ 		var edits []editRequest
+ 		if parseBody(w, r, &edits, 16<<20) {
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 4ddc63d..8293577 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -83,6 +83,14 @@
+    <button v-if="pending.length" class="active" :disabled="busy" @click="run(apply)">{{t('确认应用','Apply changes')}} · {{pending.length}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
++  <div v-if="links.length">
++   <strong>{{t('Visitor 依赖检查','Visitor dependencies')}}</strong>
++   <div class="row" v-for="l in links" :key="l.ID+'/'+l.Name">
++    <span>{{display(l.ID)}} / {{l.Name}} → {{l.Type}} · {{l.User}} / {{l.Target}}</span>
++    <span :class="{warning:!l.Ready}">{{l.Ready?t('目标已配置','Target configured')+' · '+display(l.Owner):t('未找到受管目标，请核对外部代理、用户和协议','No managed target. Check external proxy, user and protocol.')}}</span>
++   </div>
++   <small>{{t('仅检查期望配置，密钥和连通性需要在应用后验证。','Checks desired settings only. Verify credentials and connectivity after applying.')}}</small>
++  </div>
+   <section v-for="change in changes" :key="change.id">
+    <strong>{{change.name}} · v{{change.rev}} → v{{change.rev+1}}</strong>
+    <p>{{change.restart?t('需要重新连接，失败将按试运行策略回滚','Reconnect required. The trial rolls back on failure.'):t('映射与上报设置可热加载','Live mapping and reporting update')}}</p>
+@@ -108,7 +116,9 @@ const modes=computed<Record<string,string>>(()=>({
+  ...(identity.value.role==='admin'?{backup:t('备份与恢复','Backups')}:{})} as Record<string,string>))
+ function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.Revision,Label:d.Label,Group:d.Group,Tags:d.Tags||[],Config:config}}
+ const base=ref<Data>(baseOf(props.device,props.config))
+-function invalidate(){pending.value=[];changes.value=[]}
++const links=ref<Data[]>([])
++function display(id:string){const d=props.devices.find(d=>d.ID===id);return d?.Label||d?.ClientID||id}
++function invalidate(){pending.value=[];changes.value=[];links.value=[]}
+ const newName=ref('')
+ watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName],invalidate,{deep:true})
+ async function rename(){
+@@ -167,7 +177,7 @@ async function backup(){
+ async function current(id:string){const [d]=await request<Data[]>('devices?id='+id+'&config=1');return d}
+ function diff(a:any,b:any,path=''):string[]{
+  if(a===b)return []
+- if(/password|secret|token|key|headers|metadata/i.test(path))return JSON.stringify(a)===JSON.stringify(b)?[]:[path+' •••']
++ if(/password|secret|token|key|headers|metadata|annotations|proxyURL|additionalEndpointParams|authorization|cookie/i.test(path))return JSON.stringify(a)===JSON.stringify(b)?[]:[path+' •••']
+  if((a==null||typeof a==='object')&&(b==null||typeof b==='object')&&(a||b)){
+  a=a||{};b=b||{}
+  return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>diff(a[k],b[k],path+'/'+k))
+@@ -186,6 +196,7 @@ async function preview(items:Data[]){
+  const delta=diff(before,after)
+  rows.push({id:d.ID,name:d.Label||d.ClientID,rev:edit.Revision,diff:delta.join('\n'),restart:delta.some(s=>s.startsWith('/Config/common')&&!s.includes('adminConflictPolicy'))})
+  }
++ links.value=await request<Data[]>('tools?op=dependencies','POST',edits)
+  changes.value=rows;pending.value=JSON.parse(JSON.stringify(edits))
+ }
+ async function build(){
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 078a9f9..35d6f2f 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -395,7 +395,7 @@ async function save(){
+       const [dst]=await request<Device[]>('devices?id='+target.value+'&config=1')
+       if(!dst?.Config)throw Error(t('目标设备不可用','Destination unavailable'))
+       const [item]=c[kind.value].splice(index.value,1)
+-      if(JSON.stringify(item).includes('__FRP_LOCAL_SECRET__'))throw Error(t('请在目标设备重新输入本地凭据后再移除源条目。','Re-enter local credentials on the destination before removing the source.'))
++      if(/__FRP_(LOCAL|KEEP)_SECRET__/.test(JSON.stringify(item)))throw Error(t('请在目标设备重新输入凭据后再移除源条目。','Re-enter credentials on the destination before removing the source.'))
+       dst.Config[kind.value]=[...(dst.Config[kind.value]||[]),item]
+       const change=(d:Device,c:Config)=>({ID:d.ID,Revision:d.Revision,Digest:d.Digest,Label:d.Label,Group:d.Group,Tags:d.Tags,Config:c})
+       await request('tools?op=apply','POST',[change(src,c),change(dst,dst.Config)])
+@@ -406,6 +406,7 @@ async function save(){
+       const extra=JSON.parse(advanced.value)
+       if(!extra||typeof extra!=='object'||Array.isArray(extra))throw Error(t('高级字段需要 JSON 对象','Advanced fields require a JSON object'))
+       const entry={...extra,...form.value}
++      if((index.value<0||entry.name!==c[kind.value][index.value].name)&&/__FRP_(LOCAL|KEEP)_SECRET__/.test(JSON.stringify(entry)))throw Error(t('新增或改名时需重新输入凭据，请检查共享密钥及高级字段。','Re-enter credentials when adding or renaming an entry. Check shared key and advanced fields.'))
+       if(domains.value)entry.customDomains=domains.value.split(',').map(d=>d.trim()).filter(Boolean)
+       if(index.value<0)c[kind.value].push(entry)
+       else c[kind.value][index.value]=entry

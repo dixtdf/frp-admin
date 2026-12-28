@@ -207,6 +207,7 @@ def browser_check():
         panel.get_by_label("共享密钥").fill("pair-only")
         panel.get_by_label("监听端口").fill("18199")
         button("校验并预览")
+        panel.get_by_text("目标已配置",exact=False).wait_for()
         page.get_by_role("button", name="确认应用", exact=False).click()
         wait(lambda: echo(18199))
         button("监控与诊断")
@@ -301,6 +302,11 @@ def operations(a, b):
     assert "discard-me" not in json.dumps(saved) and saved==call(library)
     assert call(library,dict(Name="demo",Remove=True))=={}
     edits = [dict(row, Label="batch") for row in snapshot]
+    deps=call("/admin/tools?op=dependencies",edits)
+    assert any(v["Target"]=="pair-demo" and v["Owner"]==aid and v["ID"]==bid and v["Ready"] for v in deps)
+    refs=call("/admin/tools?op=dependencies",[dict(ID=aid,Config={})])
+    assert any(v["Target"]=="pair-demo" and not v["Ready"] for v in refs)
+    assert "pair-only" not in json.dumps(deps)
     assert len(call("/admin/tools?op=preview", edits)) == 2
     assert call(a)[0]["Label"] == "UI node"
     stale = [edits[0],dict(edits[1],Revision=9999)]
@@ -741,6 +747,15 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     assert tasks()[1]["State"]=="cancelled" and details()["Config"]["common"]["transport"]["poolCount"]==3
     action("unban")
     wait(lambda: details()["Online"] and details()["Applied"]==details()["Revision"])
+    wait(lambda: tasks()[0]["Action"]=="restore" and tasks()[0]["State"]=="success")
+    assert tasks()[1]["Action"]=="unban"
+    action("unbind")
+    wait(lambda: details()["Unbound"] and not details()["Online"])
+    action("bind")
+    wait(lambda: details()["Online"] and not details()["Unbound"])
+    previous=details()["Connected"]
+    action("disconnect")
+    wait(lambda: details()["Online"] and details()["Connected"]>=previous and tasks()[0]["Action"]=="disconnect")
     print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)
