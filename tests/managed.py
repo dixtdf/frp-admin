@@ -120,12 +120,18 @@ def browser_check():
         form.get_by_role("button", name="确认保存").click()
         wait(lambda: echo(18089))
         page.get_by_text("from-browser", exact=True).first.wait_for()
+        def capture(name):
+            page.locator("#content").evaluate("e => e.scrollTo({top:0, behavior:'instant'})")
+            page.wait_for_timeout(200)
+            page.screenshot(path=str(BIN.parent.parent / f"dashboard-{name}.png"))
+
+        page.get_by_text("配置已同步", exact=True).first.wait_for(timeout=20000)
         for width in [1366, 390]:
             page.set_viewport_size({"width":width, "height":900})
             page.wait_for_timeout(400)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert page.locator(".theme-switch").evaluate("e => e.getBoundingClientRect().right <= innerWidth")
-            page.screenshot(path=str(BIN.parent.parent / f"dashboard-{width}.png"), full_page=True)
+            capture(width)
         page.set_viewport_size({"width":1366, "height":900})
 
         def save():
@@ -216,8 +222,7 @@ def browser_check():
         panel.locator("select").select_option(label="proxies/pair-demo")
         button("检查状态")
         panel.locator("p").filter(has_text="RTT").wait_for()
-        page.evaluate("document.querySelector('#content').scrollTo(0,0)")
-        page.screenshot(path=str(BIN.parent.parent / "dashboard-monitor.png"), full_page=True)
+        capture("monitor")
         for tab in ["配置中心", "资源与服务端", "账号与安全"]:
             button(tab)
             page.set_viewport_size({"width":390, "height":900})
