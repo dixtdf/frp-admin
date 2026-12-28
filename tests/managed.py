@@ -1070,6 +1070,52 @@ def extended(entry,peer):
     assert len(list(Path("shared.toml.admin-history").glob("*.sha256")))==30
     assert Path("fallback.json.3").is_file() and not Path("fallback.json.4").exists()
     print("OK: full visual editor, draft, seven presets, template library, two-device batch rename, audit, mobile tabs, task retry, 30/30/3 retention")
+    transfer_acceptance(entry["ID"],peer["ID"])
+
+
+def transfer_acceptance(src,dst):
+    def row(id):
+        return call("/admin/devices?id="+id+"&config=1")[0]
+    def payload(d):
+        return {k:d[k] for k in ("ID","Label","Group","Tags","Revision","Digest","Config")}
+    def batch(*edits):
+        preview=call("/admin/tools?op=preview",list(edits))
+        call("/admin/tools?op=apply",preview)
+        for edit in edits:
+            wait(lambda:row(edit["ID"])["Applied"]==edit["Revision"]+1)
+    def auto(id,name):
+        p=wait(lambda:next((s for s in row(id)["States"] or [] if s["Name"]==name and s["Phase"]=="running"),None))
+        port=int(p["Remote"].rsplit(":",1)[1])
+        assert port>0
+        wait(lambda:echo(port))
+        return port
+    src_edit=payload(row(src))
+    mapping=dict(name="auto-port",type="tcp",localIP="127.0.0.1",localPort=18080,remotePort=0,
+                 healthCheck=dict(type="http",path="/probe",timeoutSeconds=2,intervalSeconds=10,maxFailed=2),
+                 transport=dict(useEncryption=True,useCompression=True,bandwidthLimit="1MB"))
+    src_edit["Config"]["proxies"].append(mapping)
+    batch(src_edit)
+    auto(src,"auto-port")
+    diag=call("/admin/check?id="+src,dict(Name="auto-port"))
+    assert diag["TCP"]=="ok" and diag["HTTP"]=="200" and diag["DNS"]=="ok"
+    src_edit,dst_edit=payload(row(src)),payload(row(dst))
+    moved=src_edit["Config"]["proxies"].pop()
+    moved["name"]="transferred"
+    dst_edit["Config"]["proxies"]=(dst_edit["Config"]["proxies"] or [])+[moved]
+    batch(src_edit,dst_edit)
+    auto(dst,"transferred")
+    assert not any(p["Name"]=="auto-port" for p in row(src)["States"] or [])
+    assert row(dst)["Config"]["proxies"][-1]["transport"]==mapping["transport"]
+    edit=payload(row(dst))
+    edit["Config"]["proxies"][-1]=dict(name="transferred",type="http",customDomains=["move.example.org"],localPort=18080)
+    # This fixture has no HTTP vhost listener. A protocol change that cannot
+    # register must preserve the previous TCP mapping.
+    call("/admin/tools?op=apply",[edit])
+    wait(lambda:"rolled back" in row(dst)["Error"])
+    auto(dst,"transferred")
+    evidence=call("/admin/observe?op=watch&id="+src+"&from="+str(int(time.time())-3600)+"&to="+str(int(time.time())))
+    assert evidence["History"] and any(e["Mapping"]=="auto-port" and e["Kind"]=="mapping removed" for e in evidence["Events"])
+    print("OK: auto allocation, HTTP health probe, managed transfer, failed protocol change, custom history, mapping-specific removal log")
 
 
 with tempfile.TemporaryDirectory() as root:
