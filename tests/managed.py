@@ -884,6 +884,102 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     wait(lambda:call(f_url)[0]["Applied"]==rev+1)
     assert "earlier-secret" in Path("fallback.json").read_text()
     print("OK: fallback enrollment, read-only preflight and historical credential recovery")
+    if os.getenv("EXTENDED_ACCEPTANCE"):
+        extended(entry,device)
+
+
+def extended(entry,peer):
+    """Run on throwaway CI clients. No access to external infrastructure."""
+    url="/admin/devices?id="+entry["ID"]
+    def device():
+        return call(url+"&config=1")[0]
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel="chrome",headless=True)
+        page=browser.new_page(viewport={"width":1366,"height":920})
+        page.set_default_timeout(12000)
+        issues=[]
+        page.on("pageerror",lambda e:issues.append(str(e)))
+        page.goto(ROOT+"/static/#/manage?id="+entry["ID"]+"&tab=editor")
+        page.get_by_label("用户名").fill("demo")
+        page.locator("input[type=password]").fill("integration-only")
+        def click(name):
+            page.get_by_role("button",name=name,exact=True).click()
+        click("登录")
+        click("可视化配置")
+        page.get_by_label("本地变更冲突策略").select_option("manual")
+        click("返回文本")
+        assert json.loads(page.get_by_label("Configuration",exact=True).input_value())["common"]["adminConflictPolicy"]=="manual"
+        click("仅保存草稿")
+        page.get_by_text("已暂存，未下发").wait_for()
+        click("载入期望配置")
+        with page.expect_response(lambda r:"op=draft" in r.url) as draft:
+            click("载入草稿")
+        assert draft.value.ok
+        page.wait_for_function("() => document.querySelector('.desk textarea').value.includes('manual')")
+        click("校验并预览")
+        with page.expect_response(lambda r:"op=apply" in r.url) as apply:
+            page.get_by_role("button",name="确认应用",exact=False).click()
+        assert apply.value.ok
+        wait(lambda:device()["Config"]["common"]["adminConflictPolicy"]=="manual" and device()["Applied"]==device()["Revision"])
+        click("配置中心")
+        click("模板与批量")
+        for system in ("OpenWrt","Linux","Windows","Docker","HTTP","低资源","TCP"):
+            click(system)
+            data=json.loads(page.get_by_label("Configuration",exact=True).input_value())
+            assert data["interval"]==(60 if system in ("OpenWrt","低资源") else 15)
+        page.get_by_placeholder("模板名称",exact=True).fill("qa")
+        click("保存脱敏模板")
+        page.get_by_role("button",name="qa",exact=True).wait_for()
+        click("删除指定模板")
+        page.get_by_role("button",name="qa",exact=True).wait_for(state="detached")
+        for text in ("fallback","new-id"):
+            page.locator(".desk label").filter(has_text=text).locator('input[type="checkbox"]').check()
+        page.get_by_placeholder("批量名称",exact=False).fill("qa-{clientID}")
+        click("仅预览批量改名")
+        page.get_by_text('qa-fallback',exact=False).first.wait_for()
+        page.get_by_role("button",name="确认应用",exact=False).click()
+        page.get_by_text("批量处理结果").wait_for()
+        wait(lambda:device()["Label"]=="qa-fallback" and device()["Applied"]==device()["Revision"])
+        wait(lambda:call("/admin/devices?id="+peer["ID"])[0]["Label"]=="qa-new-id")
+        page.locator(".manage .panel").filter(has_text="批量处理结果").get_by_role("button",name="关闭").click()
+        click("监控与诊断")
+        click("30 天")
+        click("暂停订阅")
+        click("继续订阅")
+        click("账号与安全")
+        click("订阅审计")
+        click("暂停订阅")
+        click("EN")
+        page.set_viewport_size({"width":390,"height":920})
+        for tab in ("Tasks","Configuration","Monitoring","Access","Server management"):
+            click(tab)
+            page.wait_for_timeout(350)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),tab
+        assert not issues,issues
+        browser.close()
+    before=device()
+    endpoint="/admin/fleet?id="+entry["ID"]
+    failed=json.loads(json.dumps(before["Config"]))
+    failed["common"]["options"]["adminFallbacks"]=["unapproved.invalid:7000"]
+    rev=call(url,dict(Revision=before["Revision"],Config=failed),"PUT")["Revision"]
+    wait(lambda:device()["Attempt"]==rev and "not approved" in device()["Error"])
+    retry=call(endpoint+"&op=retry",dict(Revision=rev))["Revision"]
+    wait(lambda:device()["Attempt"]==retry and "not approved" in device()["Error"])
+    assert call(endpoint)[entry["ID"]][0]["State"]=="failed"
+    rev=call(url,dict(Revision=retry,Config=device()["Local"]),"PUT")["Revision"]
+    wait(lambda:device()["Applied"]==rev)
+    for i in range(32):
+        rev=call(url,dict(Revision=rev,Label="history-"+str(i),Config=device()["Config"]),"PUT")["Revision"]
+        wait(lambda:device()["Applied"]==rev)
+    assert len(call("/admin/tools?op=history&id="+entry["ID"]))==30
+    for i in range(32):
+        doc=call("/admin/server")
+        edit=dict(Action="apply",Digest=doc["digest"],Format="json",Text=json.dumps({**doc["fields"],"userConnTimeout":i+1}))
+        assert not call("/admin/server",edit)["restart"]
+    assert len(call("/admin/server")["history"])==30
+    assert len(list(Path("shared.toml.admin-history").glob("*.sha256")))==30
+    assert Path("fallback.json.3").is_file() and not Path("fallback.json.4").exists()
+    print("OK: full visual editor, draft, seven presets, template library, two-device batch rename, audit, mobile tabs, task retry, 30/30/3 retention")
 
 
 with tempfile.TemporaryDirectory() as root:
