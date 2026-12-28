@@ -1,0 +1,463 @@
+diff --git a/web/frps/src/components/ClientCard.vue b/web/frps/src/components/ClientCard.vue
+index ed0ed3d..00de446 100644
+--- a/web/frps/src/components/ClientCard.vue
++++ b/web/frps/src/components/ClientCard.vue
+@@ -1,10 +1,7 @@
+ <template>
+-  <div class="client-card" @click="viewDetail">
++  <div class="client-card" tabindex="0" @keydown.enter.self="viewDetail" @click="viewDetail">
+     <div class="card-icon-wrapper">
+-      <div
+-        class="status-dot-large"
+-        :class="client.online ? 'online' : 'offline'"
+-      ></div>
++      <Monitor aria-hidden="true" />
+     </div>
+ 
+     <div class="card-content">
+@@ -54,7 +51,7 @@
+ import { t as tr } from '../api/admin'
+ import {managed,manageLink,registration} from '../api/fleet'
+ import { useRouter } from 'vue-router'
+-import { DataLine, ArrowRight } from '@element-plus/icons-vue'
++import { Monitor, DataLine, ArrowRight } from '@element-plus/icons-vue'
+ import type { Client } from '../utils/client'
+ 
+ interface Props {
+@@ -105,25 +102,7 @@ const viewDetail = () => {
+   transition: all 0.2s;
+ }
+ 
+-.client-card:hover .card-icon-wrapper {
+-  background: var(--el-color-success-light-9);
+-}
+-
+-.status-dot-large {
+-  width: 6px;
+-  height: 6px;
+-  border-radius: 50%;
+-  transition: all 0.3s;
+-}
+-
+-.status-dot-large.online {
+-  background-color: var(--el-color-success);
+-  box-shadow: 0 0 0 2px var(--el-color-success-light-8);
+-}
+-
+-.status-dot-large.offline {
+-  background-color: var(--el-text-color-placeholder);
+-}
++.card-icon-wrapper svg{width:19px;height:19px}
+ 
+ .card-content {
+   flex: 1;
+@@ -230,19 +209,6 @@ const viewDetail = () => {
+   transform: translateX(4px);
+ }
+ 
+-/* Dark mode adjustments */
+-html.dark .card-icon-wrapper {
+-  background: var(--el-fill-color-light);
+-}
+-
+-html.dark .client-card:hover .card-icon-wrapper {
+-  background: var(--el-color-success-light-9);
+-}
+-
+-html.dark .status-dot-large.online {
+-  box-shadow: 0 0 0 2px rgba(var(--el-color-success-rgb), 0.2);
+-}
+-
+ @media (max-width: 640px) {
+   .client-card {
+     flex-direction: column;
+@@ -251,8 +217,7 @@ html.dark .status-dot-large.online {
+   }
+ 
+   .card-icon-wrapper {
+-    width: 48px;
+-    height: 48px;
++    display:none;
+   }
+ 
+   .card-content {
+diff --git a/web/frps/src/components/Traffic.vue b/web/frps/src/components/Traffic.vue
+index 869aff4..4fe62ca 100644
+--- a/web/frps/src/components/Traffic.vue
++++ b/web/frps/src/components/Traffic.vue
+@@ -140,7 +140,7 @@ onMounted(() => {
+   justify-content: space-between;
+   text-align: right;
+   font-size: 12px;
+-  color: #909399;
++  color: var(--muted);
+   padding-bottom: 24px; /* Align with bars area excluding date labels */
+   height: calc(100% - 24px); /* Subtract date label height approx */
+ }
+@@ -160,14 +160,10 @@ onMounted(() => {
+   left: 0;
+   right: 0;
+   height: 1px;
+-  background-color: #e4e7ed;
++  background-color: var(--line);
+   z-index: 0;
+ }
+ 
+-html.dark .grid-line {
+-  background-color: #3a3d5c;
+-}
+-
+ .grid-line.top {
+   top: 0;
+ }
+@@ -206,11 +202,11 @@ html.dark .grid-line {
+ }
+ 
+ .bar-in {
+-  background-color: #5470c6;
++  background-color: var(--accent);
+ }
+ 
+ .bar-out {
+-  background-color: #91cc75;
++  background-color: var(--success);
+ }
+ 
+ .bar:hover {
+@@ -221,7 +217,7 @@ html.dark .grid-line {
+   position: absolute;
+   bottom: -24px;
+   font-size: 12px;
+-  color: #909399;
++  color: var(--muted);
+   width: 100%;
+   text-align: center;
+ }
+@@ -238,11 +234,7 @@ html.dark .grid-line {
+   align-items: center;
+   gap: 8px;
+   font-size: 14px;
+-  color: #606266;
+-}
+-
+-html.dark .legend-item {
+-  color: #e5e7eb;
++  color: var(--sub);
+ }
+ 
+ .dot {
+@@ -252,9 +244,9 @@ html.dark .legend-item {
+ }
+ 
+ .dot.in {
+-  background-color: #5470c6;
++  background-color: var(--accent);
+ }
+ .dot.out {
+-  background-color: #91cc75;
++  background-color: var(--success);
+ }
+ </style>
+diff --git a/web/frps/src/theme.css b/web/frps/src/theme.css
+index b3d90a5..f0b90de 100644
+--- a/web/frps/src/theme.css
++++ b/web/frps/src/theme.css
+@@ -82,8 +82,14 @@ button,a,input,select,summary,textarea{-webkit-tap-highlight-color:transparent}
+ #content :is(.type-tab,.status-tab){background:var(--surface);color:var(--sub);min-height:34px;border-radius:var(--control);border:1px solid var(--line);padding:6px 13px;font-size:13px}
+ #content :is(.type-tab,.status-tab):is(:hover,.active){background:var(--tint);border-color:transparent;color:var(--accent)}
+ #content .type-tabs{flex-wrap:wrap;overflow:visible}
+-#content :is(.status-dot,.status-dot-large).online{background:var(--success);box-shadow:none}
+-#content :is(.status-dot,.status-dot-large).offline{background:var(--muted);box-shadow:none}
++#content :is(.status-dot).online{background:var(--success);box-shadow:none}
++#content :is(.status-dot).offline{background:var(--muted);box-shadow:none}
++#content .actions-section .action-button{font-weight:550;line-height:20px;border-radius:var(--control);padding:7px 12px;min-height:36px;font-size:14px}
++#content .action-button.outline{color:var(--sub);background:var(--surface);border-color:var(--edge)}
++#content .action-button.outline:hover{color:var(--accent);border-color:var(--accent);background:var(--tint)}
++#content .action-button.outline.is-danger{color:var(--danger)}
++#content .action-button.outline.is-danger:hover{background:var(--negative);border-color:var(--danger)}
++#content .filter-section{gap:14px;margin-top:0}
+ #content .manage-link{color:var(--accent);font-size:13px;padding:4px}
+ #content .el-button:not(.is-link),.el-dialog .el-button:not(.is-link){border-radius:var(--control);height:36px;font-weight:550;padding:0 13px}
+ #content .el-button--primary:not(.is-link,.is-plain),.el-dialog .el-button--primary{--el-button-bg-color:var(--solid);--el-button-border-color:var(--solid);--el-button-hover-bg-color:var(--solid-hover);--el-button-hover-border-color:var(--solid-hover)}
+diff --git a/web/frps/src/views/ClientDetail.vue b/web/frps/src/views/ClientDetail.vue
+index 3a0ce45..ba68f33 100644
+--- a/web/frps/src/views/ClientDetail.vue
++++ b/web/frps/src/views/ClientDetail.vue
+@@ -443,8 +443,6 @@ onMounted(async () => {
+   width: 48px;
+   height: 48px;
+   border-radius: 12px;
+-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+-  color: white;
+   display: flex;
+   align-items: center;
+   justify-content: center;
+@@ -479,28 +477,6 @@ onMounted(async () => {
+   color: var(--text-secondary);
+ }
+ 
+-.status-badge {
+-  padding: 6px 12px;
+-  border-radius: 6px;
+-  font-size: 13px;
+-  font-weight: 500;
+-}
+-
+-.status-badge.online {
+-  background: rgba(34, 197, 94, 0.1);
+-  color: #16a34a;
+-}
+-
+-.status-badge.offline {
+-  background: var(--hover-bg);
+-  color: var(--text-secondary);
+-}
+-
+-html.dark .status-badge.online {
+-  background: rgba(34, 197, 94, 0.15);
+-  color: #4ade80;
+-}
+-
+ /* Info Section */
+ .info-section {
+   display: flex;
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index ae1f10b..2173794 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -482,7 +482,7 @@ small,p{display:block;color:var(--text-secondary);font-size:13px}
+ .panel{padding:18px;background:var(--header-bg);border-radius:14px;border:1px solid var(--header-border);margin-bottom:16px}
+ .empty{padding:50px 24px;text-align:center}
+ .empty p{margin:12px auto}
+-i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab3;margin-right:8px}i.online{background:#14ad79}
++i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:8px}i.online{background:var(--success)}
+ .metrics,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
+ .metrics{grid-template-columns:repeat(auto-fit,minmax(158px,1fr))}
+ @media(max-width:520px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.metrics div{font-size:12px}.metrics small{font-size:11px}}
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+index 19667dd..204d32f 100644
+--- a/web/frps/src/views/MonitorDesk.vue
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -2,19 +2,21 @@
+  <div class="desk">
+   <p v-if="error" role="alert">{{error}}</p>
+   <template v-if="section==='logs'">
+-  <div class="bar"><strong>{{t('实时状态日志','Live events')}}</strong>
++  <div class="bar log-tools">
+    <button @click="download(JSON.stringify(events,null,2),'frp-events.json')">{{t('导出记录','Export records')}}</button>
+    <button @click="paused=!paused">{{paused?t('继续订阅','Resume'):t('暂停订阅','Pause')}}</button>
+    <label><input type="checkbox" v-model="follow">{{t('自动滚动','Auto-scroll')}}</label>
+    <input v-model="term" :placeholder="t('搜索事件或映射','Search events or mappings')">
+    <button v-for="l in ['all','error','warn','info','debug']" :key="l" :class="{active:level===l}" @click="level=l">{{label(l)}}</button>
+   </div>
+-  <div class="columns">
++  <div class="columns log-columns">
+    <div>
++    <strong>{{t('实时状态日志','Live events')}}</strong>
++    <p v-if="!events.length">{{t('暂无匹配的日志','No matching events')}}</p>
+     <div class="scroll" ref="log"><div class="row" v-for="(e,i) in events" :key="i"><time>{{stamp(e.At)}}</time><span :class="{warning:e.Level==='error'}">{{e.Source}} · {{label(e.Level)}} · {{label(e.Kind)}} {{e.Mapping||e.Value||''}}</span></div></div>
+    </div>
+    <div><strong>{{t('告警和恢复','Alerts and recovery')}}</strong>
+-    <p v-if="!data.Alerts?.length">—</p>
++    <p v-if="!data.Alerts?.length">{{t('暂无告警','No alerts')}}</p>
+     <div class="row" v-for="a in data.Alerts" :key="a.Kind">
+      <b :class="{warning:!a.Resolved}">{{label(a.Kind)}} × {{a.Count}}</b>
+      <span>{{stamp(a.First)}} → {{a.Resolved?stamp(a.Resolved):t('持续中','Active')}}</span>
+@@ -104,3 +106,14 @@ async function watchEvents(){
+ watchEvents()
+ onUnmounted(()=>controller.abort())
+ </script>
++<style scoped>
++.desk .log-tools{margin-top:0}
++.log-tools input:not([type=checkbox]){flex:1 1 160px}
++.desk .log-columns{margin-bottom:0}
++.log-columns>div{padding:14px;border:1px solid var(--line);border-radius:var(--control)}
++.log-columns strong{font-size:15px}
++.log-columns p{margin-bottom:0}
++.log-columns .row{justify-content:flex-start;gap:6px 16px}
++.log-columns time{color:var(--muted)}
++@media(min-width:1050px){.desk .log-columns{grid-template-columns:1.75fr 1fr}}
++</style>
+diff --git a/web/frps/src/views/ProxyDetail.vue b/web/frps/src/views/ProxyDetail.vue
+index 1840aff..9c7ad3c 100644
+--- a/web/frps/src/views/ProxyDetail.vue
++++ b/web/frps/src/views/ProxyDetail.vue
+@@ -473,29 +473,6 @@ onMounted(() => {
+   border: 1px solid var(--el-border-color-lighter);
+ }
+ 
+-.status-badge {
+-  padding: 4px 12px;
+-  border-radius: 6px;
+-  font-size: 13px;
+-  font-weight: 500;
+-  text-transform: capitalize;
+-}
+-
+-.status-badge.online {
+-  background: rgba(34, 197, 94, 0.1);
+-  color: #16a34a;
+-}
+-
+-.status-badge.offline {
+-  background: var(--hover-bg);
+-  color: var(--text-secondary);
+-}
+-
+-html.dark .status-badge.online {
+-  background: rgba(34, 197, 94, 0.15);
+-  color: #4ade80;
+-}
+-
+ .header-meta {
+   display: flex;
+   align-items: center;
+@@ -620,69 +597,6 @@ html.dark .status-badge.online {
+   flex-shrink: 0;
+ }
+ 
+-.config-item-icon.encryption {
+-  background: rgba(34, 197, 94, 0.1);
+-  color: #22c55e;
+-}
+-
+-.config-item-icon.compression {
+-  background: rgba(34, 197, 94, 0.1);
+-  color: #22c55e;
+-}
+-
+-.config-item-icon.domains {
+-  background: rgba(168, 85, 247, 0.1);
+-  color: #a855f7;
+-}
+-
+-.config-item-icon.subdomain {
+-  background: rgba(168, 85, 247, 0.1);
+-  color: #a855f7;
+-}
+-
+-.config-item-icon.locations {
+-  background: rgba(59, 130, 246, 0.1);
+-  color: #3b82f6;
+-}
+-
+-.config-item-icon.host {
+-  background: rgba(249, 115, 22, 0.1);
+-  color: #f97316;
+-}
+-
+-.config-item-icon.multiplexer {
+-  background: rgba(59, 130, 246, 0.1);
+-  color: #3b82f6;
+-}
+-
+-.config-item-icon.route {
+-  background: rgba(236, 72, 153, 0.1);
+-  color: #ec4899;
+-}
+-
+-html.dark .config-item-icon.encryption,
+-html.dark .config-item-icon.compression {
+-  background: rgba(34, 197, 94, 0.15);
+-}
+-
+-html.dark .config-item-icon.domains,
+-html.dark .config-item-icon.subdomain {
+-  background: rgba(168, 85, 247, 0.15);
+-}
+-
+-html.dark .config-item-icon.locations,
+-html.dark .config-item-icon.multiplexer {
+-  background: rgba(59, 130, 246, 0.15);
+-}
+-
+-html.dark .config-item-icon.host {
+-  background: rgba(249, 115, 22, 0.15);
+-}
+-
+-html.dark .config-item-icon.route {
+-  background: rgba(236, 72, 153, 0.15);
+-}
+-
+ .config-item-content {
+   display: flex;
+   flex-direction: column;
+diff --git a/web/frps/src/views/ServerDesk.vue b/web/frps/src/views/ServerDesk.vue
+index 2cf5983..d082418 100644
+--- a/web/frps/src/views/ServerDesk.vue
++++ b/web/frps/src/views/ServerDesk.vue
+@@ -36,7 +36,7 @@
+     <strong>{{section==='history'?t('恢复配置','Restore settings'):t('配置文件','Configuration file')}}</strong>
+     <span class="hash">{{t('磁盘','Disk')}} {{doc.digest.slice(0,12)}}　{{t('运行','Runtime')}} {{doc.active.slice(0,12)}}</span>
+    </div>
+-   <div class="bar">
++   <div class="bar" :class="{'config-actions':section==='config'}">
+     <template v-if="section==='config'">
+     <button @click="run(load)"><Refresh aria-hidden="true"/>{{t('重新载入','Reload')}}</button>
+     <button @click="switchMode">{{visual?t('文本编辑','Source'):t('可视化编辑','Form')}}</button>
+@@ -49,7 +49,7 @@
+     </select>
+    </div>
+    <p v-if="section==='history'&&!doc.history.length">{{t('尚无历史版本。首次应用配置后自动保留旧版本。','No backups yet. Applying a change saves the previous version.')}}</p>
+-   <p v-if="section==='config'">{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。完整替换会重新排版，注释可能丢失。','Keep __FRP_KEEP_SECRET__ to reuse credentials. Formatting and comments may change.')}}</p>
++   <p v-if="section==='config'">{{t('保留 __FRP_KEEP_SECRET__ 可沿用原凭据。','Keep __FRP_KEEP_SECRET__ to reuse credentials.')}}<template v-if="visual">{{t('完整替换可能丢失注释和原排版。',' Replacing the file can remove comments and formatting.')}}</template></p>
+    <p v-if="backup">{{t('将恢复所选备份，包括当时的凭据。','Restoring this backup also restores its original credentials.')}}</p>
+    <OptionFields v-if="visual" :fields="doc.schema" :schema="{}" kind="frps" :value="fields" @change="setFields"/>
+    <template v-else>
+@@ -172,5 +172,8 @@ onMounted(()=>run(load))
+ .surface>.bar:first-of-type{margin-top:0}
+ .surface>.bar strong{font-size:16px}
+ .trial{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0;padding:14px;background:var(--caution);color:var(--warning);border-radius:var(--control)}
+-@media(max-width:600px){.hash{margin-left:0}}
++@media(max-width:600px){
++ .hash{margin-left:0;flex-basis:100%}
++ .surface .config-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
++}
+ </style>
+diff --git a/web/frps/src/views/ServerOverview.vue b/web/frps/src/views/ServerOverview.vue
+index 09e64de..482f1ac 100644
+--- a/web/frps/src/views/ServerOverview.vue
++++ b/web/frps/src/views/ServerOverview.vue
+@@ -160,7 +160,7 @@
+         </div>
+         <div class="config-item">
+           <span class="config-label">{{ tr('心跳超时', 'Heartbeat Timeout') }}</span>
+-          <span class="config-value">{{ data.config.heartbeatTimeout }}{{ tr(' 秒', 's') }}</span>
++          <span class="config-value">{{ data.config.heartbeatTimeout < 0 ? tr('已禁用','Disabled') : data.config.heartbeatTimeout + tr(' 秒', 's') }}</span>
+         </div>
+       </div>
+     </el-card>
+@@ -254,7 +254,7 @@ onMounted(() => {
+ .traffic-summary{min-height:68px;justify-content:space-evenly}
+ .traffic-divider{height:42px;width:1px;background:var(--line)}
+ .traffic-icon{display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:11px;width:40px;height:40px;flex-shrink:0;font-size:20px}
+-.in .traffic-icon{color:var(--success);background:var(--positive)}
++.out .traffic-icon{color:var(--success);background:var(--positive)}
+ .label,.config-label,.no-data{color:var(--muted);font-size:13px}
+ .value,.proxy-type-count{font-size:20px;font-weight:650}
+ .proxy-types-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:10px}
+diff --git a/web/frps/src/views/SourceEditor.vue b/web/frps/src/views/SourceEditor.vue
+index 01640b5..d5cb587 100644
+--- a/web/frps/src/views/SourceEditor.vue
++++ b/web/frps/src/views/SourceEditor.vue
+@@ -4,7 +4,7 @@
+    <slot/>
+    <button @click="expanded=!expanded">{{expanded?t('收起','Exit fullscreen'):t('全屏','Fullscreen')}}</button>
+    <button :disabled="readonly" @click="emit('format')">{{t('格式化','Format')}}</button>
+-   <small v-if="!readonly">{{t('转换或格式化可能丢失注释和原排版。','Converting or formatting can remove comments and layout.')}}</small>
++   <small v-if="!readonly">{{t('转换、格式化或完整替换可能丢失注释和原排版。','Conversion, formatting or replacement can remove comments and layout.')}}</small>
+    <button v-if="line" class="warning" @click="locate">{{t('定位到第 ','Go to line ')}}{{line}}{{t(' 行','')}}</button>
+   </div>
+   <div class="code">
+@@ -55,6 +55,10 @@ watch(()=>props.modelValue,()=>nextTick(scroll))
+ .code textarea{color:transparent!important;caret-color:var(--text-primary)}
+ .code textarea::selection{background:#428bf350}
+ .code pre{pointer-events:none;color:var(--text-primary)}
+-i{display:inline-block;width:42px;text-align:right;margin:0 12px 0 -54px;font-style:normal;color:var(--muted)}
++i{display:inline-block;width:32px;text-align:right;margin:0 22px 0 -54px;font-style:normal;color:var(--muted)}
+ b{font-weight:400}.key{color:var(--el-color-primary)}.comment{color:var(--el-color-success)}
++@media(max-width:600px){
++ .source .bar{padding:9px}
++ .source .bar small{width:100%;margin-left:0}
++}
+ </style>
