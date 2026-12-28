@@ -1,0 +1,186 @@
+diff --git a/server/admin_self.go b/server/admin_self.go
+index c0690b6..467fca7 100644
+--- a/server/admin_self.go
++++ b/server/admin_self.go
+@@ -318,9 +318,11 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		_ = serverMask(current, nil, false)
+ 		safe, _ := serverEncode(current, format)
+ 		writable := false
+-		if tmp, err := os.CreateTemp(filepath.Dir(f.path), ".write-check-"); err == nil {
+-			_ = tmp.Close()
+-			writable = os.Remove(tmp.Name()) == nil
++		if canReplace(f.path) {
++			if tmp, err := os.CreateTemp(filepath.Dir(f.path), ".write-check-"); err == nil {
++				_ = tmp.Close()
++				writable = os.Remove(tmp.Name()) == nil
++			}
+ 		}
+ 		reply(w, 200, map[string]any{"digest": digest, "active": f.active, "format": format, "text": string(safe), "fields": current, "history": f.backups(), "deadline": t.Deadline, "schema": v1.AdminSchema()["frps"], "pin": s.admin.serverPin, "writable": writable, "build": admin.BuildRevision, "protocol": 2})
+ 		return
+@@ -441,6 +443,10 @@ func (s *Service) serverFile(w http.ResponseWriter, r *http.Request) {
+ 		fail(w, 409, "disk differs from running configuration")
+ 		return
+ 	}
++	if !canReplace(f.path) {
++		fail(w, 500, "configuration directory must be writable and support atomic replacement")
++		return
++	}
+ 	id := fmt.Sprint(time.Now().UnixNano())
+ 	if os.MkdirAll(f.history(), 0700) != nil || admin.Replace(filepath.Join(f.history(), id+".sha256"), []byte(digest)) != nil || admin.Replace(filepath.Join(f.history(), id), data) != nil {
+ 		fail(w, 500, "cannot create recovery copy")
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index bb2fd3f..f7b0d3c 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"reflect"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/fatedier/frp/pkg/admin"
+@@ -39,6 +40,10 @@ type revision struct {
+ 	Config       admin.Config
+ }
+ type editRequest struct {
++	History *struct {
++		At       int64
++		Revision uint64
++	} `json:",omitempty"`
+ 	Digest       string
+ 	ID           string
+ 	Revision     uint64
+@@ -131,6 +136,29 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 		if q.Undo {
+ 			q.Config = v.Previous
+ 		}
++		if q.History != nil {
++			if !privileged || q.Undo || q.Config == nil {
++				fail(w, 403, "administrator required")
++				return
++			}
++			matched := false
++			for _, old := range v.History {
++				if q.History.Revision != old.Revision || q.History.At != old.At {
++					continue
++				}
++				if !reflect.DeepEqual(safeConfig(old.Config), safeConfig(*q.Config)) || q.Label != old.Label || q.Group != old.Group || !slices.Equal(q.Tags, old.Tags) {
++					continue
++				}
++				cfg := old.Config
++				q.Config = &cfg
++				matched = true
++				break
++			}
++			if !matched {
++				fail(w, 409, "configuration changed")
++				return
++			}
++		}
+ 		if q.Config == nil {
+ 			fail(w, 400, "no previous revision")
+ 			return
+@@ -370,7 +398,7 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 		for id, d := range h.items {
+ 			i := d.disk.Info
+ 			c := safeConfig(d.disk.Config)
+-			snapshot = append(snapshot, editRequest{i.Digest, id, i.Revision, i.Label, i.Group, i.Tags, &c, false})
++			snapshot = append(snapshot, editRequest{Digest: i.Digest, ID: id, Revision: i.Revision, Label: i.Label, Group: i.Group, Tags: i.Tags, Config: &c})
+ 		}
+ 		h.mu.Unlock()
+ 		reply(w, 200, snapshot)
+diff --git a/server/admin_writable.go b/server/admin_writable.go
+new file mode 100644
+index 0000000..37fe2bc
+--- /dev/null
++++ b/server/admin_writable.go
+@@ -0,0 +1,33 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++func canReplace(path string) bool {
++	info, err := os.Lstat(path)
++	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0222 == 0 {
++		return false
++	}
++	// A single Linux bind mount leaves its parent writable but rename fails.
++	if table, e := os.ReadFile("/proc/self/mountinfo"); e == nil {
++		real, e := filepath.Abs(path)
++		if e != nil {
++			return false
++		}
++		if resolved, err := filepath.EvalSymlinks(real); err == nil {
++			real = resolved
++		}
++		esc := strings.NewReplacer("\\", "\\134", " ", "\\040", "\t", "\\011", "\n", "\\012").Replace(real)
++		for line := range strings.SplitSeq(string(table), "\n") {
++			fields := strings.Fields(line)
++			if len(fields) > 4 && fields[4] == esc {
++				return false
++			}
++		}
++	}
++	return true
++}
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index b420397..a95533d 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -56,7 +56,8 @@
+   </template>
+   <template v-if="mode==='history'">
+    <p v-if="!history.length">{{t('尚无历史版本','No earlier versions')}}</p>
+-   <button v-for="item in history" :key="item.Revision" @click="run(()=>preview([{...base,Label:item.Label,Group:item.Group,Tags:item.Tags||[],Config:item.Config}]))">
++   <p>{{t('管理员恢复历史时使用当时的服务端凭据。本地凭据仍取自设备，请核对后确认。','Admin restore uses original server-held secrets. Local secrets still come from the device. Review before applying.')}}</p>
++   <button v-for="item in history" :key="item.Revision" @click="run(()=>preview([{...base,Label:item.Label,Group:item.Group,Tags:item.Tags||[],Config:item.Config,History:identity.role==='admin'?{Revision:item.Revision,At:item.At}:undefined}]))">
+     {{item.Label||device.ClientID}} · v{{item.Revision}} · {{stamp(item.At)}} · {{t('预览回滚','Preview rollback')}}
+    </button>
+   </template>
+@@ -204,7 +205,11 @@ async function build(){
+  let edits:Data[]=[]
+  if(mode.value==='backup'){
+  const rows=JSON.parse(source.value) as Data[]
+- edits=rows.map(row=>({...row,Revision:props.devices.find(d=>d.ID===row.ID)?.Revision}))
++ edits=rows.map(row=>{
++  const d=props.devices.find(d=>d.ID===row.ID)
++  if(!d)throw Error(t('备份含未知设备，请核对身份','Backup contains an unknown device. Check identity.'))
++  return {...baseOf(d,row.Config),Label:row.Label,Group:row.Group,Tags:row.Tags||[]}
++ })
+  }else if(mode.value==='pair'){
+  if(!peer.value||!link.value.secretKey||!link.value.name)throw Error(t('请选择另一设备并填写名称和密钥','Enter a peer, name and shared key'))
+  const d=await current(peer.value)
+diff --git a/web/frps/src/views/OptionFields.vue b/web/frps/src/views/OptionFields.vue
+index 87a3dcf..905b7db 100644
+--- a/web/frps/src/views/OptionFields.vue
++++ b/web/frps/src/views/OptionFields.vue
+@@ -12,10 +12,12 @@
+     <summary>{{key}} · {{Object.keys(value[key]||{}).length}}</summary>
+     <template v-if="type==='map'">
+      <div v-for="(_,name) in value[key]" :key="name" class="pair">
+-      <span>{{name}}</span><input :value="value[key][name]" @input="pair(key,String(name),text($event))">
++      <span>{{name}}</span>
++      <select v-if="key==='featureGates'" :value="String(value[key][name])" @change="pair(key,String(name),text($event)==='true')"><option>true</option><option>false</option></select>
++      <input v-else :type="/set|metadata|authorization|token|key|secret|cookie|password/i.test(key)?'password':'text'" :value="value[key][name]" @input="pair(key,String(name),text($event))">
+       <button @click="pair(key,String(name),undefined)">−</button>
+      </div>
+-     <div class="pair"><input v-model.trim="newKeys[key]" placeholder="key"><button @click="pair(key,newKeys[key],'')">＋</button></div>
++     <div class="pair"><input v-model.trim="newKeys[key]" :placeholder="t('键名','Key')"><button @click="pair(key,newKeys[key],key==='featureGates'?false:'')">＋</button></div>
+     </template>
+     <template v-else>
+      <div v-for="(item,i) in value[key]" :key="i" class="pair">
+@@ -81,7 +83,7 @@ function update(k:string,v:any){
+  emit('change',out)
+ }
+ function setPlugin(type:string){update('plugin',type?{type}:undefined)}
+-function pair(k:string,name:string,v?:string){
++function pair(k:string,name:string,v?:string|boolean){
+  if(!name||['__proto__','constructor','prototype'].includes(name))return
+  const items={...props.value[k]}
+  if(v===undefined)delete items[name]

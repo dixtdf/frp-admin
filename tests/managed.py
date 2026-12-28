@@ -1,5 +1,6 @@
 """Run against the two binaries built by Actions, using temporary loopback fixtures."""
 import http.client
+import hashlib
 import http.cookiejar
 import http.server
 import json
@@ -769,8 +770,26 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     initial = call(endpoint)
     assert call("/admin/release?op=info")["role"]=="frps"
     assert call("/admin/release?op=info&id="+device["ID"])["role"]=="frpc"
+    if os.getenv("AUDIT_RELEASE"):
+        tag=os.environ["AUDIT_RELEASE"]
+        def verify_asset():
+            path="/admin/release?id="+device["ID"]+"&tag="+tag
+            with api.open(ROOT+path,timeout=90) as result:
+                release=json.load(result)
+            assert release["tag"]==tag and release["platform"]["Build"]==tag
+            assert release["asset"].endswith("_linux_amd64.tar.gz")
+            with api.open(ROOT+path+"&op=download&digest="+release["digest"],timeout=120) as asset:
+                data=asset.read()
+            assert len(data)==release["size"] and "sha256:"+hashlib.sha256(data).hexdigest()==release["digest"]
+        verify_asset()
+        print("OK: authenticated release download, revision and verification against GitHub digest")
     call("/admin/release?tag=untrusted",status=422)
     assert initial["writable"] and initial["build"]
+    Path("shared.toml").chmod(0o400)
+    assert not call(endpoint)["writable"]
+    call(endpoint,dict(Action="apply",Digest=initial["digest"],Format="toml",Text=initial["text"]),status=500)
+    assert call(endpoint)["digest"]==initial["digest"] and not call(endpoint)["history"]
+    Path("shared.toml").chmod(0o600)
     syntax=call(endpoint,dict(Action="preview",Digest=initial["digest"],Format="toml",Text="a = 1\nb = [}"),status=422)
     assert "line 2" in syntax["error"]
     for fmt in ("json","yaml","toml"):
@@ -833,6 +852,23 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     change=call(f_url,dict(Revision=0,Config=cfg),"PUT")
     wait(lambda:call(f_url)[0]["Applied"]==change["Revision"])
     assert json.loads(Path("fallback.json").read_text())["serverPort"]==17620
+    for key in ["earlier-secret","later-secret"]:
+        d=call(f_url+"&config=1")[0]
+        cfg=d["Config"]
+        cfg["proxies"]=[dict(name="archived",type="stcp",secretKey=key,localPort=18080)]
+        rev=call(f_url,dict(Revision=d["Revision"],Config=cfg),"PUT")["Revision"]
+        wait(lambda:call(f_url)[0]["Applied"]==rev)
+        assert key in Path("fallback.json").read_text()
+    history=call("/admin/tools?op=history&id="+entry["ID"])
+    assert "earlier-secret" not in json.dumps(history)
+    old=history[0]
+    restore=dict(ID=entry["ID"],Revision=rev,History=dict(At=old["At"],Revision=old["Revision"]), Config=old["Config"])
+    preview=call("/admin/tools?op=preview",[restore])
+    assert "earlier-secret" not in json.dumps(preview)
+    call("/admin/tools?op=apply",preview)
+    wait(lambda:call(f_url)[0]["Applied"]==rev+1)
+    assert "earlier-secret" in Path("fallback.json").read_text()
+    print("OK: fallback enrollment, read-only preflight and historical credential recovery")
 
 
 with tempfile.TemporaryDirectory() as root:
