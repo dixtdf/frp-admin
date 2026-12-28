@@ -1,0 +1,13 @@
+diff --git a/web/frps/src/router/index.ts b/web/frps/src/router/index.ts
+index c837554..c979337 100644
+--- a/web/frps/src/router/index.ts
++++ b/web/frps/src/router/index.ts
+@@ -17,7 +17,7 @@ const router = createRouter({
+   routes: [
+     {
+       path: '/manage',
+-      redirect: ({query}:RouteLocationNormalized) => {
++      redirect: ({query}) => {
+         const {tab,batch,...context}=query
+         if(tab==='server')return {path:'/server/config',query:{}}
+         if(tab==='access')return {path:'/security/profile',query:{}}
