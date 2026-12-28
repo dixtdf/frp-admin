@@ -5,13 +5,17 @@
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.5](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.5) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.6](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.6) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
 这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“全部客户端”查看。
 
-[第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png) · [监控页面](docs/monitor.png)
+[第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png) · [日志与告警](docs/monitor.png)
 
-![两台 frpc 的集中管理页面](docs/devices.png)
+[面板导航](docs/phase3-guide.md#面板导航) · [frps 配置界面](docs/server.png) · [frps 手机布局](docs/server-mobile.png)
+
+从 admin.6 开始，服务端配置、设备管理、注册、批量模板、账号与审计均有独立地址。旧的 `#/manage?tab=server` 自动转到 `#/server/config`，管理已注册客户端请进入 `#/devices/summary`。设备页可按名称、分组、标签、地址或系统切换设备。仅更新 frps 即可使用新版界面，admin.5 客户端可继续使用。
+
+![frpc 代理映射管理页面](docs/devices.png)
 
 ## 首次部署
 
@@ -80,11 +84,11 @@ transport.tls.useSystemCa = true
 ```sh
 docker run -d --name frps --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frps:v0.72.1-admin.5 -c /etc/frp/frps.toml
+  ghcr.io/dixtdf/frps:v0.72.1-admin.6 -c /etc/frp/frps.toml
 
 docker run -d --name frpc --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frpc:v0.72.1-admin.5 -c /etc/frp/frpc.toml
+  ghcr.io/dixtdf/frpc:v0.72.1-admin.6 -c /etc/frp/frpc.toml
 ```
 
 ## 构建和发布
@@ -93,4 +97,4 @@ docker run -d --name frpc --network host --restart unless-stopped \
 
 - [Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml) 在主分支和 PR 上按 upstream.json 检验基线与有序补丁，运行 Go、前端、浏览器和转发测试。
 - [Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml) 每天 UTC 03:17 或手动检查官方稳定版。记录 tag 解析的 commit，重新验证并使用官方交叉编译矩阵和打包布局，逐一比对官方归档清单、包内文件与 SHA256。candidate 模式仅构建验证。补丁冲突或缺少目标平台阻止新版发布。
-- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=5` 可在已有官方基线的基础上发布 `v0.72.1-admin.5`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
+- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=6` 可在已有官方基线的基础上发布 `v0.72.1-admin.6`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
