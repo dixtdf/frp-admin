@@ -209,7 +209,7 @@ def browser_check():
             page.get_by_role("option").filter(has_text="UI node").wait_for()
             page.get_by_role("option").filter(has_text="node1").wait_for(state="hidden")
             assert page.get_by_role("option").count()==1
-            page.keyboard.press("Escape")
+            page.get_by_role("heading",name="设备管理",exact=True).click()
             page.get_by_role("option").first.wait_for(state="hidden")
         print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         button("配置中心")
@@ -302,7 +302,8 @@ def browser_check():
         page.get_by_label("frps source").wait_for()
         assert page.url.endswith("#/server/config")
         assert not page.locator(".manage,.picker,.enrollment").count()
-        assert page.locator(".sidebar-link.active").all_text_contents()==["服务端管理"]
+        assert page.locator(".sidebar-link.active").count()==1
+        assert page.locator(".sidebar-link.active span").inner_text()=="服务端管理"
         capture("server")
         page.set_viewport_size({"width":390,"height":900})
         capture("server-mobile")
