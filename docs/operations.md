@@ -1,6 +1,6 @@
 # frp-admin 第二期管理指南
 
-适用于基于 frp v0.72.1 的 admin.2 修订。请先按 [README](../README.md) 配置 TLS、Dashboard 和设备凭据。两端都升级即可获得全部新能力。旧客户端可以沿用原有管理通道，新增指标需要新版 frpc。
+第三期使用 [新指南](phase3-guide.md)。以下为历史说明，适用于基于 frp v0.72.1 的 admin.2 修订。请先按 [README](../README.md) 配置 TLS、Dashboard 和设备凭据。两端都升级即可获得全部新能力。旧客户端可以沿用原有管理通道，新增指标需要新版 frpc。
 
 ## 日常操作
 

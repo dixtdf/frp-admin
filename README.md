@@ -5,15 +5,17 @@
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.2](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.2) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.5](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.5) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
 这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“全部客户端”查看。
 
-[新版管理指南](docs/operations.md) · [验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png) · [监控页面](docs/monitor.png)
+[第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [第二期管理指南](docs/operations.md) · [验收记录](docs/verification.md) · [登录页截图](docs/login.png) · [手机布局](docs/mobile.png) · [监控页面](docs/monitor.png)
 
 ![两台 frpc 的集中管理页面](docs/devices.png)
 
 ## 首次部署
+
+推荐按 [TCP 120 复用与自动配对指南](docs/phase3-guide.md) 部署。以下示例使用独立面板和自备证书。
 
 准备两端独立的运行目录。使用匹配服务域名的 TLS 证书和私钥，替换下列占位值。设备、面板使用不同的长随机口令。示例用回环地址保护面板，适合服务器本地访问或通过安全隧道连接。
 
@@ -45,6 +47,7 @@ webServer.password = "REPLACE_WITH_SEPARATE_RANDOM_PASSWORD"
 ```toml
 serverAddr = "frps.example.com"
 serverPort = 7000
+adminMode = "full"
 clientID = "home-nas"
 adminKeyFile = "./data/home-nas.device"
 auth.token = "REPLACE_WITH_RANDOM_FRP_TOKEN"
@@ -62,12 +65,12 @@ transport.tls.useSystemCa = true
 ## 运行和安全边界
 
 - frps 需要启用 Dashboard，设置非空用户名、密码及 frp Token 或 OIDC。会话保存在内存中，重启后重新登录。浏览器采用表单登录，6 次失败后该来源暂停 1 分钟。未为管理员启用 TOTP 时，旧 API 与 /metrics 支持主动发送 Basic 凭据，不发浏览器挑战。
-- 仅对已指定 clientID、启用 TLS 并配置服务器证书校验的增强版 frpc 开启管理。未满足条件时检查“全部客户端”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
+- 增强版 frpc 需要稳定的 clientID（full 可自动生成）和 TLS 身份校验（指纹、系统 CA 或私有 CA）。未满足条件时检查“全部客户端”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
 - 只有可信管理员应能访问面板。管理员可以创建通向客户端可达服务的映射。使用最小权限运行 frpc，限制网络、文件和端口访问。服务端记录含代理密钥等敏感配置，以本地 JSON 存储。保护并备份设备目录及客户端密钥。密钥遗失后先停用旧凭据，核实身份再进行人工恢复。
-- 管理页维护独立的受管代理、Visitor 和上报周期。受管配置由服务端持久化，客户端重连后按版本重新应用。不会覆盖本地 TOML、Store、认证、证书路径或启动参数。本地激活的同名项会导致应用失败，本地 start 列表仍生效。支持快捷回退和 20 个历史版本的差异预览与恢复。单设备保存请求上限 96 KiB，单设备上限 256 条受管项。
+- full 模式会接管并重写客户端独立配置文件，默认服务端优先。merge 保留原有本地配置与 Store，远程条目以增量方式合并，同名项会被拒绝。local 禁止受管。两端各保留 30 份历史。单设备保存请求上限 96 KiB，单设备上限 256 条受管项。
 - 按当前版本的配置类型生成表单，覆盖 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP、XTCP 和三类 Visitor。点击“更多配置字段”展开插件、健康检查和传输等选项，或直接填写官方结构化 JSON，例如 `{"transport":{"useEncryption":true,"useCompression":true}}`。插件默认关闭，确有需要时在 frpc 顶层逐项允许，例如 `adminPlugins = ["http2http"]`。文件服务、Socket、插件证书和密钥路径还须在 frpc 顶层 `adminPluginPaths` 列出规范绝对路径，例如 `adminPluginPaths = ["/srv/public"]`。授权目录及其中的符号链接都应可信，限制进程权限。获准插件的其他参数由管理员控制。VirtualNet 仍要求官方运行环境。
 - 基础上报默认 15 秒，资源每 30 秒或更长，浏览设备详情时约 5 秒采样，网页每 4 秒获取可见数据。状态变化定期检测，约 2 分钟校准快照。CPU、内核和主机内存扩展数据主要来自 Linux /proc，容器内数据可能属于宿主机。中转统计依赖 frps 内存计数，不涵盖 XTCP 直连。
-- 与官方部署一致，WSS 由可信反向代理终止 TLS，再经回环 WebSocket 接入 frps。客户端信任的是该边缘代理，代理到 frps 的链路必须隔离保护。上面的 `transport.tls.force = true` 适用于端到端 TLS 模式，不能直接用于已在外层解密的 WSS 后端。直接连接可选 websocket 配合内部 TLS。
+- 120 复用时支持直连 WSS。独立端口模式的 WSS 可由可信反向代理终止 TLS，再经回环 WebSocket 接入 frps。客户端信任的是该边缘代理，代理到 frps 的链路必须隔离保护。上面的 `transport.tls.force = true` 适用于端到端 TLS 模式，不能直接用于已在外层解密的 WSS 后端。直接连接可选 websocket 配合内部 TLS。
 - 受管存储默认为工作目录下的 frp-admin-data。备份时保留完整目录。将其与证书、配置文件及密钥放在非公开位置。不要提交实际运行配置。
 
 ## 容器
@@ -76,12 +79,12 @@ transport.tls.useSystemCa = true
 
 ```sh
 docker run -d --name frps --network host --restart unless-stopped \
-  -v "$PWD/config:/etc/frp:ro" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frps:v0.72.1-admin.2 -c /etc/frp/frps.toml
+  -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
+  ghcr.io/dixtdf/frps:v0.72.1-admin.5 -c /etc/frp/frps.toml
 
 docker run -d --name frpc --network host --restart unless-stopped \
-  -v "$PWD/config:/etc/frp:ro" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frpc:v0.72.1-admin.2 -c /etc/frp/frpc.toml
+  -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
+  ghcr.io/dixtdf/frpc:v0.72.1-admin.5 -c /etc/frp/frpc.toml
 ```
 
 ## 构建和发布
@@ -90,4 +93,4 @@ docker run -d --name frpc --network host --restart unless-stopped \
 
 - [Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml) 在主分支和 PR 上按 upstream.json 检验基线与有序补丁，运行 Go、前端、浏览器和转发测试。
 - [Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml) 每天 UTC 03:17 或手动检查官方稳定版。记录 tag 解析的 commit，重新验证并使用官方交叉编译矩阵和打包布局，逐一比对官方归档清单、包内文件与 SHA256。candidate 模式仅构建验证。补丁冲突或缺少目标平台阻止新版发布。
-- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=2` 可在已有官方基线的基础上发布 `v0.72.1-admin.2`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
+- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=5` 可在已有官方基线的基础上发布 `v0.72.1-admin.5`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
