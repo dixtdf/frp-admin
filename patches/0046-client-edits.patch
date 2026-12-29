@@ -1,0 +1,358 @@
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index d462e18..9b72363 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -10,21 +10,24 @@
+      <p>{{t('common.options 承载原生配置。连接或身份变更需要重新验证。保留凭据占位符，证书文件需预置在 certs 目录。','Native settings live in common.options. Connection and identity changes require reconnection. Keep secret placeholders and provision certificate files in certs.') }}</p>
+      <button v-if="identity.role==='admin'" @click="run(openForm)">{{t('可视化配置','Edit settings')}}</button>
+      <div v-if="visual" class="form">
+-      <label>{{t('本地变更冲突策略','Local change policy')}}
++      <div class="bar"><button v-for="(label,key) in categories" :key="key" :class="{active:category===key}" @click="category=String(key)">{{label}}</button></div>
++      <label v-if="category==='base'">{{t('本地变更冲突策略','Local change policy')}}
+        <select :value="visual.common.adminConflictPolicy||'server'" @change="setCommon({...visual.common,adminConflictPolicy:($event.target as HTMLSelectElement).value})">
+         <option value="server">{{t('服务端优先','Server first')}}</option><option value="manual">{{t('手动确认','Manual')}}</option><option value="local">{{t('本地优先','Local first')}}</option>
+        </select>
+       </label>
+-      <OptionFields :fields="commonFields" :schema="{}" kind="frpc" :value="visual.common" @change="setCommon"/>
++      <OptionFields :fields="groupedFields" :schema="{}" kind="frpc" :value="visual.common" @change="setCommon"/>
+       <button @click="visual=undefined">{{t('返回文本','Back to source')}}</button>
+      </div>
+     </template>
+     <div class="bar">
+-     <button v-if="device.Local" @click="loadConfig(device.Local)">{{t('载入客户端快照','Load client snapshot')}}</button>
+-     <button @click="loadConfig(config)">{{t('载入期望配置','Load desired')}}</button>
++     <button v-if="device.Local" @click="replaceSource(device.Local)">{{t('载入客户端快照','Load client snapshot')}}</button>
++     <button @click="replaceSource(config,true)">{{t('载入期望配置','Load desired')}}</button>
+      <button @click="run(saveDraft)">{{t('仅保存草稿','Save draft only')}}</button>
+      <button @click="run(loadDraft)">{{t('载入草稿','Load draft')}}</button>
+      <span>{{notice}}</span>
++     <span v-if="dirty">{{t('有未保存的修改','Unsaved changes')}}</span>
++     <span class="warning" v-if="outdated">{{t('当前版本已变更，请保存草稿后重新载入期望配置。','Revision changed. Save a draft and reload desired settings.')}}</span>
+     </div>
+     <pre v-if="device.Local&&device.Drift">{{t('本地变更','Local changes')}}{{'\n'+diff(config,device.Local).join('\n')}}</pre>
+    </template>
+@@ -40,14 +43,14 @@
+      <input v-model.trim="templateName" :placeholder="t('模板名称','Template name')">
+      <button @click="run(()=>library('save'))">{{t('保存脱敏模板','Save redacted template')}}</button>
+      <button @click="run(()=>library('remove'))">{{t('删除指定模板','Delete named template')}}</button>
+-     <button v-for="(cfg,name) in templates" :key="name" @click="templateName=String(name);loadConfig(cfg)">{{name}}</button>
++     <button v-for="(cfg,name) in templates" :key="name" @click="templateName=String(name);replaceSource(cfg)">{{name}}</button>
+     </div>
+    </template>
+    <div class="bar" v-if="!visual">
+     <button @click="run(exportSafe)">{{t('导出脱敏模板','Export redacted template')}}</button>
+     <label class="file-import"><Upload aria-hidden="true"/>{{t('导入配置','Import file')}}<input type="file" accept=".json,.toml,.yaml,.yml" @change="loadFile"></label>
+    </div>
+-   <SourceEditor v-if="!visual" v-model="source" label="Configuration" :error="error" @format="changeFormat(format)">
++   <SourceEditor v-if="!visual" v-model="source" @update:model-value="dirty=true;notice=''" label="Configuration" :error="error" @format="changeFormat(format)">
+     <select :aria-label="t('配置格式','Configuration format')" :value="format" @change="changeFormat(($event.target as HTMLSelectElement).value)"><option v-for="f in ['json','toml','yaml']" :value="f" :key="f">{{f.toUpperCase()}}</option></select>
+    </SourceEditor>
+    <div v-if="mode==='template'" class="bar">
+@@ -104,8 +107,9 @@
+  </div>
+ </template>
+ <script setup lang="ts">
+-import {computed,ref,watch} from 'vue'
+-import {useRoute,useRouter} from 'vue-router'
++import {computed,ref,watch,onMounted,onUnmounted} from 'vue'
++import {ElMessageBox} from 'element-plus'
++import {useRoute,useRouter,onBeforeRouteLeave,onBeforeRouteUpdate} from 'vue-router'
+ import {request,identity,t,download,stamp} from '../api/admin'
+ import { Upload } from '@element-plus/icons-vue'
+ import SourceEditor from './SourceEditor.vue'
+@@ -126,15 +130,50 @@ function baseOf(d:Data,config:Data){return {ID:d.ID,Digest:d.Digest,Revision:d.R
+ const base=ref<Data>(baseOf(props.device,props.config))
+ const links=ref<Data[]>([])
+ function display(id:string){const d=props.devices.find(d=>d.ID===id);return d?.Label||d?.ClientID||id}
+-function invalidate(){pending.value=[];changes.value=[];links.value=[]}
++let generation=0
++function invalidate(){generation++;pending.value=[];changes.value=[];links.value=[]}
++const category=ref('base')
++const categories=computed<Record<string,string>>(()=>({base:t('基础配置','General'),network:t('网络与传输','Network'),security:t('认证与安全','Security'),advanced:t('高级配置','Advanced')}))
++const groupedFields=computed(()=>{
++ const f=commonFields.value
++ const groups:Record<string,string[]>={base:['clientID','user','serverAddr','serverPort','adminLowPower','start'],network:['transport','dnsServer','udpPacketSize','natHoleStunServer'],security:['adminCredential']}
++ const opts:Record<string,string[]>={base:['loginFailExit','adminConfirmSeconds'],network:['adminFallbacks','transport'],security:['auth','adminServerPin']}
++ function subset(data:Data,m:Record<string,string[]>){
++  const keys=m[category.value]
++  return Object.fromEntries(Object.entries(data).filter(([k])=>k!=='options'&&(keys?keys.includes(k):!Object.values(m).flat().includes(k))))
++ }
++ const nested=subset(f.options||{},opts)
++ if(category.value==='security'&&f.options?.transport?.tls)nested.transport={tls:f.options.transport.tls}
++ return {...subset(f,groups),...(Object.keys(nested).length?{options:nested}:{})}
++})
++const dirty=ref(false)
++const outdated=computed(()=>mode.value==='source'&&(base.value.Revision!==props.device.Revision||base.value.Digest!==props.device.Digest))
++async function discard(){
++ if(!dirty.value)return true
++ try{
++  await ElMessageBox.confirm(t('有未保存的修改。放弃本次编辑？','Discard unsaved changes?'),t('确认离开','Leave editor'),{type:'warning',confirmButtonText:t('放弃修改','Discard'),cancelButtonText:t('继续编辑','Keep editing')})
++  return true
++ }catch{return false}
++}
++onBeforeRouteLeave(discard)
++onBeforeRouteUpdate(discard)
++function beforeUnload(e:BeforeUnloadEvent){if(dirty.value){e.preventDefault();e.returnValue=''}}
++onMounted(()=>window.addEventListener('beforeunload',beforeUnload))
++onUnmounted(()=>window.removeEventListener('beforeunload',beforeUnload))
++async function replaceSource(data:Data,rebase=false){
++ if(!await discard())return
++ if(rebase)base.value=baseOf(props.device,props.config)
++ loadConfig(data);dirty.value=!rebase
++}
+ const newName=ref(''),newGroup=ref(''),newTags=ref('')
++watch([()=>props.device.Revision,()=>props.device.Digest],invalidate)
+ watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName,newGroup,newTags],invalidate,{deep:true})
+ async function rename(){
+  const changes=[]
+  for(const id of selected.value){
+   const d=await current(id)
+   const name=newName.value.replace(/\{(clientID|label|group|user)\}/g,(_match,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||''))
+-  changes.push({...baseOf(d,d.Config),Label:name||d.Label,Group:newGroup||d.Group,Tags:newTags?newTags.split(',').map(s=>s.trim()).filter(Boolean):d.Tags})
++  changes.push({...baseOf(d,d.Config),Label:name||d.Label,Group:newGroup.value||d.Group,Tags:newTags.value?newTags.value.split(',').map(s=>s.trim()).filter(Boolean):d.Tags})
+  }
+  await preview(changes)
+ }
+@@ -172,12 +211,12 @@ function loadConfig(data:Data){
+ }
+ async function saveDraft(){
+  await request('tools?op=draft&id='+props.device.ID,'POST',JSON.parse(await parse()))
+- notice.value=t('已暂存，未下发','Draft saved without applying')
++ dirty.value=false;notice.value=t('已暂存，未下发','Draft saved without applying')
+ }
+ async function loadDraft(){
+  const cfg=await request<Data>('tools?op=draft&id='+props.device.ID)
+  if(!cfg)throw Error(t('暂无草稿','No draft'))
+- loadConfig(cfg)
++ await replaceSource(cfg)
+ }
+ function parse(){return request<string>('tools?op=convert','POST',{Format:format.value,Text:source.value})}
+ function changeFormat(f:string){run(async()=>{
+@@ -187,7 +226,7 @@ function changeFormat(f:string){run(async()=>{
+ })}
+ function loadFile(e:Event){
+  const file=(e.target as HTMLInputElement).files?.[0];if(!file)return
+- run(async()=>{source.value=await file.text();format.value=(file.name.split('.').pop()||'json').replace('yml','yaml')})
++ run(async()=>{if(!await discard())return;source.value=await file.text();dirty.value=true;format.value=(file.name.split('.').pop()||'json').replace('yml','yaml')})
+ }
+ async function backup(){
+  const data=await request('tools?op=backup')
+@@ -206,6 +245,7 @@ function diff(a:any,b:any,path=''):string[]{
+ }
+ async function preview(items:Data[]){
+  invalidate()
++ const seq=generation
+  const edits=await request<Data[]>('tools?op=preview','POST',items)
+  const rows=[]
+  for(const edit of edits){
+@@ -215,10 +255,13 @@ async function preview(items:Data[]){
+  const delta=diff(before,after)
+  rows.push({id:d.ID,name:d.Label||d.ClientID,rev:edit.Revision,diff:delta.join('\n'),restart:delta.some(s=>s.startsWith('/Config/common')&&!s.includes('adminConflictPolicy'))})
+  }
+- links.value=await request<Data[]>('tools?op=dependencies','POST',edits)
++ const dependencies=await request<Data[]>('tools?op=dependencies','POST',edits)
++ if(generation!==seq)throw Error(t('内容已改变，请重新预览','Changed during preview. Preview again.'))
++ links.value=dependencies
+  changes.value=rows;pending.value=JSON.parse(JSON.stringify(edits))
+ }
+ async function build(){
++ if(outdated.value)throw Error(t('当前配置已更新，请先保存草稿并载入期望配置。','Settings changed. Save a draft and reload desired settings.'))
+  let edits:Data[]=[]
+  if(mode.value==='backup'){
+  const rows=JSON.parse(source.value) as Data[]
+@@ -255,8 +298,9 @@ async function build(){
+ }
+ async function apply(){
+  const edits=pending.value
++ if(!edits.length||outdated.value)throw Error(t('请刷新并重新预览','Refresh and preview again'))
+  await request('tools?op=apply','POST',edits)
+- invalidate();emit('saved',edits)
++ dirty.value=false;invalidate();emit('saved',edits)
+ }
+ async function openForm(){
+  const cfg=JSON.parse(await parse())
+@@ -273,7 +317,7 @@ async function openForm(){
+ }
+ function setCommon(c:Data){
+  if(!visual.value)return
+- visual.value.common=c;format.value='json';source.value=JSON.stringify(visual.value,null,2)
++ dirty.value=true;notice.value='';visual.value.common=c;format.value='json';source.value=JSON.stringify(visual.value,null,2)
+ }
+ async function exportSafe(){
+  const Config=await request('tools?op=redact','POST',JSON.parse(await parse()))
+@@ -283,7 +327,9 @@ async function library(action:string){
+  const options=action==='list'?undefined:{Name:templateName.value,Remove:action==='remove',Config:action==='save'?JSON.parse(await parse()):undefined}
+  templates.value=await request('tools?op=templates',options?'POST':'GET',options)
+ }
+-function preset(name:string){
++async function preset(name:string){
++ if(!await discard())return
++ dirty.value=false
+  const low=['OpenWrt','low'].includes(name)
+  const cfg:Data={interval:low?60:15,visitors:[],proxies:[]}
+  if(name==='HTTP')cfg.proxies=[{name:'web-{clientID}',type:'http',customDomains:['{clientID}.example.org'],localPort:80}]
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index f80798c..87e649b 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -175,7 +175,7 @@
+             <div class="line mapping-row" v-for="(entry,index) in config[kind]" :key="entry.name">
+               <div><b>{{entry.name}}</b> <span class="protocol">{{entry.type.toUpperCase()}}</span>
+                 <small>{{address(entry,kind)}}</small>
+-                <small v-if="kind==='proxies'&&device.Traffic?.[entry.name]">{{t('连接','Connections')}} {{device.Traffic[entry.name].Connections}} · ↓ {{bytes(device.Traffic[entry.name].In)}} ↑ {{bytes(device.Traffic[entry.name].Out)}}</small>
++                <small v-if="kind==='proxies'&&device.Traffic?.[entry.name]">{{t('连接','Connections')}} {{device.Traffic[entry.name].Connections}} · ↓ {{formatFileSize(device.Traffic[entry.name].In)}} ↑ {{formatFileSize(device.Traffic[entry.name].Out)}}</small>
+               </div>
+               <span class="phase" :class="phase(entry,kind).tone">{{phase(entry,kind).label}}</span>
+               <div>
+@@ -209,6 +209,9 @@
+        <select v-model="target"><option v-for="d in list.filter(x=>x.ID!==id)" :value="d.ID" :key="d.ID">{{d.Label||d.ClientID}} · {{d.ClientID}}</option></select>
+       </div>
+       <div v-else-if="mode==='edit'">
++        <div class="presets" v-if="kind==='proxies'&&index<0">
++          <button v-for="p in presets" :key="p[0]" type="button" @click="preset(p)">{{p[0]}}</button>
++        </div>
+         <p v-if="index>=0">{{t('切换协议将清除表单中的原协议参数。改名后请同步检查 Visitor 引用。','Changing protocol resets the protocol fields. Check visitor references when renaming.')}}</p>
+         <div class="fields">
+           <label>{{t('名称','Name')}}<input v-model.trim="form.name"></label>
+@@ -228,6 +231,7 @@
+           </template>
+           <label v-if="privateTypes.includes(form.type)">{{t('共享密钥','Shared key')}}<input v-model="form.secretKey" type="password" autocomplete="new-password"></label>
+         </div>
++        <p v-if="portNote" role="status" class="port-note">{{portNote}}</p>
+         <details><summary>{{t('更多配置字段','All options')}}</summary>
+  <OptionFields v-if="extra" :schema="schema" :fields="fields" :kind="kind" :value="extra" root @change="advanced=JSON.stringify($event,null,2)"/>
+  </details>
+@@ -236,19 +240,22 @@
+         <small>{{t('支持 transport、healthCheck、plugin 等官方字段。插件需在客户端 adminPlugins 允许列表内。','Supports transport, healthCheck, plugin and other official fields. Plugins require local approval in adminPlugins.')}}</small>
+       </div>
+       <p v-else>{{question}}</p>
++      <p v-if="warning" class="port-note" role="alert">{{warning}}</p>
+       <el-alert v-if="problem" :title="problem" type="error" :closable="false"/>
+       <template #footer>
+         <el-button :disabled="saving" @click="open=false">{{t('取消','Cancel')}}</el-button>
+-        <el-button type="primary" :loading="saving" @click="save">{{t('确认保存','Save changes')}}</el-button>
++        <el-button type="primary" :loading="saving" @click="save">{{warning?t('确认影响并保存','Accept impact and save'):t('确认保存','Save changes')}}</el-button>
+       </template>
+     </el-dialog>
+   </section>
+ </template>
+ 
+ <script setup lang="ts">
+-import {ref,computed,onMounted,onUnmounted} from 'vue'
+-import {useRoute,useRouter} from 'vue-router'
++import {ref,computed,onMounted,onUnmounted,watch} from 'vue'
++import {ElMessageBox} from 'element-plus'
++import {useRoute,useRouter,onBeforeRouteLeave,onBeforeRouteUpdate} from 'vue-router'
+ import {request,t,identity,message} from '../api/admin'
++import {formatFileSize} from '../utils/format'
+ import {devicePath,sectionKey,progress,nameOf,facets,delayed} from '../api/directory'
+ import {status,reason} from '../api/fleet'
+ import TaskDesk from './TaskDesk.vue'
+@@ -435,6 +442,32 @@ onMounted(()=>{
+  refresh(true);timer=window.setInterval(()=>refresh(),4000)})
+ onUnmounted(()=>{generation++;clearInterval(timer)})
+ 
++const warning=ref(''),inventory=ref<Record<string,any>>()
++const presets=computed<[string,string,number][]>(()=>[
++ ['SSH','tcp',22],[t('远程桌面','RDP'),'tcp',3389],['HTTP','http',80],['HTTPS','https',443],
++ ['TCP','tcp',0],['UDP','udp',0],['STCP','stcp',22],['SUDP','sudp',0],['XTCP','xtcp',22],['TCPMUX','tcpmux',80],[t('自定义','Custom'),'tcp',0]
++])
++function preset(p:[string,string,number]){
++ form.value.type=p[1];changeType()
++ if(p[2])form.value.localPort=p[2]
++ if(['tcp','udp'].includes(p[1]))form.value.remotePort=0
++}
++const portNote=computed(()=>{
++ const f=form.value,v=inventory.value
++ if(kind.value!=='proxies'||!['tcp','udp'].includes(f.type)||f.remotePort==null)return ''
++ const port=Number(f.remotePort)
++ if(port===0)return t('由服务端分配，启动后显示实际端口。','Assigned on start. The runtime port appears after registration.')
++ if(!Number.isInteger(port)||port<1||port>65535)return t('端口必须为 0 至 65535','Port must be 0–65535')
++ if(!v)return t('保存前由服务端校验端口','Server validation runs before saving')
++ if(v[f.type]?.includes(port))return t('服务端保留端口','Reserved server port')
++ if(v.allowed.length&&!v.allowed.some(([a,b]:number[])=>port>=a&&port<=b))return t('不在允许端口范围内','Outside allowed ranges')
++ const holders=v.owners.filter((x:Record<string,any>)=>x.Port===port&&(x.Type===f.type||!x.Type)&&!(x.ID===id.value&&(!x.Type||x.Name===config.value.proxies[index.value]?.name)))
++ if(holders.length)return t('已占用或预留 · ','Claimed or reserved · ')+holders.map((x:Record<string,any>)=>{
++  const d=list.value.find(d=>d.ID===x.ID)
++  return [d?nameOf(d):x.ID,x.Name,d&&!d.Online?t('离线','Offline'):'',x.Group].filter(Boolean).join(' / ')
++ }).join(', ')
++ return t('未发现受管配置冲突，保存时复核监听和配额。','No managed conflict. Listeners and limits are checked at save time.')
++})
+ const privateTypes=['stcp','sudp','xtcp']
+ const kind=ref<Kind>('proxies'),index=ref(-1)
+ const protocols=computed(()=>kind.value==='visitors'?privateTypes:['tcp','udp','http','https','tcpmux',...privateTypes])
+@@ -443,6 +476,7 @@ const domains=ref(''),advanced=ref('{}'),form=ref<Entry>({name:'',type:'tcp'})
+ let pending:Config|undefined,undo=false
+ const copy=():Config=>JSON.parse(JSON.stringify(config.value))
+ function show(m:string,t:string){
++  warning.value=''
+   mode.value=m;title.value=t;problem.value='';open.value=true
+   label.value=device.value?.Label||'';group.value=device.value?.Group||''
+   tags.value=(device.value?.Tags||[]).join(', ')
+@@ -467,6 +501,8 @@ function changeType(){
+   domains.value='';advanced.value='{}'
+ }
+ function edit(k:Kind,i:number){
++  inventory.value=undefined
++  if(k==='proxies')request<Record<string,any>>('tools?op=ports').then(v=>inventory.value=v).catch(()=>{})
+   show('edit',(i<0?t('新增','New '):t('编辑','Edit'))+(k==='proxies'?t('代理映射','Proxies'):' Visitor'))
+   kind.value=k;index.value=i
+   form.value={name:'',type:protocols.value[0]}
+@@ -488,6 +524,22 @@ function transfer(k:Kind,i:number){
+  show('move',t('迁移','Move')+' · '+config.value[k][i].name)
+  kind.value=k;index.value=i;target.value=''
+ }
++watch([form,advanced,domains,target,group,label,tags,interval],()=>warning.value='',{deep:true})
++async function guard(){
++ if(!open.value)return true
++ if(saving.value)return false
++ try{await ElMessageBox.confirm(t('离开将放弃当前编辑，是否继续？','Discard this edit and leave?'),t('未保存的修改','Unsaved changes'),{type:'warning'});return true}catch{return false}
++}
++onBeforeRouteLeave(guard)
++onBeforeRouteUpdate(guard)
++async function preflight(edits:Record<string,any>[]){
++ await request('tools?op=preview','POST',edits)
++ const dependencies=await request<Record<string,any>[]>('tools?op=dependencies','POST',edits)
++ const affected=dependencies.filter(x=>!x.Ready&&x.ID!==id.value||!x.Ready&&kind.value==='proxies'&&mode.value!=='settings')
++ const note=affected.length?t('请核对未匹配的 Visitor 依赖 · ','Review unresolved Visitor references · ')+affected.map(x=>x.Name+' → '+x.Target).join(', '):''
++ if(note&&note!==warning.value){warning.value=note;return false}
++ return true
++}
+ async function save(){
+   if(!device.value||saving.value)return
+   saving.value=true
+@@ -502,8 +554,10 @@ async function save(){
+       if(/__FRP_(LOCAL|KEEP)_SECRET__/.test(JSON.stringify(item)))throw Error(t('请在目标设备重新输入凭据后再移除源条目。','Re-enter credentials on the destination before removing the source.'))
+       dst.Config[kind.value]=[...(dst.Config[kind.value]||[]),item]
+       const change=(d:Device,c:Config)=>({ID:d.ID,Revision:d.Revision,Digest:d.Digest,Label:d.Label,Group:d.Group,Tags:d.Tags,Config:c})
+-      await request('tools?op=apply','POST',[change(src,c),change(dst,dst.Config)])
+-      open.value=false;await refresh(true);return
++      const edits=[change(src,c),change(dst,dst.Config)]
++      if(!await preflight(edits))return
++      await request('tools?op=apply','POST',edits)
++      open.value=false;afterBatch(edits);return
+     }
+     if(mode.value==='settings')c.interval=interval.value
+     if(mode.value==='edit'){
+@@ -515,7 +569,9 @@ async function save(){
+       if(index.value<0)c[kind.value].push(entry)
+       else c[kind.value][index.value]=entry
+     }
+-    await request('devices?id='+id.value,'PUT',{Revision:device.value.Revision,Digest:device.value.Digest,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value,Tags:tags.value.split(',').map(k=>k.trim()).filter(Boolean)})
++    const edit={ID:id.value,Revision:device.value.Revision,Digest:device.value.Digest,Config:undo?undefined:c,Undo:undo,Label:label.value,Group:group.value,Tags:tags.value.split(',').map(k=>k.trim()).filter(Boolean)}
++    if(!await preflight([edit]))return
++    await request('devices?id='+id.value,'PUT',edit)
+     open.value=false
+     await refresh(true)
+   }catch(e){problem.value=String(e)}
+@@ -523,6 +579,10 @@ async function save(){
+ }
+ </script>
+ <style scoped>
++.presets{display:flex;gap:6px;flex-wrap:wrap}
++.presets button{cursor:pointer;border:1px solid var(--edge);background:var(--surface);color:var(--sub);padding:6px 10px;border-radius:var(--control)}
++.presets button:hover{background:var(--tint);color:var(--accent)}
++.port-note{border-radius:8px;padding:10px 12px;color:var(--sub);background:var(--soft);margin:10px 0}
+ .manage{color:var(--text-primary);max-width:1450px;margin:auto;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+ h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:19px}
+ small,p{display:block;color:var(--text-secondary);font-size:13px}

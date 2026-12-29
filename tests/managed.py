@@ -103,6 +103,11 @@ def browser_check():
         page.get_by_role("button", name="代理映射", exact=True).click()
         page.get_by_role("button", name="添加映射").click()
         form = page.get_by_role("dialog")
+        form.get_by_role("button",name="SSH",exact=True).click()
+        assert form.get_by_label("本地端口").input_value()=="22"
+        form.get_by_label("远程端口",exact=False).fill(str(int(ROOT.split(":")[-1])))
+        form.get_by_text("服务端保留端口",exact=True).wait_for()
+        form.get_by_role("button",name="自定义",exact=True).click()
         form.get_by_text("更多配置字段", exact=True).click()
         form.locator("summary").filter(has_text="plugin").first.click()
         plugin = form.locator("details").filter(has=page.locator("summary",has_text="plugin")).last
@@ -223,7 +228,12 @@ def browser_check():
             page.wait_for_function("() => document.querySelector('.desk textarea').value.includes('interval')")
             page.wait_for_timeout(250)
         assert json.loads(editor.input_value())["interval"] == 10
+        editor.fill(editor.input_value()+" ")
         button("版本历史")
+        page.get_by_role("button",name="继续编辑").click()
+        assert editor.input_value().endswith(" ")
+        button("版本历史")
+        page.get_by_role("button",name="放弃修改").click()
         page.wait_for_function("() => location.hash.includes('/config?') && location.hash.includes('view=history')")
         page.get_by_text("预览回滚", exact=False).first.click()
         page.get_by_role("button", name="确认应用", exact=False).wait_for()
@@ -1135,6 +1145,11 @@ def extended(entry,peer):
         page.get_by_role("button",name="qa",exact=True).wait_for(state="detached")
         for text in ("fallback","new-id"):
             page.locator(".desk label").filter(has_text=text).locator('input[type="checkbox"]').check()
+        with page.expect_response(lambda r:"op=preview" in r.url) as bulk:
+            click("校验并预览")
+        for edit in bulk.value.request.post_data_json:
+            original=call("/admin/devices?id="+edit["ID"]+"&config=1")[0]["Config"]
+            assert edit["Config"].get("common")==original.get("common")
         page.get_by_placeholder("批量名称",exact=False).fill("qa-{clientID}")
         click("仅预览批量改名")
         page.get_by_text('qa-fallback',exact=False).first.wait_for()
