@@ -1,0 +1,70 @@
+diff --git a/server/admin_directory_test.go b/server/admin_directory_test.go
+index cb67492..6b61d8a 100644
+--- a/server/admin_directory_test.go
++++ b/server/admin_directory_test.go
+@@ -37,6 +37,18 @@ func TestFleetSummaryAndRemoval(t *testing.T) {
+ 	d.disk.Info.Banned=true
+ 	remove(409)
+ 	d.disk.Info.Banned=false
++	h.rules=map[string]restriction{id:{Ports:[]int{8080}}}
++	remove(409)
++	delete(h.rules,id)
++	other:=&device{}
++	other.disk.Info.User="lab"
++	other.disk.Config.Visitors=[]json.RawMessage{[]byte(`{"serverName":"web","type":"stcp"}`)}
++	h.items["visitor"]=other
++	remove(409)
++	delete(h.items,"visitor")
++	w:=httptest.NewRecorder()
++	h.forget(w,d,"wrong-id")
++	if w.Code!=409 {t.Fatal("identity confirmation ignored")}
+ 	remove(200)
+ 	if h.items[id]!=nil { t.Fatal("binding retained") }
+ }
+diff --git a/web/frps/src/api/directory.ts b/web/frps/src/api/directory.ts
+index b476810..ca9e130 100644
+--- a/web/frps/src/api/directory.ts
++++ b/web/frps/src/api/directory.ts
+@@ -8,7 +8,7 @@ export function devicePath(id:string,key='summary'){
+ }
+ export const nameOf=(d:Data)=>d.Label||d.Host||d.ClientID
+ export function delayed(d:Data){
+- return !!d.Online&&!!d.Last&&Date.now()/1000-d.Last>3*Math.max(d.Interval||15,d.Directory?.LowPower?60:15)
++ return !!d.Online&&!!d.Last&&Date.now()/1000-d.Last>3*Math.max(d.Interval||15,d.Directory?.LowPower?60:20)
+ }
+ export function facets(d:Data){
+  const a=d.Directory||{}, stale=delayed(d)
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 80c3087..28d9aad 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -314,15 +314,16 @@ async function apply(){
+  dirty.value=false;invalidate();emit('saved',edits)
+ }
+ async function openForm(){
+- const cfg=JSON.parse(await parse())
++ const before=source.value,cfg=JSON.parse(await parse())
+  const schema=(await request<Data>('tools?op=schema')).frpc
++ if(before!==source.value)throw Error(t('内容已改变，请重新打开表单','Content changed. Reopen the form.'))
+  const opts:Data={}
+  for(const k of ['auth','log','transport','webServer','metricsServer','featureGates','virtualNet','metadatas','adminServerPin','loginFailExit','adminConfirmSeconds','adminFallbacks'])opts[k]=schema[k]
+  const fields:Data={}
+  for(const k of ['clientID','user','serverAddr','serverPort','adminLowPower','adminCredential','start','dnsServer','udpPacketSize','natHoleStunServer'])fields[k]=schema[k]
+  fields.logLevel='string';delete opts.log.level
+  fields.transport={}
+- for(const k of Object.keys(cfg.common.transport)){fields.transport[k]=opts.transport[k];delete opts.transport[k]}
++ for(const k of Object.keys(cfg.common.transport||{})){fields.transport[k]=opts.transport[k];delete opts.transport[k]}
+  commonFields.value={...fields,options:opts}
+  visual.value=cfg
+ }
+diff --git a/web/frps/src/views/FleetActivity.vue b/web/frps/src/views/FleetActivity.vue
+index 224ced3..f1a6e89 100644
+--- a/web/frps/src/views/FleetActivity.vue
++++ b/web/frps/src/views/FleetActivity.vue
+@@ -62,5 +62,5 @@ onMounted(()=>{load();timer=window.setInterval(load,5000)})
+ onUnmounted(()=>clearInterval(timer))
+ </script>
+ <style scoped>
+-.row div{flex:1 1 270px}small{display:block;color:var(--muted);margin-top:4px}
++.row div{flex:1 1 270px;overflow-wrap:anywhere}.row a{margin-right:10px}small{display:block;color:var(--muted);margin-top:4px}
+ </style>

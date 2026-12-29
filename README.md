@@ -5,23 +5,24 @@
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.7](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.7) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.8](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.8) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
-这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“全部客户端”查看。
+这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“客户端管理”查看。
 
-[第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md)
+[第四期客户端管理指南](docs/phase4-guide.md) · [R48–R67 需求与验收](docs/phase4.md) · [第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md)
 
-## [面板导航](docs/phase3-guide.md#面板导航)
+## [面板导航](docs/phase4-guide.md)
 
-从 admin.6 开始，服务端配置、设备管理、注册、批量模板、账号与审计均有独立地址。旧的 `#/manage?tab=server` 自动转到 `#/server/config`，管理已注册客户端请进入 `#/devices/summary`。设备页可按名称、分组、标签、地址或系统切换设备。仅更新 frps 即可使用新版界面，admin.5 客户端可继续使用。
+admin.8 将普通连接、受管设备和离线记录汇总到「客户端管理」`#/clients`。进入设备后可独立查看概览、映射、Visitor、监控、日志、配置、任务及设置。批量管理、配置模板、任务中心、日志与告警有独立主菜单。原有设备链接保持兼容，仅更新 frps 即可使用新界面。可选的远程升级需要在客户端宿主机[单独授权](docs/phase4-guide.md#可选的-linux-升级服务)。
 
-admin.7 统一了登录页、导航、列表、图表与配置编辑器的浅色和深色主题。蓝色箭头表示流入，绿色箭头表示流出。手机上可在配置编辑器中点“全屏”，完成后点“收起”。以下截图来自 [GitHub Actions 浏览器测试](https://github.com/dixtdf/frp-admin/actions/runs/52292772546)，使用测试设备和示例配置。
+面板统一了登录页、导航、列表、图表与配置编辑器的浅色和深色主题。蓝色箭头表示流入，绿色箭头表示流出。手机上可在配置编辑器中点“全屏”，完成后点“收起”。以下截图来自 [GitHub Actions 浏览器测试](https://github.com/dixtdf/frp-admin/actions/runs/52450775932)，使用测试设备和示例配置。
 
 | 页面 | 预览 |
 | --- | --- |
 | 登录与概览 | [登录](docs/login.png) · [服务概览](docs/overview.png) · [手机概览](docs/overview-mobile.png) |
 | 服务端管理 | [浅色](docs/server.png) · [深色](docs/server-dark.png) · [手机配置](docs/server-mobile.png) |
-| 客户端 | [列表](docs/clients.png) · [详情](docs/client-detail.png) · [日志与告警](docs/monitor.png) |
+| 客户端 | [列表](docs/clients.png) · [手机](docs/clients-mobile.png) · [详情](docs/client-detail.png) · [日志与告警](docs/monitor.png) |
+| 全局记录 | [任务中心](docs/tasks.png) · [日志与告警](docs/events.png) |
 | 代理映射 | [全局映射](docs/proxies.png) · [详情与流量](docs/proxy-detail.png) · [手机管理](docs/mobile.png) |
 
 ![frpc 代理映射管理页面](docs/devices.png)
@@ -78,7 +79,7 @@ transport.tls.useSystemCa = true
 ## 运行和安全边界
 
 - frps 需要启用 Dashboard，设置非空用户名、密码及 frp Token 或 OIDC。会话保存在内存中，重启后重新登录。浏览器采用表单登录，6 次失败后该来源暂停 1 分钟。未为管理员启用 TOTP 时，旧 API 与 /metrics 支持主动发送 Basic 凭据，不发浏览器挑战。
-- 增强版 frpc 需要稳定的 clientID（full 可自动生成）和 TLS 身份校验（指纹、系统 CA 或私有 CA）。未满足条件时检查“全部客户端”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
+- 增强版 frpc 需要稳定的 clientID（full 可自动生成）和 TLS 身份校验（指纹、系统 CA 或私有 CA）。未满足条件时检查“客户端管理”。设备密钥默认放在配置文件旁，后缀 .device。目录需可写。初次绑定前须保证注册凭据和 ID 分配可信。
 - 只有可信管理员应能访问面板。管理员可以创建通向客户端可达服务的映射。使用最小权限运行 frpc，限制网络、文件和端口访问。服务端记录含代理密钥等敏感配置，以本地 JSON 存储。保护并备份设备目录及客户端密钥。密钥遗失后先停用旧凭据，核实身份再进行人工恢复。
 - full 模式会接管并重写客户端独立配置文件，默认服务端优先。merge 保留原有本地配置与 Store，远程条目以增量方式合并，同名项会被拒绝。local 禁止受管。两端各保留 30 份历史。单设备保存请求上限 96 KiB，单设备上限 256 条受管项。
 - 按当前版本的配置类型生成表单，覆盖 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP、XTCP 和三类 Visitor。点击“更多配置字段”展开插件、健康检查和传输等选项，或直接填写官方结构化 JSON，例如 `{"transport":{"useEncryption":true,"useCompression":true}}`。插件默认关闭，确有需要时在 frpc 顶层逐项允许，例如 `adminPlugins = ["http2http"]`。文件服务、Socket、插件证书和密钥路径还须在 frpc 顶层 `adminPluginPaths` 列出规范绝对路径，例如 `adminPluginPaths = ["/srv/public"]`。授权目录及其中的符号链接都应可信，限制进程权限。获准插件的其他参数由管理员控制。VirtualNet 仍要求官方运行环境。
@@ -93,11 +94,11 @@ transport.tls.useSystemCa = true
 ```sh
 docker run -d --name frps --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frps:v0.72.1-admin.7 -c /etc/frp/frps.toml
+  ghcr.io/dixtdf/frps:v0.72.1-admin.8 -c /etc/frp/frps.toml
 
 docker run -d --name frpc --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frpc:v0.72.1-admin.7 -c /etc/frp/frpc.toml
+  ghcr.io/dixtdf/frpc:v0.72.1-admin.8 -c /etc/frp/frpc.toml
 ```
 
 ## 构建和发布
@@ -106,4 +107,4 @@ docker run -d --name frpc --network host --restart unless-stopped \
 
 - [Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml) 在主分支和 PR 上按 upstream.json 检验基线与有序补丁，运行 Go、前端、浏览器和转发测试。
 - [Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml) 每天 UTC 03:17 或手动检查官方稳定版。记录 tag 解析的 commit，重新验证并使用官方交叉编译矩阵和打包布局，逐一比对官方归档清单、包内文件与 SHA256。candidate 模式仅构建验证。补丁冲突或缺少目标平台阻止新版发布。
-- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=7` 可在已有官方基线的基础上发布 `v0.72.1-admin.7`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
+- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=8` 可在已有官方基线的基础上发布 `v0.72.1-admin.8`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。

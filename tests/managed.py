@@ -373,6 +373,7 @@ def browser_check():
         page.wait_for_function("() => document.querySelector('.enrollment textarea')?.value.includes('serverPort = 17000')")
         template=page.locator(".enrollment textarea").input_value()
         assert "7400" not in template and "webServer" not in template and "integration" not in template
+        assert not page.locator(".picker,.server-page,.device-tabs").count()
         button("复制配置")
         source=page.locator(".enrollment select")
         source.select_option(label=source.locator("option").filter(has_text="node0").inner_text())
@@ -382,7 +383,7 @@ def browser_check():
         assert copied["proxies"] and all(p["enabled"] is False for p in copied["proxies"])
         assert all(not p.get("remotePort") and not p.get("secretKey") for p in copied["proxies"])
         assert not page.locator('.desk input[type="checkbox"]:checked').count()
-        assert not page.locator(".picker,.server-page,.device-tabs").count()
+        assert page.locator(".picker").count()==1 and not page.locator(".server-page,.device-tabs").count()
         print("OK: scoped server navigation, legacy bookmarks, history, device switching and enrollment")
         page.goto(ROOT + "/static/#/clients")
         page.goto(ROOT + "/static/#/manage?key=unknown-node")
