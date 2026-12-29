@@ -1,0 +1,474 @@
+diff --git a/client/admin.go b/client/admin.go
+index 1bb9991..6e401b1 100644
+--- a/client/admin.go
++++ b/client/admin.go
+@@ -234,6 +234,7 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 			interval = time.Duration(s.common.AdminInterval) * time.Second
+ 		}
+ 	}
++	var upgrade *admin.Command
+ 	registered := false
+ 	event := "authenticated"
+ 	period := 2 * time.Second
+@@ -246,6 +247,17 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 	defer tick.Stop()
+ 	for {
+ 		now := time.Now()
++  if upgrade!=nil {
++   if result:=queueUpgrade(*upgrade,s.common.AdminMode,r.Digest); result!="" {
++    r.Error=result
++    if result=="confirmed" {
++     r.Applied,r.Error=upgrade.Version,""
++     r.Local,r.Digest,_=snapshot(s.configFilePath,s.common)
++    }
++    upgrade=nil
++    next=time.Time{}
++   }
++  }
+ 		states := []admin.Status{}
+ 		for _, p := range ctl.pm.GetAllProxyStatus() {
+ 			reason := ""
+@@ -386,7 +398,20 @@ func (ctl *Control) manage(s *Service, in <-chan admin.Command) {
+ 					_ = ctl.msgDispatcher.SendAdmin(&admin.Report{Sequence: r.Sequence, Attempt: r.Attempt, Applied: r.Applied, Stage: stage, RunningDigest: r.RunningDigest})
+ 				}
+ 				progress("received")
+-				if cmd.Action == "restart" {
++				upgrade=nil
++    if cmd.Action=="upgrade" {
++     result:=queueUpgrade(cmd,s.common.AdminMode,r.Digest)
++     if result=="" {
++      progress("reconnecting")
++      upgrade=&cmd
++     } else if result=="confirmed" {
++      r.Applied,r.Error=cmd.Version,""
++      r.Local,r.Digest,_=snapshot(s.configFilePath,s.common)
++     } else {r.Error=result}
++     next=time.Time{}
++     continue
++    }
++    if cmd.Action == "restart" {
+ 					receipt := path + ".restart"
+ 					version := strconv.FormatUint(cmd.Version, 10)
+ 					if done, _ := os.ReadFile(receipt); string(done) != version {
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index 98f080f..590cd81 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -38,7 +38,8 @@ func platformInfo(mode string) *admin.Platform {
+ 		p.LuCI = read("/usr/share/frp-admin/luci.version")
+ 	}
+ 	p.Package = read("/usr/share/frp-admin/frpc.version")
+-	return p
++	if upgradeEnabled(*p) { p.Capabilities=append(p.Capabilities,"upgrade") }
++ return p
+ }
+ func (s *Service) localState(online bool, event string) {
+ 	if os.Getenv("FRP_ADMIN_STATUS") == "" {
+diff --git a/client/admin_upgrade.go b/client/admin_upgrade.go
+new file mode 100644
+index 0000000..ec68221
+--- /dev/null
++++ b/client/admin_upgrade.go
+@@ -0,0 +1,54 @@
++// frp-admin extensions, Apache-2.0
++package client
++
++import (
++ "encoding/json"
++ "os"
++ "path/filepath"
++ "runtime"
++ "time"
++
++ "github.com/fatedier/frp/pkg/admin"
++)
++
++func upgradeEnabled(p admin.Platform) bool {
++ dir:=os.Getenv("FRP_ADMIN_UPGRADE_DIR")
++ if runtime.GOOS!="linux" || p.Manager!="" || p.Mode!="full" || !filepath.IsAbs(dir) ||
++    os.Getenv("FRP_ADMIN_STATUS")!=filepath.Join(dir,"status.json") { return false }
++ info,err:=os.Stat(dir)
++ return err==nil && info.IsDir() && info.Mode().Perm()&0077==0
++}
++
++type upgradeRequest struct {
++ admin.Upgrade
++ From, Arch, Base string
++ Created int64
++}
++
++// Only the locally installed supervisor can install an official release.
++// The controller cannot specify paths, URLs, scripts, unit names or arguments.
++func queueUpgrade(cmd admin.Command, mode, base string) string {
++ p:=platformInfo(mode)
++ u:=cmd.Upgrade
++ if !upgradeEnabled(*p) || u==nil || cmd.Version!=u.Revision || base=="" || cmd.BaseDigest!=base ||
++    (admin.BuildRevision!=u.Tag && !u.NewerThan(admin.BuildRevision)) { return "upgrade not approved" }
++ dir:=os.Getenv("FRP_ADMIN_UPGRADE_DIR")
++ var res struct{ admin.Upgrade; State string }
++ if b,e:=os.ReadFile(filepath.Join(dir,"result.json"));e==nil && json.Unmarshal(b,&res)==nil && res.Upgrade==*u {
++  if res.State=="confirmed" && admin.BuildRevision==u.Tag {return "confirmed"}
++  if res.State=="rollback" {return "upgrade rolled back"}
++  return "upgrade failed"
++ }
++ file:=filepath.Join(dir,"request.json")
++ if b,e:=os.ReadFile(file);e==nil {
++  var req upgradeRequest
++  if json.Unmarshal(b,&req)!=nil || req.Upgrade!=*u || req.Base!=base {return "upgrade file busy"}
++  if time.Now().Unix()-req.Created>480 {return "upgrade failed"}
++  return ""
++ } else if !os.IsNotExist(e) || admin.BuildRevision==u.Tag {return "upgrade not approved"}
++ arch:=runtime.GOARCH
++ if arch=="arm" && p.Architecture=="arm_hf" {arch=p.Architecture}
++ b,_:=json.Marshal(upgradeRequest{*u,admin.BuildRevision,arch,base,time.Now().Unix()})
++ if admin.Replace(file,b)!=nil {return "cannot stage upgrade"}
++ return ""
++}
+diff --git a/pkg/admin/local_status.go b/pkg/admin/local_status.go
+index a56d638..8e661e2 100644
+--- a/pkg/admin/local_status.go
++++ b/pkg/admin/local_status.go
+@@ -11,6 +11,7 @@ import (
+ 
+ // Write the local procd status to tmpfs, never the persistent config directory.
+ type LocalStatus struct {
++	Build      string `json:"build"`
+ 	Label      string   `json:"label,omitempty"`
+ 	Online     bool     `json:"online"`
+ 	Registered bool     `json:"registered"`
+@@ -40,6 +41,7 @@ func StoreStatus(s LocalStatus, event string) {
+ 		events = append(events, time.Now().Format(time.RFC3339)+" "+event)
+ 		events = events[max(0, len(events)-32):]
+ 	}
++	s.Build = BuildRevision
+ 	s.Events = events
+ 	s.Uptime = int64(time.Since(started).Seconds())
+ 	data, _ := json.Marshal(s)
+diff --git a/pkg/admin/model.go b/pkg/admin/model.go
+index 68901ee..66a2d78 100644
+--- a/pkg/admin/model.go
++++ b/pkg/admin/model.go
+@@ -23,6 +23,7 @@ type Diagnostic struct {
+ type Command struct {
+ 	Check              *Diagnostic `json:",omitempty"`
+ 	Action, PendingKey string
++	Upgrade            *Upgrade `json:",omitempty"`
+ 	Label              string
+ 	Accepted           bool
+ 	BaseDigest         string
+diff --git a/pkg/admin/upgrade.go b/pkg/admin/upgrade.go
+new file mode 100644
+index 0000000..079f095
+--- /dev/null
++++ b/pkg/admin/upgrade.go
+@@ -0,0 +1,27 @@
++// frp-admin extensions, Apache-2.0
++package admin
++
++import (
++ "regexp"
++ "strconv"
++ "strings"
++)
++
++type Upgrade struct {
++ Tag, Digest string
++ Revision uint64
++}
++
++var buildPattern = regexp.MustCompile(`^v([0-9]{1,8})\.([0-9]{1,8})\.([0-9]{1,8})(-admin\.([1-9][0-9]{0,7}))?$`)
++var archiveHash = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
++
++func (u Upgrade) NewerThan(build string) bool {
++ a, b := buildPattern.FindStringSubmatch(u.Tag), buildPattern.FindStringSubmatch(build)
++ if len(a)==0 || len(b)==0 || !archiveHash.MatchString(u.Digest) || u.Revision==0 { return false }
++ for _, k := range []int{1,2,3,5} {
++  x,_ := strconv.Atoi(strings.TrimLeft(a[k],"0"))
++  y,_ := strconv.Atoi(strings.TrimLeft(b[k],"0"))
++  if x!=y { return x>y }
++ }
++ return false
++}
+diff --git a/pkg/admin/upgrade_test.go b/pkg/admin/upgrade_test.go
+new file mode 100644
+index 0000000..5670821
+--- /dev/null
++++ b/pkg/admin/upgrade_test.go
+@@ -0,0 +1,13 @@
++package admin
++import ("testing";"strings")
++
++func TestUpgradeOrder(t *testing.T) {
++ u:=Upgrade{Digest:"sha256:"+strings.Repeat("a",64),Revision:42}
++ for name,ok:=range map[string]bool{"v0.72.1-admin.10":true,"v0.73.0":true,"v0.72.1-admin.9":false,"v0.72.1":false,"v0.72.0-admin.20":false,"../frpc":false,"latest":false}{
++  u.Tag=name
++  if u.NewerThan("v0.72.1-admin.9")!=ok {t.Fatal(name)}
++ }
++ u.Tag="v0.73.0"
++ u.Digest="broken"
++ if u.NewerThan("v0.72.1") {t.Fatal("unverified digest")}
++}
+diff --git a/server/admin.go b/server/admin.go
+index 99ca7c9..3f23b0c 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -359,7 +359,10 @@ func (h *adminHub) serveControl(c *Control) {
+ 				d.live.States = *r.States
+ 			}
+ 		}
+-		var cmd admin.Command
++		if d.disk.upgrading() && time.Since(time.Unix(d.disk.Tasks[0].At,0))>=10*time.Minute {
++   h.progress(d,"failed","registration")
++  }
++  var cmd admin.Command
+ 		if d.check != nil {
+ 			cmd.Check = &d.check.probe
+ 		}
+@@ -378,6 +381,11 @@ func (h *adminHub) serveControl(c *Control) {
+ 					h.progress(d, "sent", "")
+ 				}
+ 				cmd.Action = t.Action
++    cmd.Upgrade = t.Upgrade
++    if cmd.Action=="upgrade" && (d.disk.Info.Platform==nil || !slices.Contains(d.disk.Info.Platform.Capabilities,"upgrade")) {
++     h.progress(d,"failed","not approved")
++     cmd.Action,cmd.Upgrade="",nil
++    }
+ 			}
+ 			cmd.PendingKey = d.disk.PendingKey
+ 			snapshot := h.effective(d)
+diff --git a/server/admin_binding.go b/server/admin_binding.go
+index 99aee0c..7f2d260 100644
+--- a/server/admin_binding.go
++++ b/server/admin_binding.go
+@@ -64,7 +64,7 @@ func (h *adminHub) reconcileSnapshot(v *record, r admin.Report) {
+ 		i.Synced = r.Applied
+ 	}
+ 	i.Drift = v.BaseDigest != r.Digest
+-	if !i.Drift || r.Trial != 0 || v.Config.Common == nil || r.RunningDigest == "" || r.Error != "" {
++	if v.upgrading() || !i.Drift || r.Trial != 0 || v.Config.Common == nil || r.RunningDigest == "" || r.Error != "" {
+ 		return
+ 	}
+ 	// A reconnect between committing a file and acknowledging the revision
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 027f676..bc2bd9a 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -22,6 +22,7 @@ type incident struct {
+ }
+ 
+ func (h *adminHub) enforce(id string, d *device) {
++	if d.disk.upgrading() { return }
+ 	next := h.exceeded(id)
+ 	if maps.Equal(next, h.blocked[id]) {
+ 		return
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 9720128..5ef8f41 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -15,6 +15,11 @@ type task struct {
+ 	At, Updated           int64
+ 	Action, State, Reason string
+ 	Steps                 []string
++	Upgrade               *admin.Upgrade `json:",omitempty"`
++}
++
++func (v record) upgrading() bool {
++ return len(v.Tasks)>0 && v.Tasks[0].Upgrade!=nil && !v.Tasks[0].finished()
+ }
+ 
+ func (t task) finished() bool {
+@@ -79,7 +84,11 @@ func (h *adminHub) taskReport(d *device, r admin.Report) {
+ 		}
+ 		h.progress(d, state, reason)
+ 	} else if r.Applied == r.Attempt {
+-		h.progress(d, "success", "")
++		if u:=v.Tasks[0].Upgrade; u!=nil && (v.Info.Platform==nil || v.Info.Platform.Build!=u.Tag || r.RunningDigest!=v.Info.Digest) {
++   h.progress(d,"failed","registration")
++   return
++  }
++  h.progress(d, "success", "")
+ 	} else if slices.Contains([]string{"received", "validating", "applying", "reconnecting"}, r.Stage) {
+ 		h.progress(d, r.Stage, "")
+ 	}
+@@ -99,6 +108,7 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 	var req struct{
+ 		Revision uint64
+ 		Confirm string
++		Tag, Digest string
+ 	}
+ 	if r.Method != "GET" && !parseBody(w, r, &req, 2048) {
+ 		return
+@@ -138,7 +148,11 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		fail(w, 409, "identity change pending")
+ 		return
+ 	}
+-	action := op
++	if v.upgrading() && time.Since(time.Unix(v.Tasks[0].At,0)) < 10*time.Minute && op!="ban" {
++  fail(w,409,"upgrade pending")
++  return
++ }
++ action := op
+ 	closeControl, immediate := false, false
+ 	switch op {
+ 	case "cancel":
+@@ -162,12 +176,26 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 			fail(w, 409, "review drift or task status")
+ 			return
+ 		}
+-		action = v.Tasks[0].Action
++		if v.Tasks[0].Upgrade!=nil {
++   fail(w,409,"check release again")
++   return
++  }
++  action = v.Tasks[0].Action
+ 		if !h.available(v, h.rules) || h.conflicts([]record{v}) {
+ 			fail(w, 409, "mapping name, port or domain conflict")
+ 			return
+ 		}
+-	case "reload":
++	case "upgrade":
++  p:=i.Platform
++  u:=admin.Upgrade{Tag:req.Tag,Digest:req.Digest,Revision:i.Revision+1}
++  if req.Confirm!=i.ClientID || p==nil || p.Mode!="full" || p.Manager!="" || i.OS!="linux" ||
++   !slices.Contains(p.Capabilities,"upgrade") || !u.NewerThan(p.Build) ||
++   !d.live.Online || i.Banned || i.Paused || i.Drift || d.live.Error!="" || i.Revision!=d.live.Applied ||
++   i.Digest=="" || d.live.RunningDigest!=i.Digest || (len(v.Tasks)>0 && !v.Tasks[0].finished()) {
++   fail(w,409,"upgrade unavailable")
++   return
++  }
++ case "reload":
+ 	case "pause", "resume":
+ 		i.Paused = op == "pause"
+ 	case "restart", "rotate":
+@@ -202,6 +230,7 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		v.Tasks = append([]task{v.Tasks[0], event}, v.Tasks[1:min(99, len(v.Tasks))]...)
+ 	} else {
+ 		v.begin(action)
++  if action=="upgrade" { v.Tasks[0].Upgrade=&admin.Upgrade{Tag:req.Tag,Digest:req.Digest,Revision:i.Revision} }
+ 		if immediate {
+ 			v.advance("success", "")
+ 		}
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index a346584..e5a308b 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -111,7 +111,7 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 		}
+ 		v := d.disk
+ 		i := &v.Info
+-		if i.Unbound || v.PendingKey != "" {
++		if i.Unbound || v.PendingKey != "" || v.upgrading() {
+ 			fail(w, 409, "device unavailable")
+ 			return
+ 		}
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index 4a7618f..883ed08 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -29,7 +29,7 @@ export function t(zh:string,en:string){return english.value?en:zh}
+ const messages:Record<string,string>={
+  'stop and unbind client before removal':'请先停用 frpc，解除绑定和禁止状态并核对 ClientID','clear device reservations first':'请先清除端口、域名和配额预留','visitor dependency exists':'仍有 Visitor 依赖此设备',
+  'client identity already reserved':'目标身份已被占用，请检查其他设备或待迁移记录','mapping name, port or domain conflict':'映射名、端口或域名冲突，请检查其他设备和服务端端口限制','local configuration changed; reload before replacing':'本地配置已变更，重新加载并核对差异后再提交','configuration changed or duplicate device':'版本已变更或设备重复，请刷新列表','configuration changed':'版本已变更，请刷新','reserved port or domain':'端口或域名已预留','reserved port':'端口已预留','reserved domain':'域名已预留','configuration too large':'配置超出容量限制','no previous revision':'没有可恢复的版本','unknown device':'设备不存在','unknown mapping':'映射不存在','invalid or oversized request':'请求字段有误或超出大小限制','secret required for new or renamed entry':'新增或改名时需重新输入凭据','missing local secret':'找不到原有本地凭据，请重新填写','invalid document or secret placeholder':'配置内容或凭据占位符无效','invalid format or fields':'格式或字段有误','standalone TOML, YAML or JSON required':'需要独立的 TOML、YAML 或 JSON 文件','full mode required':'请启用 full 完全托管模式','missing runtime settings':'缺少运行参数','configuration directory must be writable and support atomic replacement':'配置目录需要支持写入与原子替换，请检查容器目录挂载','confirm or revert pending trial':'请先确认或回滚正在试运行的配置','trial is not active':'试运行已结束或尚未启动','disk differs from running configuration':'磁盘与运行配置不一致，请先核对外部变更','configuration rolled back; publish a new revision':'已自动回滚，请修正配置后发布新版本','local configuration changed; reload and reconcile':'本地配置已变更，请重新加载并核对','file or privilege requires local approval':'文件路径或权限需本地授权','destination not approved locally':'迁移目标尚未在客户端授权','file busy':'文件正在被修改','invalid server settings':'服务端配置未通过校验','invalid server fields':'服务端字段或字段类型错误','dashboard and authentication must remain enabled':'必须保留面板和认证配置','file location requires local provisioning':'文件路径需要在本机预置','invalid certificate paths':'无效的证书文件路径','invalid identity or conflict policy':'身份或冲突策略无效',
+- 'device unavailable':'设备暂不可操作','device unbound':'设备已解绑','identity change pending':'等待设备完成密钥轮换','diagnostic busy':'正在诊断，请稍后重试','diagnostic timeout':'诊断超时','online synchronized device required':'请等待设备上线并完成配置同步','only unsent changes can be cancelled':'只有未发送的变更可以取消','upgrade client first':'请先升级客户端','review drift or task status':'请核对本地变更与任务状态','release metadata unavailable':'无法获取发行信息','unverified release metadata':'无法核验发行信息','release digest mismatch':'发行包摘要不匹配','invalid release tag':'发行版本格式错误','no matching release asset':'未找到兼容发行包','insufficient privileges':'权限不足','administrator required':'需要管理员权限','administrator required for client settings':'修改客户端全局设置需要管理员权限','invalid credentials':'账号或凭据有误','invalid code':'验证码错误','password must be 12..72 bytes':'密码长度应为 12 到 72 字节','management disabled':'管理功能未启用','configure dashboard credentials and frp authentication':'请设置面板凭据和 FRP 认证',
++ 'upgrade unavailable':'请核对升级授权、版本、设备身份和同步状态','upgrade pending':'升级验证中，请稍后再试','check release again':'请重新检查发行版本','device unavailable':'设备暂不可操作','device unbound':'设备已解绑','identity change pending':'等待设备完成密钥轮换','diagnostic busy':'正在诊断，请稍后重试','diagnostic timeout':'诊断超时','online synchronized device required':'请等待设备上线并完成配置同步','only unsent changes can be cancelled':'只有未发送的变更可以取消','upgrade client first':'请先升级客户端','review drift or task status':'请核对本地变更与任务状态','release metadata unavailable':'无法获取发行信息','unverified release metadata':'无法核验发行信息','release digest mismatch':'发行包摘要不匹配','invalid release tag':'发行版本格式错误','no matching release asset':'未找到兼容发行包','insufficient privileges':'权限不足','administrator required':'需要管理员权限','administrator required for client settings':'修改客户端全局设置需要管理员权限','invalid credentials':'账号或凭据有误','invalid code':'验证码错误','password must be 12..72 bytes':'密码长度应为 12 到 72 字节','management disabled':'管理功能未启用','configure dashboard credentials and frp authentication':'请设置面板凭据和 FRP 认证',
+  running:'运行中',new:'启动中',offline:'离线','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败','port already used':'端口已占用','port not allowed':'端口未授权','port unavailable':'端口不可用','already exists':'名称已存在','reserved resource or quota reached':'资源已预留或达到配额','connection refused':'连接被拒绝',timeout:'超时','health check':'健康检查','proxy failed':'映射失败',
+  tasks:'任务',rotate:'密钥轮换',diagnose:'诊断',reload:'重载',restart:'重启',pause:'暂停',file:'文件托管',identity:'身份迁移',drift:'漂移检测',trial:'试运行'
+ }
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 9d470a0..f7a6d78 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -326,7 +326,7 @@ async function library(action:string){
+  templates.value=await request('tools?op=templates',options?'POST':'GET',options)
+  if(action==='list'&&typeof route.query.template==='string'){
+   const name=route.query.template
+-  if(!Object.hasOwn(templates.value,name))throw Error(t('模板已不存在','Template no longer exists'))
++  if(!Object.prototype.hasOwnProperty.call(templates.value,name))throw Error(t('模板已不存在','Template no longer exists'))
+   await replaceSource(templates.value[name]);templateName.value=name
+  }
+  if(action==='save')dirty.value=false
+diff --git a/web/frps/src/views/ReleasePanel.vue b/web/frps/src/views/ReleasePanel.vue
+index 7dcba1e..ab820ab 100644
+--- a/web/frps/src/views/ReleasePanel.vue
++++ b/web/frps/src/views/ReleasePanel.vue
+@@ -3,6 +3,7 @@
+   <summary v-if="!expanded">{{t('版本与升级','Versions and upgrades')}}</summary>
+   <div v-if="info">
+    <p>{{info.role}} {{info.upstream}} · {{info.os}} / {{info.arch}} · {{info.platform.Manager}} {{info.platform.Architecture}} · {{info.platform.Build}}</p>
++   <p v-if="id">{{info.platform.Capabilities?.includes('upgrade')?t('已启用远程升级，重连验证失败会自动恢复原程序。','Remote upgrades enabled with automatic recovery on failed registration.'):t('由宿主机管理升级。独立 Linux 客户端可在本机启用升级服务。','Host-managed updates. Standalone Linux clients can enable a local upgrade supervisor.')}}</p>
+    <p v-if="info.platform.Protocol!==2" class="warning">{{t('旧版客户端的任务、迁移或诊断可能不可用。','Upgrade this older client to use tasks, migration and diagnostics.')}}</p>
+    <div class="bar"><input v-model.trim="tag" :placeholder="t('留空检查最新稳定版','Latest stable if empty')"><button :disabled="busy" @click="load(false)">{{t('检查发行版','Check release')}}</button></div>
+    <template v-if="info.tag">
+@@ -12,6 +13,11 @@
+      <p>{{info.asset}} · {{Math.ceil(info.size/1048576)}} MiB</p>
+      <code>{{info.digest}}</code>
+      <div class="bar"><a :href="file">{{t('校验并下载安装包','Verify and download')}}</a></div>
++     <div v-if="device&&info.platform.Capabilities?.includes('upgrade')&&info.tag!==info.platform.Build">
++      <p class="warning">{{t('仅允许升级到更高稳定版本。升级会短暂中断本机全部映射。输入 ClientID 确认。','Only newer stable releases. All tunnels on this client will briefly disconnect. Confirm ClientID.')}} <code>{{device.ClientID}}</code></p>
++      <div class="bar"><input v-model="confirm" autocomplete="off" placeholder="ClientID">
++      <button :disabled="busy||!device.Online||device.Drift||device.Applied!==device.Revision||!confirm||confirm!==device.ClientID" @click="upgrade">{{t('升级客户端','Upgrade client')}} · {{info.tag}}</button></div>
++     </div>
+     </div>
+     <p v-else>{{t('未找到兼容包，请核对平台与 ABI。','No compatible asset. Check the platform and ABI.')}}</p>
+     <p>{{t('升级前备份配置、设备密钥、证书与当前版本。通过宿主机或系统包管理器安装，注册失败时恢复旧包和备份。','Back up settings, keys, certificates and the current version. Install through the host or package manager. Restore the prior package and backup if enrollment fails.')}}</p>
+@@ -23,11 +29,23 @@
+ <script setup lang="ts">
+ import {ref,computed,onMounted} from 'vue'
+ import {t,request} from '../api/admin'
+-const props=defineProps<{id?:string,expanded?:boolean}>()
++import type {Row} from '../api/fleet'
++const props=defineProps<{id?:string,expanded?:boolean,device?:Row}>()
++const emit=defineEmits(['saved'])
++const confirm=ref('')
++async function upgrade(){
++ if(!props.device||!info.value)return
++ busy.value=true;error.value=''
++ try{
++  await request('fleet?id='+props.device.ID+'&op=upgrade','POST',{Revision:props.device.Revision,Confirm:confirm.value,Tag:info.value.tag,Digest:info.value.digest})
++  confirm.value='';emit('saved');await load(true)
++ }catch(e){error.value=String(e)}finally{busy.value=false}
++}
+ const info=ref<Record<string,any>>(),tag=ref(''),busy=ref(false),error=ref('')
+ const path='release?id='+(props.id||'')
+ const file=computed(()=>'../admin/'+path+'&op=download&tag='+encodeURIComponent(info.value?.tag)+'&digest='+encodeURIComponent(info.value?.digest))
+ async function load(local:boolean){
++ confirm.value='';info.value=undefined
+  busy.value=true;error.value=''
+  try{info.value=await request(path+(local?'&op=info':'&tag='+encodeURIComponent(tag.value)))}
+  catch(e){error.value=String(e)}finally{busy.value=false}
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index 32be361..bb71999 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -14,11 +14,11 @@
+    <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy||(pending==='forget'&&confirm!==device.ClientID)" @click="execute">{{t('确认操作','Confirm action')}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
+-  <ReleasePanel :id="device.ID"/>
++  <ReleasePanel :id="device.ID" :device="device" @saved="emit('saved');refresh()"/>
+   <h3>{{t('最近 100 个任务','Latest 100 tasks')}}</h3>
+   <p v-if="!rows.length">{{t('暂无任务','No tasks yet')}}</p>
+   <div v-for="(row,i) in rows" :key="i" class="row">
+-   <div><strong>v{{row.Revision}} · {{word(row.Action)}} · {{word(row.State)}}</strong>
++   <div><strong>v{{row.Revision}} · {{word(row.Action)}} {{row.Upgrade?.Tag}} · {{word(row.State)}}</strong>
+     <p>{{row.Steps.map(word).join(' → ')}}</p>
+     <small v-if="row.Reason">{{word(row.Reason)}}</small>
+    </div>
+@@ -33,7 +33,7 @@ import {status,type Row} from '../api/fleet'
+ import ReleasePanel from './ReleasePanel.vue'
+ const props=defineProps<{device:Row}>()
+ const emit=defineEmits(['saved'])
+-type Task={Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
++type Task={Upgrade?:{Tag:string},Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
+ const rows=ref<Task[]>([]),error=ref(''),busy=ref(false),pending=ref(''),revision=ref(0)
+ import {taskWord as word} from '../api/task'
+ import {useRouter,useRoute} from 'vue-router'
+@@ -46,7 +46,7 @@ const actions=computed(()=>{
+  if(d.Unbound&&!d.Online&&!d.Banned)ops.push('forget')
+  const last=rows.value[0]
+  if(last?.State==='waiting'&&last.Action==='publish')ops.unshift('cancel')
+- if(['failed','rollback'].includes(last?.State))ops.unshift('retry')
++ if(last?.Action!=='upgrade'&&['failed','rollback'].includes(last?.State))ops.unshift('retry')
+  return ops
+ })
+ function choose(op:string){confirm.value='';pending.value=op;revision.value=props.device.Revision}
