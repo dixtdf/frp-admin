@@ -73,3 +73,112 @@ for scenario in ["corrupt", "rollback", "confirmed", "interrupted", "stale"]:
             else:
                 assert outcome == "failed" and not restarts
         print("OK:", scenario, outcome)
+
+# End-to-end task path with actual, differently stamped clients. The network
+# release manifest is a fixture and systemd is represented by process restarts.
+import http.cookiejar
+import os
+import shutil
+import subprocess
+import urllib.request
+from urllib.error import HTTPError, URLError
+
+def wait(fn):
+    for _ in range(120):
+        try:
+            if value := fn():
+                return value
+        except (URLError, OSError, ValueError, IndexError, KeyError):
+            pass
+        time.sleep(.25)
+    raise RuntimeError("upgrade integration timed out: " + str(fn))
+
+
+api = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def call(path, body=None, status=200):
+    req = urllib.request.Request("http://127.0.0.1:19852/admin/" + path,
+                                 json.dumps(body).encode() if body else None,
+                                 {"X-Frp-Admin":"1","Content-Type":"application/json"})
+    try:
+        res = api.open(req, timeout=3)
+    except HTTPError as e:
+        res = e
+    with res:
+        assert res.status == status, (path,res.status)
+        return json.load(res)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    host.ROOT = root = Path(tmp)
+    host.BINARY = root / "frpc"
+    host.CONFIG = root / "frpc.toml"
+    shutil.copy2(binary.parent / "test-client-9",host.BINARY)
+    server_config = dict(bindAddr="127.0.0.1", bindPort=19852, adminPortReuse=True, adminAutoCert=True,
+                         adminStore=str(root / "server"), auth=dict(token="integration"),
+                         webServer=dict(addr="127.0.0.1",port=19852,user="demo",password="integration-test"))
+    (root / "frps.json").write_text(json.dumps(server_config))
+    server = subprocess.Popen([binary.parent / "frps","-c",root / "frps.json"],cwd=root)
+    client = None
+    def stop(p):
+        if p and p.poll() is None:
+            p.terminate()
+            p.wait(timeout=10)
+    def start():
+        global client
+        stop(client)
+        env = dict(os.environ,FRP_ADMIN_STATUS=str(root / "status.json"),FRP_ADMIN_UPGRADE_DIR=tmp)
+        client = subprocess.Popen([host.BINARY,"-c",host.CONFIG],cwd=root,env=env)
+    host.restart = start
+    try:
+        wait(lambda:call("session",dict(user="demo",password="integration-test")))
+        pin = call("tools?op=pair")["pin"]
+        host.CONFIG.write_text(f'''serverAddr = "127.0.0.1"
+serverPort = 19852
+clientID = "updater"
+adminMode = "full"
+adminServerPin = "{pin}"
+auth.token = "integration"
+[[proxies]]
+name = "upgrade-check"
+type = "tcp"
+remotePort = 19853
+localPort = 19852
+''')
+        initial = host.CONFIG.read_bytes()
+        start()
+        wait(lambda:host.read_status()["registered"] and host.read_status()["proxies"]==1)
+        device = call("devices")[0]
+        assert "upgrade" in device["Platform"]["Capabilities"]
+        key = device["ID"]
+        url = "fleet?id=" + key
+        def state():
+            return call(url)[key][0]["State"]
+        for scenario,rev in [("confirmed",10),("rollback",11)]:
+            tag = "v" + version + "-admin." + str(rev)
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer,mode="w:gz") as archive:
+                archive.add(binary.parent/"test-client-10",arcname=stem+"/frpc")
+            data = buffer.getvalue()
+            digest = "sha256:"+hashlib.sha256(data).hexdigest()
+            d=call("devices")[0]
+            args=dict(Revision=d["Revision"],Confirm="updater",Tag=tag,Digest=digest)
+            call(url+"&op=upgrade",dict(args,Confirm="other"),409)
+            call(url+"&op=upgrade",args)
+            wait(lambda:(root/"request.json").exists())
+            call(url+"&op=restart",dict(Revision=d["Revision"]+1),409)
+            assert state() != "success"
+            if scenario=="rollback":
+                # Wrong build must not be accepted. Shorten only the timeout.
+                check=host.registered
+                host.registered=lambda target,previous:wait(lambda:host.read_status()["registered"]) and host.read_status()["build"]==target
+            host.supervise()
+            wait(lambda:state() == ("success" if scenario=="confirmed" else "rollback"))
+            after=call("devices")[0]
+            assert after["ID"]==key and after["Platform"]["Build"]=="v"+version+"-admin.10"
+            assert host.CONFIG.read_bytes()==initial
+            wait(lambda:host.read_status()["registered"] and host.read_status()["proxies"]==1)
+            assert urllib.request.urlopen("http://127.0.0.1:19853/healthz",timeout=5).status==200
+            print("OK: live frpc task, fixed identity and forwarded request",scenario)
+    finally:
+        stop(client)
+        stop(server)

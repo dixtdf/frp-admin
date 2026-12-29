@@ -40,7 +40,14 @@ jobs:
           ./bin/frps --version
           ./bin/frpc --version
       - name: Verify standalone upgrade, digest, drift and rollback
-        run: python3 tests/upgrade.py
+        run: |
+          cd upstream
+          version=$(./bin/frpc --version)
+          for rev in 9 10; do
+            CGO_ENABLED=0 go build -trimpath -tags frpc -ldflags "-s -w -X github.com/fatedier/frp/pkg/admin.BuildRevision=v$version-admin.$rev" -o "bin/test-client-$rev" ./cmd/frpc
+          done
+          cd ..
+          python3 tests/upgrade.py
       - name: Verify interoperation with unmodified upstream binaries
         if: inputs.tag != ''
         env:
