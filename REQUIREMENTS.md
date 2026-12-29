@@ -61,3 +61,5 @@
 ## 第四期 · 客户端管理
 
 [R48–R67 需求与验收标准](docs/phase4.md) 延续 R26–R47，单台设备管理使用固定设备 ID。保留旧链接、普通客户端互通和历史数据。所有开发按 patches/series 叠加，发布前由 GitHub Actions 执行测试。
+
+[第四期操作指南](docs/phase4-guide.md) · [逐项验证和发行记录](docs/phase4-acceptance.md)

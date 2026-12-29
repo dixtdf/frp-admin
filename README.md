@@ -9,7 +9,7 @@
 
 这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“客户端管理”查看。
 
-[第四期客户端管理指南](docs/phase4-guide.md) · [R48–R67 需求与验收](docs/phase4.md) · [第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md)
+[第四期客户端管理指南](docs/phase4-guide.md) · [R48–R67 需求](docs/phase4.md) · [第四期验收记录](docs/phase4-acceptance.md) · [第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md)
 
 ## [面板导航](docs/phase4-guide.md)
 
