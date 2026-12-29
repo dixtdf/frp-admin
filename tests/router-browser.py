@@ -19,27 +19,103 @@ with sync_playwright() as pw:
             password.press("Enter")
         page.locator(".frp-panel").first.wait_for()
         assert page.locator(".frp-panel").count()==2
+        nav=page.locator(".fa-roles button")
+        def select(index):
+            nav.nth(index).click()
+            root=page.locator(".frp-panel").nth(index)
+            expect(root).to_be_visible()
+            return root
+
+        def check_layout(name):
+            page.wait_for_function("getComputedStyle(document.querySelector('.fa-card')).borderRadius === '12px'")
+            assert page.locator(".frp-app").evaluate("""el=>el.scrollWidth <= el.clientWidth + 2"""), "horizontal overflow"
+            assert page.locator('.frp-panel:visible').count()==1
+            page.screenshot(path=f"work/luci-{sys.argv[1]}-{name}.png",full_page=True)
+
+        def set_text(root,value):
+            root.locator('.CodeMirror').evaluate('(el,text)=>el.CodeMirror.setValue(text)',value)
+
         for role in ["frps","frpc"]:
-            root=page.locator(".frp-panel").nth(int(role=="frps"))
-            field=root.locator("textarea")
-            page.wait_for_function("(i)=>document.querySelectorAll('.frp-code')[i].value.length>0",arg=int(role=="frps"))
-            assert "adminMode" in field.input_value() if role=="frpc" else "bindPort" in field.input_value()
-            text=Path("tests/fixture-"+role+".toml").read_text()
-            field.fill(text)
-            validate=root.get_by_text("Validate",exact=True)
-            validate.click()
-            expect(validate).to_be_enabled(timeout=30000)
-            page.get_by_text("Valid configuration",exact=True).last.wait_for()
-            for dismiss in page.get_by_text("Dismiss",exact=True).all()[::-1]:
-                dismiss.click()
+            root=select(int(role=="frps"))
+            field=root.locator(".fa-masked")
+            expect(field).to_contain_text("adminMode" if role=="frpc" else "bindPort")
+            expect(root.get_by_text("Restart",exact=True)).to_be_disabled()
+            root.get_by_text("Edit source",exact=True).click()
+            cm=root.locator('.CodeMirror')
+            expect(cm).to_be_visible()
+            text=Path("tests/fixture-"+role+".toml").read_text().rstrip()
+            set_text(root,text)
+            expect(root.get_by_text("Unsaved",exact=True)).to_be_visible()
+            root.get_by_text("Validate",exact=True).click()
+            expect(root.locator('.fa-note')).to_have_text("Valid configuration",timeout=30000)
             root.get_by_text("Save",exact=True).click()
-            page.wait_for_function("(i)=>!document.querySelectorAll('.frp-panel h4 small')[i].textContent",arg=int(role=="frps"))
+            expect(root.locator('.fa-footer')).to_contain_text("Saved")
+            root.get_by_text("Hide source",exact=True).click()
+            expect(field).not_to_contain_text('"fixture"')
             root.locator("input[type=checkbox]").first.check()
-            root.get_by_text("Running",exact=True).wait_for(timeout=30000)
-        page.locator(".frp-panel").first.get_by_text("Registered",exact=True).wait_for(timeout=40000)
-        page.set_viewport_size({"width":390,"height":920})
-        page.screenshot(path="work/luci-"+sys.argv[1]+".png",full_page=True)
-        print("OK: LuCI login, both editors, validation, save, procd and authenticated enrollment")
+            expect(root.locator('.fa-run')).to_have_text("Running",timeout=40000)
+        client=root
+        expect(client.locator('.fa-badges')).to_contain_text("Registered",timeout=40000)
+        check_layout('desktop')
+        server=select(1)
+        expect(server.locator('.fa-identity')).to_contain_text("17000",timeout=25000)
+        expect(server.locator('.fa-metrics .fa-cell strong').first).to_have_text('1',timeout=20000)
+        check_layout('server')
+        select(0)
+        client.get_by_text("History",exact=True).click()
+        client.get_by_text("Preview",exact=True).first.click()
+        expect(client.locator('.fa-review').first).to_contain_text("adminMode")
+        client.get_by_text("Configuration",exact=True).click()
+        client.get_by_text("Edit source",exact=True).click()
+        set_text(client,text.replace("serverPort", "# inserted\nserverPort"))
+        client.get_by_text("Compare",exact=True).click()
+        expect(client.locator('.fa-diff .fa-plus')).to_have_count(1)
+        expect(client.locator('.fa-diff .fa-minus')).to_have_count(0)
+        client.get_by_text("Close comparison",exact=True).click()
+        select(1)
+        select(0)
+        expect(client.locator('.fa-footer')).to_contain_text("Unsaved")
+        client.get_by_text("Edit source",exact=True).click()
+        page.set_viewport_size({"width":390,"height":844})
+        client.get_by_text("Full screen",exact=True).click()
+        expect(page.locator('.fa-full')).to_be_visible()
+        page.keyboard.press('Escape')
+        expect(page.locator('.fa-full')).to_have_count(0)
+        # Simulate another writer on the device while a draft is open.
+        import subprocess
+        def remote(cmd):
+            subprocess.run(['ssh','-p','2222','-i','work/key-'+sys.argv[1],'-o','StrictHostKeyChecking=no',
+                            '-o','UserKnownHostsFile=/dev/null','root@127.0.0.1',cmd],check=True,timeout=15)
+        remote("echo '# changed' >> /etc/frp-admin/frpc.toml")
+        expect(client.locator('.fa-conflict')).to_contain_text("changed",timeout=25000)
+        expect(client.get_by_text("Save",exact=True)).to_be_disabled()
+        page.once('dialog',lambda dialog:dialog.accept())
+        client.locator('.fa-conflict').get_by_text('Reload',exact=True).click()
+        expect(client.locator('.fa-footer')).to_contain_text("Saved")
+        client.get_by_text("Hide source",exact=True).click()
+        for width in [320,390,768]:
+            page.set_viewport_size({"width":width,"height":844})
+            check_layout(str(width))
+        page.emulate_media(color_scheme="dark")
+        page.set_viewport_size({"width":390,"height":844})
+        check_layout('dark')
+        # Hide only the frps executable temporarily in this isolated guest.
+        remote('mv /usr/bin/frps-admin /usr/bin/frps-admin.test')
+        try:
+            page.add_init_script("""new MutationObserver((_,obs)=>{
+              if(document.documentElement){document.documentElement.lang="zh-CN";obs.disconnect()}
+            }).observe(document,{childList:true})""")
+            page.reload()
+            expect(page.locator('.frp-panel')).to_have_count(1)
+            expect(page.locator('.fa-roles')).to_have_count(0)
+            expect(page.locator('.fa-masked')).to_contain_text("serverAddr")
+            expect(page.locator('.fa-badges')).to_contain_text("已注册")
+            check_layout('single-zh')
+            page.emulate_media(color_scheme="light")
+            check_layout('single-zh-light')
+        finally:
+            remote('mv /usr/bin/frps-admin.test /usr/bin/frps-admin')
+        print("OK: LuCI roles, editor, enrollment, history, conflict, responsive layouts and single client")
     except Exception:
         print("LuCI path:",page.url.split("?")[0])
         print(page.locator("body").inner_text()[:750])

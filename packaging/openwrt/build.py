@@ -82,7 +82,11 @@ WantedBy=multi-user.target
 
 def luci(root):
     write(root/"usr/share/frp-admin/luci.version",version+"\n")
-    copy(root/'www/luci-static/resources/view/frp-admin.js',base/'ui.js')
+    res=root/'www/luci-static/resources/frp-admin'
+    for asset in ('editor.js','editor.css','codemirror.LICENSE','diff.LICENSE'):
+        copy(res/asset,Path('work/router-editor')/asset)
+    copy(res/'app.css',base/'app.css')
+    write(root/'www/luci-static/resources/view/frp-admin.js',(base/'ui.js').read_text().replace('@PACKAGE@',version))
     copy(root/'usr/libexec/rpcd/frp-admin',base/'rpc',0o755)
     write(root/'usr/share/luci/menu.d/luci-app-frp-admin.json',json.dumps({
       'admin/services/frp-admin':{'title':'FRP Admin','order':70,'action':{'type':'view','path':'frp-admin'},'depends':{'acl':['luci-app-frp-admin']}}

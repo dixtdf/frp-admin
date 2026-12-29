@@ -60,12 +60,21 @@ install_set() {
         opkg --force-downgrade install "$@" || return 1
     else
         apk --no-network --keys-dir "$keys" add "$@" || return 1
+        # A local apk filename pins world to its digest. Resolve the names
+        # against the verified index to allow future native upgrades.
+        set -- "$role-admin"
+        if [ "$gui" = yes ]; then set -- "$@" luci-app-frp-admin; fi
+        apk --no-network --keys-dir "$keys" --repository "$dir/packages.adb" add "$@" || return 1
     fi
     [ "$(cat "$base/$role.version")" = "$rev" ] || return 1
     if [ "$gui" = yes ]; then [ "$(cat "$base/luci.version")" = "$rev" ] || return 1; fi
     "$role-admin" verify -c "$cfg" >/dev/null 2>&1 || return 1
     [ "$running" = 1 ] || return 0
-    /etc/init.d/"$role-admin" restart || return 1
+    # postinst may already have launched a registered client. Do not
+    # interrupt a file transaction with a second unconditional restart.
+    if ! pidof "$role-admin" >/dev/null || [ "$(readlink "/proc/$(pidof "$role-admin" | cut -d' ' -f1)/exe")" != "/usr/bin/$role-admin" ]; then
+        /etc/init.d/"$role-admin" restart || return 1
+    fi
     for i in $(seq 1 40); do
         if [ "$(jsonfilter -i "$state" -e '@.online' 2>/dev/null)" = true ];then
             if [ "$registered" != true ] || [ "$(jsonfilter -i "$state" -e '@.registered')" = true ];then return 0;fi

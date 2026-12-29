@@ -18,7 +18,7 @@ exe=/usr/bin/$role-admin
 init=/etc/init.d/$role-admin
 rev() { sha256sum "$file" | cut -d' ' -f1; }
 summary() {
-    local pid enable exe
+    local pid enable exe pkg count i
     exe=/usr/bin/$role-admin
     json_add_object "$role"
     if [ -x "$exe" ];then
@@ -27,7 +27,16 @@ summary() {
         json_add_boolean enabled "${enable:-0}"
         pid=$(ubus call service list "{\"name\":\"$role-admin\"}" | jsonfilter -e '@.*.instances.main.pid')
         json_add_string pid "$pid"
-        json_add_string version "$("$exe" -v 2>/dev/null)"
+        pkg=$(cat "/usr/share/frp-admin/$role.version" 2>/dev/null)
+        json_add_string package "$pkg"
+        json_add_string version "${pkg%-r*}"
+        json_add_string revision "$(sha256sum "/etc/frp-admin/$role.toml" 2>/dev/null | cut -d' ' -f1)"
+        count=0
+        for i in 1 2 3; do
+            [ -s "/etc/frp-admin/$role.toml.$i" ] || break
+            count=$i
+        done
+        json_add_int history "$count"
         if [ -n "$pid" ];then
             json_add_string rss "$(awk '/^VmRSS:/{print $2}' /proc/$pid/status)"
             json_add_string detail "$(cat /var/run/$role-admin.json 2>/dev/null)"
@@ -37,6 +46,11 @@ summary() {
 }
 case "$2" in
  status)
+    . /etc/openwrt_release
+    json_add_string arch "$DISTRIB_ARCH"
+    json_add_string firmware "$DISTRIB_ID $DISTRIB_RELEASE"
+    json_add_string luci "$(cat /usr/share/frp-admin/luci.version)"
+    if command -v opkg >/dev/null; then json_add_string manager opkg; else json_add_string manager apk; fi
     role=frpc; summary
     role=frps; summary
     ;;
@@ -45,14 +59,19 @@ case "$2" in
     case "$source" in
       current) target=$file;;
       default) target=/usr/share/frp-admin/$role.toml;;
-      previous) target=$file.1;;
+      previous|history1) target=$file.1;;
+      history2) target=$file.2;;
+      history3) target=$file.3;;
       original) target=/etc/frp/$role.toml;;
       *) exit 1;;
     esac
     [ -s "$target" ] || fail missing
     [ "$(wc -c < "$target")" -le 98304 ] || fail large
-    json_add_string revision "$(rev)"
-    json_add_string text "$(cat "$target")"
+    before=$(rev)
+    contents=$(cat "$target") || fail missing
+    [ "$before" = "$(rev)" ] || fail conflict
+    json_add_string revision "$before"
+    json_add_string text "$contents"
     ;;
  write)
     check
@@ -64,16 +83,29 @@ case "$2" in
     [ ! -f "$file.pending" ] || fail busy
     [ "$revision" = "$(rev)" ] || fail conflict
     printf '%s\n' "$text" >"$temp" || fail write
-    "$exe" verify -c "$temp" >/dev/null 2>&1 || fail invalid
+    if ! report=$("$exe" verify -c "$temp" 2>&1); then
+        # Never pass parser diagnostics containing config values to the UI.
+        line=$(printf '%s' "$report" | sed -n 's/.*[Ll]ine[ :]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        [ -z "$line" ] || json_add_string line "$line"
+        fail invalid
+    fi
+    [ "$revision" = "$(rev)" ] || fail conflict
+    submitted=$(sha256sum "$temp" | cut -d' ' -f1)
     if [ "$action" != verify ];then
         if [ "$(sha256sum "$temp" | cut -d' ' -f1)" != "$revision" ];then
             [ ! -s "$file.2" ] || mv "$file.2" "$file.3" || fail write
             [ ! -s "$file.1" ] || mv "$file.1" "$file.2" || fail write
             cp "$file" "$file.1" && mv "$temp" "$file" || fail write
         fi
-        if [ "$action" = apply ];then "$init" restart >/dev/null 2>&1 || fail restart; fi
+        if [ "$action" = apply ] && [ "$(uci -q get "${role}_admin.main.enabled")" = 1 ]; then
+            # Release the config lock before the new client can accept a remote configuration.
+            rm -f "$temp"
+            rmdir "$file.lock" || fail busy
+            trap - EXIT
+            "$init" restart >/dev/null 2>&1 || fail restart
+        fi
     fi
-    json_add_string revision "$(rev)"
+    json_add_string revision "$submitted"
     ;;
  service)
     check
@@ -84,7 +116,7 @@ case "$2" in
         uci set "${role}_admin.main.enabled=$enable" && uci commit "${role}_admin" || fail write
         if [ "$enable" = 1 ];then "$init" enable;else "$init" disable;fi
         ;;
-      restart) ;;
+      restart) [ "$(uci -q get "${role}_admin.main.enabled")" = 1 ] || fail disabled;;
       *) exit 1;;
     esac
     "$init" "$action" >/dev/null 2>&1 || fail restart
