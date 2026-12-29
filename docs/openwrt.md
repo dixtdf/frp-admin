@@ -63,6 +63,8 @@ sh /tmp/upgrade.sh frpc /tmp/new.tar "$NEW_SHA256" /tmp/old.tar "$OLD_SHA256"
 
 ## 实测范围
 
+- [第五期验收记录与截图](phase5-acceptance.md) 覆盖 admin.9 的双版本 OpenWrt 虚拟机测试、两台 iStoreOS x86_64 和两台 OpenWrt mipsel_24kc 的实机升级。
+
 - [OpenWrt 24.10.0 与 25.12.0](https://github.com/dixtdf/frp-admin/actions/runs/52089771643) 使用 x86_64 QEMU，浏览器登录 LuCI，分别读取、校验、保存和启动服务，确认注册并通过映射访问 HTTP。opkg、apk 都将三个包从测试版本 0.0.1-r1 升级到 0.72.1-r4，核对开机状态、设备密钥和两份配置。测试低版本和目标版本使用同一套程序，只验证包升级行为。
 - [兼容性与托管测试](https://github.com/dixtdf/frp-admin/actions/runs/52089765221) 在 Linux 上验证原版互通、热更新、凭据别名、重连确认、断线回退、本地修改冲突与真实转发。
-- DEB 在 amd64 Ubuntu 运行器上检查安装、版本和卸载。跨架构用户态模拟只验证程序能启动并输出版本。尚未覆盖物理路由器、刷机保留、长期负载和所有衍生固件。
+- DEB 在 amd64 Ubuntu 运行器上检查安装、版本和卸载。跨架构用户态模拟只验证程序能启动并输出版本。尚未覆盖刷机保留、长期负载和所有衍生固件。

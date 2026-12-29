@@ -5,13 +5,17 @@
 [![Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml)
 [![Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml/badge.svg)](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml)
 
-在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.8](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.8) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
+在 frps 的 Dashboard 中管理多台 frpc、代理和 Visitor。[下载 v0.72.1-admin.9](https://github.com/dixtdf/frp-admin/releases/tag/v0.72.1-admin.9) · [全部发行版](https://github.com/dixtdf/frp-admin/releases) · [需求和验收](REQUIREMENTS.md) · [补丁目录](patches/series) · [上游 frp](https://github.com/fatedier/frp)
 
 这是独立增强版。安装方式仍为 frps、frpc 两个程序。无需额外 Agent、客户端管理端口或独立数据库。仅在增强版间协商管理功能，未增强设备可从“客户端管理”查看。
+
+[第五期 LuCI 需求](docs/phase5.md) · [第五期验收与截图](docs/phase5-acceptance.md)
 
 [第四期客户端管理指南](docs/phase4-guide.md) · [R48–R67 需求](docs/phase4.md) · [第四期验收记录](docs/phase4-acceptance.md) · [第三期配置、配对、升级与灾备](docs/phase3-guide.md) · [第三期验收要求](docs/phase3.md) · [R26–R47 逐项验收](docs/phase3-acceptance.md) · [第二期管理指南](docs/operations.md) · [早期验收记录](docs/verification.md)
 
 ## [面板导航](docs/phase4-guide.md)
+
+admin.9 更新 OpenWrt 的 LuCI。单端直接显示已安装的服务，双端可以切换。完整配置默认脱敏，支持 TOML 编辑、差异比较、历史恢复和远程变更提醒。使用 [OpenWrt 安装与升级指南](docs/openwrt.md) 选择对应架构和包管理器。
 
 admin.8 将普通连接、受管设备和离线记录汇总到「客户端管理」`#/clients`。进入设备后可独立查看概览、映射、Visitor、监控、日志、配置、任务及设置。批量管理、配置模板、任务中心、日志与告警有独立主菜单。原有设备链接保持兼容，仅更新 frps 即可使用新界面。可选的远程升级需要在客户端宿主机[单独授权](docs/phase4-guide.md#可选的-linux-升级服务)。
 
@@ -94,11 +98,11 @@ transport.tls.useSystemCa = true
 ```sh
 docker run -d --name frps --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frps:v0.72.1-admin.8 -c /etc/frp/frps.toml
+  ghcr.io/dixtdf/frps:v0.72.1-admin.9 -c /etc/frp/frps.toml
 
 docker run -d --name frpc --network host --restart unless-stopped \
   -v "$PWD/config:/etc/frp" -v "$PWD/data:/var/lib/frp" \
-  ghcr.io/dixtdf/frpc:v0.72.1-admin.8 -c /etc/frp/frpc.toml
+  ghcr.io/dixtdf/frpc:v0.72.1-admin.9 -c /etc/frp/frpc.toml
 ```
 
 ## 构建和发布
@@ -107,4 +111,4 @@ docker run -d --name frpc --network host --restart unless-stopped \
 
 - [Verify](https://github.com/dixtdf/frp-admin/actions/workflows/ci.yml) 在主分支和 PR 上按 upstream.json 检验基线与有序补丁，运行 Go、前端、浏览器和转发测试。
 - [Release](https://github.com/dixtdf/frp-admin/actions/workflows/release.yml) 每天 UTC 03:17 或手动检查官方稳定版。记录 tag 解析的 commit，重新验证并使用官方交叉编译矩阵和打包布局，逐一比对官方归档清单、包内文件与 SHA256。candidate 模式仅构建验证。补丁冲突或缺少目标平台阻止新版发布。
-- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=8` 可在已有官方基线的基础上发布 `v0.72.1-admin.8`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。
+- 发行基线 v0.72.1 对齐官方 17 个归档、校验表及两个四架构镜像。当前镜像目标为 Linux amd64、arm64、arm/v7 和 ppc64le。增强版二进制和哈希会与上游不同。手动指定 `revision=9` 可在已有官方基线的基础上发布 `v0.72.1-admin.9`，二进制 `--version` 与包名继续使用官方版本。已有 Release 不会自动覆盖。

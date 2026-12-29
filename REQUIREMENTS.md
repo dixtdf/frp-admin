@@ -67,3 +67,5 @@
 ## 第五期 · OpenWrt 本机管理
 
 [W8–W22 需求和交付标准](docs/phase5.md) 覆盖双端 LuCI、完整配置编辑、托管同步、状态与版本、原生包和多分辨率验收。
+
+[第五期验收记录与截图](docs/phase5-acceptance.md)
