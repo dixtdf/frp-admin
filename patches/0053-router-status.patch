@@ -1,0 +1,200 @@
+diff --git a/client/admin_platform.go b/client/admin_platform.go
+index 590cd81..89d1b8f 100644
+--- a/client/admin_platform.go
++++ b/client/admin_platform.go
+@@ -61,6 +61,7 @@ func (s *Service) reportState(registered bool, r admin.Report, states []admin.St
+ 	}
+ 	state := admin.LocalStatus{Online: true, Registered: registered, Mode: s.common.AdminMode, Applied: r.Applied, ClientID: s.common.ClientID, Server: fmt.Sprintf("%s:%d", s.common.ServerAddr, s.common.ServerPort)}
+ 	state.Label = r.Label
++	state.RunningDigest = r.RunningDigest
+ 	for _, entry := range states {
+ 		if entry.Phase == "running" {
+ 			state.Proxies++
+diff --git a/pkg/admin/local_status.go b/pkg/admin/local_status.go
+index 8e661e2..239969d 100644
+--- a/pkg/admin/local_status.go
++++ b/pkg/admin/local_status.go
+@@ -11,6 +11,8 @@ import (
+ 
+ // Write the local procd status to tmpfs, never the persistent config directory.
+ type LocalStatus struct {
++	RunningDigest string        `json:"runningDigest,omitempty"`
++	Listener      *LocalServer  `json:"listener,omitempty"`
+ 	Build      string `json:"build"`
+ 	Label      string   `json:"label,omitempty"`
+ 	Online     bool     `json:"online"`
+@@ -26,6 +28,19 @@ type LocalStatus struct {
+ 	Events     []string `json:"events"`
+ }
+ 
++// LocalServer is only sent to the local status file, never to the wire.
++type LocalServer struct {
++	BindPort    int    `json:"bindPort"`
++	WebPort     int    `json:"webPort"`
++	WebAddr     string `json:"webAddr"`
++	TLS         bool   `json:"tls"`
++	Shared      bool   `json:"shared"`
++	Clients     int    `json:"clients"`
++	Managed     int    `json:"managed"`
++	Metrics     bool   `json:"metrics"`
++	Connections int64  `json:"connections"`
++}
++
+ var localMu sync.Mutex
+ var started = time.Now()
+ var events []string
+diff --git a/server/admin_local_status.go b/server/admin_local_status.go
+new file mode 100644
+index 0000000..e10d5cd
+--- /dev/null
++++ b/server/admin_local_status.go
+@@ -0,0 +1,73 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"context"
++	"os"
++	"time"
++
++	"github.com/fatedier/frp/pkg/admin"
++	"github.com/fatedier/frp/pkg/metrics/mem"
++)
++
++// procd and systemd can request local status even without a web dashboard.
++func (s *Service) startLocalStatus(ctx context.Context) {
++	if os.Getenv("FRP_ADMIN_STATUS") == "" {
++		return
++	}
++	go func() {
++		ticker := time.NewTicker(5 * time.Second)
++		defer ticker.Stop()
++		last := -1
++		for {
++			status := s.localServerStatus()
++			event := ""
++			if last < 0 {
++				event = "started"
++			} else if last != status.Listener.Clients {
++				event = "clients changed"
++			}
++			last = status.Listener.Clients
++			admin.StoreStatus(status, event)
++			select {
++			case <-ctx.Done():
++				return
++			case <-ticker.C:
++			}
++		}
++	}()
++}
++
++func (s *Service) localServerStatus() admin.LocalStatus {
++	cfg := s.cfg
++	info := &admin.LocalServer{
++		BindPort: cfg.BindPort, WebPort: cfg.WebServer.Port, WebAddr: cfg.WebServer.Addr,
++		TLS: cfg.WebServer.TLS != nil, Shared: cfg.AdminPortReuse, Metrics: cfg.WebServer.Port > 0,
++	}
++	status := admin.LocalStatus{Online: true, Mode: "frps", Listener: info}
++	for _, client := range s.clientRegistry.List() {
++		if client.Online {
++			info.Clients++
++		}
++	}
++	if h := s.admin; h != nil && h.enabled {
++		h.mu.Lock()
++		for _, d := range h.items {
++			if d.live.Online && !d.disk.Info.Unbound && !d.disk.Info.Banned && d.live.Stats != nil && d.live.Stats.Verified {
++				info.Managed++
++			}
++		}
++		h.mu.Unlock()
++	}
++	if info.Metrics {
++		for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
++			for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++				if p.LastStartAt > p.LastCloseAt {
++					status.Proxies++
++					info.Connections += p.CurConns
++				}
++			}
++		}
++	}
++	return status
++}
+diff --git a/server/admin_local_status_test.go b/server/admin_local_status_test.go
+new file mode 100644
+index 0000000..78b5061
+--- /dev/null
++++ b/server/admin_local_status_test.go
+@@ -0,0 +1,24 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"testing"
++
++	v1 "github.com/fatedier/frp/pkg/config/v1"
++	"github.com/fatedier/frp/server/registry"
++)
++
++func TestLocalRouterStatusWithoutDashboard(t *testing.T) {
++	cfg := &v1.ServerConfig{}
++	cfg.BindPort = 120
++	s := &Service{cfg: cfg, clientRegistry: registry.NewClientRegistry()}
++	s.clientRegistry.Register("", "one", "run", "", "", "", "")
++	st := s.localServerStatus()
++	if !st.Online || st.Listener.Clients != 1 || st.Listener.BindPort != 120 || st.Listener.Metrics {
++		t.Fatalf("unexpected status %+v", st.Listener)
++	}
++	s.clientRegistry.MarkOfflineByRunID("run")
++	if s.localServerStatus().Listener.Clients != 0 {
++		t.Fatal("offline client counted")
++	}
++}
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index c4df0f7..e216bce 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -10,7 +10,6 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/fatedier/frp/pkg/admin"
+ 	"github.com/fatedier/frp/pkg/metrics/mem"
+ )
+ 
+@@ -138,13 +137,9 @@ func delta(now, prev int64) int64 {
+ 	return now - prev
+ }
+ func (h *adminHub) collect() {
+-	total := 0
+ 	counts := map[string]map[string]usage{}
+ 	for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
+ 		for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
+-			if p.LastStartAt > p.LastCloseAt {
+-				total++
+-			}
+ 			id := identity(p.User, p.ClientID)
+ 			if counts[id] == nil {
+ 				counts[id] = map[string]usage{}
+@@ -154,7 +149,6 @@ func (h *adminHub) collect() {
+ 	}
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+-	admin.StoreStatus(admin.LocalStatus{Online: true, Proxies: total, Mode: "frps"}, "")
+ 	h.rollDay()
+ 	changes := []incident{}
+ 	for id, d := range h.items {
+diff --git a/server/service.go b/server/service.go
+index 55e390a..76f62d6 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -499,6 +499,7 @@ func (svr *Service) Run(ctx context.Context) {
+ 		return
+ 	}
+ 	svr.ctx = ctx
++	svr.startLocalStatus(ctx)
+ 	if svr.admin != nil && svr.admin.enabled {
+ 		go svr.admin.monitor(ctx)
+ 	}
