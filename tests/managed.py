@@ -296,6 +296,12 @@ def browser_check():
         page.locator(".el-pagination__total").filter(has_text="共").wait_for()
         page.locator(".client-name-link").first.wait_for()
         capture("clients")
+        button("卡片")
+        page.locator(".results.cards").wait_for()
+        button("列表")
+        page.get_by_label("分组",exact=True).select_option(label="lab")
+        assert page.locator(".client-card").count()==1
+        page.get_by_label("分组",exact=True).select_option(index=0)
         page.get_by_placeholder("搜索客户端…").fill("canary")
         assert page.locator(".client-card").count()==1
         page.set_viewport_size({"width":390,"height":900})
@@ -367,6 +373,15 @@ def browser_check():
         page.wait_for_function("() => document.querySelector('.enrollment textarea')?.value.includes('serverPort = 17000')")
         template=page.locator(".enrollment textarea").input_value()
         assert "7400" not in template and "webServer" not in template and "integration" not in template
+        button("复制配置")
+        source=page.locator(".enrollment select")
+        source.select_option(label=source.locator("option").filter(has_text="node0").inner_text())
+        button("创建脱敏副本")
+        copied=json.loads(page.get_by_label("Configuration",exact=True).input_value())
+        assert "common" not in copied and "pair-only" not in json.dumps(copied)
+        assert copied["proxies"] and all(p["enabled"] is False for p in copied["proxies"])
+        assert all(not p.get("remotePort") and not p.get("secretKey") for p in copied["proxies"])
+        assert not page.locator('.desk input[type="checkbox"]:checked').count()
         assert not page.locator(".picker,.server-page,.device-tabs").count()
         print("OK: scoped server navigation, legacy bookmarks, history, device switching and enrollment")
         page.goto(ROOT + "/static/#/clients")
@@ -445,7 +460,8 @@ def operations(a, b):
         return json.load(res)
 
     assert "Config" not in bearer(a+"&config=1",200)[0]
-    bearer("/admin/tools?op=backup",403)
+    for endpoint in ("tools?op=ports","tools?op=templates","observe?op=all","fleet","release?op=info","tools?op=backup"):
+        bearer("/admin/"+endpoint,403)
     bearer("/admin/audit",403)
     bearer("/api/v2/proxies",403)
     call("/admin/access?op=revoke",dict(Name="monitor"))

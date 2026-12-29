@@ -1,0 +1,136 @@
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index 883ed08..f1a88a2 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -31,7 +31,7 @@ const messages:Record<string,string>={
+  'client identity already reserved':'目标身份已被占用，请检查其他设备或待迁移记录','mapping name, port or domain conflict':'映射名、端口或域名冲突，请检查其他设备和服务端端口限制','local configuration changed; reload before replacing':'本地配置已变更，重新加载并核对差异后再提交','configuration changed or duplicate device':'版本已变更或设备重复，请刷新列表','configuration changed':'版本已变更，请刷新','reserved port or domain':'端口或域名已预留','reserved port':'端口已预留','reserved domain':'域名已预留','configuration too large':'配置超出容量限制','no previous revision':'没有可恢复的版本','unknown device':'设备不存在','unknown mapping':'映射不存在','invalid or oversized request':'请求字段有误或超出大小限制','secret required for new or renamed entry':'新增或改名时需重新输入凭据','missing local secret':'找不到原有本地凭据，请重新填写','invalid document or secret placeholder':'配置内容或凭据占位符无效','invalid format or fields':'格式或字段有误','standalone TOML, YAML or JSON required':'需要独立的 TOML、YAML 或 JSON 文件','full mode required':'请启用 full 完全托管模式','missing runtime settings':'缺少运行参数','configuration directory must be writable and support atomic replacement':'配置目录需要支持写入与原子替换，请检查容器目录挂载','confirm or revert pending trial':'请先确认或回滚正在试运行的配置','trial is not active':'试运行已结束或尚未启动','disk differs from running configuration':'磁盘与运行配置不一致，请先核对外部变更','configuration rolled back; publish a new revision':'已自动回滚，请修正配置后发布新版本','local configuration changed; reload and reconcile':'本地配置已变更，请重新加载并核对','file or privilege requires local approval':'文件路径或权限需本地授权','destination not approved locally':'迁移目标尚未在客户端授权','file busy':'文件正在被修改','invalid server settings':'服务端配置未通过校验','invalid server fields':'服务端字段或字段类型错误','dashboard and authentication must remain enabled':'必须保留面板和认证配置','file location requires local provisioning':'文件路径需要在本机预置','invalid certificate paths':'无效的证书文件路径','invalid identity or conflict policy':'身份或冲突策略无效',
+  'upgrade unavailable':'请核对升级授权、版本、设备身份和同步状态','upgrade pending':'升级验证中，请稍后再试','check release again':'请重新检查发行版本','device unavailable':'设备暂不可操作','device unbound':'设备已解绑','identity change pending':'等待设备完成密钥轮换','diagnostic busy':'正在诊断，请稍后重试','diagnostic timeout':'诊断超时','online synchronized device required':'请等待设备上线并完成配置同步','only unsent changes can be cancelled':'只有未发送的变更可以取消','upgrade client first':'请先升级客户端','review drift or task status':'请核对本地变更与任务状态','release metadata unavailable':'无法获取发行信息','unverified release metadata':'无法核验发行信息','release digest mismatch':'发行包摘要不匹配','invalid release tag':'发行版本格式错误','no matching release asset':'未找到兼容发行包','insufficient privileges':'权限不足','administrator required':'需要管理员权限','administrator required for client settings':'修改客户端全局设置需要管理员权限','invalid credentials':'账号或凭据有误','invalid code':'验证码错误','password must be 12..72 bytes':'密码长度应为 12 到 72 字节','management disabled':'管理功能未启用','configure dashboard credentials and frp authentication':'请设置面板凭据和 FRP 认证',
+  running:'运行中',new:'启动中',offline:'离线','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败','port already used':'端口已占用','port not allowed':'端口未授权','port unavailable':'端口不可用','already exists':'名称已存在','reserved resource or quota reached':'资源已预留或达到配额','connection refused':'连接被拒绝',timeout:'超时','health check':'健康检查','proxy failed':'映射失败',
+- tasks:'任务',rotate:'密钥轮换',diagnose:'诊断',reload:'重载',restart:'重启',pause:'暂停',file:'文件托管',identity:'身份迁移',drift:'漂移检测',trial:'试运行'
++ upgrade:'远程升级','upgrade failed':'升级失败','upgrade rolled back':'升级已回退','upgrade not approved':'未授权升级','upgrade file busy':'升级任务忙','cannot stage upgrade':'无法暂存升级请求',tasks:'任务',rotate:'密钥轮换',diagnose:'诊断',reload:'重载',restart:'重启',pause:'暂停',file:'文件托管',identity:'身份迁移',drift:'漂移检测',trial:'试运行'
+ }
+ export function message(s?:string):string{
+  if(!s||english.value)return s||''
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index e27fc70..80c3087 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -32,6 +32,7 @@
+     <pre v-if="device.Local&&device.Drift">{{t('本地变更','Local changes')}}{{'\n'+diff(config,device.Local).join('\n')}}</pre>
+    </template>
+    <template v-if="mode==='template'">
++    <p v-if="notice" role="status">{{notice}}</p>
+     <p v-if="route.query.clone" class="warning">{{t('复制模板已移除公共身份，停用条目并重置转发端口。请重填密钥和 Visitor 端口，核对域名，选择新设备后预览。','Identity removed, entries disabled and ports reset. Enter secrets and Visitor ports, check domains and select the new device.')}}</p>
+     <p>{{t('替换选中设备的映射。变量支持 {clientID}、{user}、{group}、{label}。默认沿用各设备连接设置。','Replace mappings on selected devices. Use {clientID}, {user}, {group}, {label}. Keep per-device connection settings by default.')}}</p>
+     <div class="bar">
+@@ -88,7 +89,7 @@
+    <label class="file-import"><Upload aria-hidden="true"/>{{t('导入备份','Import backup')}}<input type="file" accept=".json" @change="loadFile"></label>
+   </template>
+   <div class="bar">
+-   <button v-if="mode!=='history'" @click="run(build)" :disabled="busy">{{t('校验并预览','Validate and preview')}}</button>
++   <button v-if="mode!=='history'" @click="run(build)" :disabled="busy||(mode==='template'&&!selected.length)">{{t('校验并预览','Validate and preview')}}</button>
+    <button v-if="pending.length" class="active" :disabled="busy" @click="run(apply)">{{t('确认应用','Apply changes')}} · {{pending.length}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
+@@ -168,6 +169,7 @@ async function replaceSource(data:Data,rebase=false){
+  loadConfig(data);dirty.value=!rebase
+ }
+ const newInterval=ref<number|string>(''),newName=ref(''),newGroup=ref(''),newTags=ref('')
++watch([link,peer,bindAddr,bindPort,newName,newGroup,newTags,newInterval],()=>{dirty.value=true},{deep:true})
+ watch([()=>props.device.Revision,()=>props.device.Digest],invalidate)
+ watch(()=>props.devices.map(d=>[d.ID,d.Revision,d.Digest].join('/')).sort().join(','),()=>{
+  if(pending.value.some(e=>!props.devices.some(d=>d.ID===e.ID&&d.Revision===e.Revision&&d.Digest===e.Digest))){
+@@ -218,7 +220,9 @@ function loadConfig(data:Data){
+  notice.value=''
+ }
+ async function saveDraft(){
++ const before=source.value
+  await request('tools?op=draft&id='+props.device.ID,'POST',JSON.parse(await parse()))
++ if(before!==source.value)return
+  dirty.value=false;notice.value=t('已暂存，未下发','Draft saved without applying')
+ }
+ async function loadDraft(){
+@@ -333,7 +337,7 @@ async function exportSafe(){
+ async function library(action:string){
+  const options=action==='list'?undefined:{Name:templateName.value,Remove:action==='remove',Config:action==='save'?JSON.parse(await parse()):undefined}
+  templates.value=await request('tools?op=templates',options?'POST':'GET',options)
+- if(action==='list'&&typeof route.query.template==='string'){
++ if(action==='list'&&!route.query.clone&&typeof route.query.template==='string'){
+   const name=route.query.template
+   if(!Object.prototype.hasOwnProperty.call(templates.value,name))throw Error(t('模板已不存在','Template no longer exists'))
+   if(!dirty.value){loadConfig(templates.value[name]);templateName.value=name}
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 503fd4b..38ef360 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -537,6 +537,11 @@ async function guard(){
+ }
+ onBeforeRouteLeave(guard)
+ onBeforeRouteUpdate(guard)
++function warnBeforeUnload(e:BeforeUnloadEvent){
++ if(open.value&&['settings','edit','move'].includes(mode.value)){e.preventDefault();e.returnValue=''}
++}
++onMounted(()=>window.addEventListener('beforeunload',warnBeforeUnload))
++onUnmounted(()=>window.removeEventListener('beforeunload',warnBeforeUnload))
+ async function preflight(edits:Record<string,any>[]){
+  await request('tools?op=preview','POST',edits)
+  const dependencies=await request<Record<string,any>[]>('tools?op=dependencies','POST',edits)
+diff --git a/web/frps/src/views/MonitorDesk.vue b/web/frps/src/views/MonitorDesk.vue
+index 204d32f..74192b3 100644
+--- a/web/frps/src/views/MonitorDesk.vue
++++ b/web/frps/src/views/MonitorDesk.vue
+@@ -13,7 +13,7 @@
+    <div>
+     <strong>{{t('实时状态日志','Live events')}}</strong>
+     <p v-if="!events.length">{{t('暂无匹配的日志','No matching events')}}</p>
+-    <div class="scroll" ref="log"><div class="row" v-for="(e,i) in events" :key="i"><time>{{stamp(e.At)}}</time><span :class="{warning:e.Level==='error'}">{{e.Source}} · {{label(e.Level)}} · {{label(e.Kind)}} {{e.Mapping||e.Value||''}}</span></div></div>
++    <div class="scroll" ref="log"><div class="row" v-for="(e,i) in events" :key="i"><time>{{stamp(e.At)}}</time><span :class="{warning:e.Level==='error'}">{{e.Label?e.Label+' · ':''}}{{e.Source}} · {{label(e.Level)}} · {{label(e.Kind)}} {{e.Mapping||e.Value||''}}</span></div></div>
+    </div>
+    <div><strong>{{t('告警和恢复','Alerts and recovery')}}</strong>
+     <p v-if="!data.Alerts?.length">{{t('暂无告警','No alerts')}}</p>
+@@ -70,7 +70,7 @@ const total=computed(()=>((Object.values(data.value.Usage||{}) as Data[]).reduce
+ const targets=computed<string[]>(()=>data.value.Targets||['proxies','visitors'].flatMap(k=>(props.config[k]||[]).map((e:Data)=>k+'/'+e.name)))
+ function label(s:string){
+  const labels:Record<string,string>={offline:'离线',connected:'已连接',stale:'延迟',mapping:'映射异常',quota:'超额',configuration:'配置异常',report:'上报',desired:'目标版本',applied:'已应用','mapping ready':'映射就绪','mapping removed':'映射移除','mapping unavailable':'映射不可用','apply failed':'应用失败','quota pause count':'配额暂停数',running:'运行中',disabled:'已停用',pending:'待同步','no report':'无上报','health check failed':'健康检查失败'}
+- Object.assign(labels,{all:'全部',debug:'调试',info:'信息',warn:'警告',error:'错误',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'回滚',cancelled:'已取消',diagnostic:'服务探测',ok:'正常','n/a':'不适用',pause:'暂停',resume:'恢复',restart:'重启',reload:'重载',rotate:'密钥轮换',ban:'禁止接入',unban:'解除禁止',bind:'绑定',unbind:'解绑',disconnect:'断开',cancel:'取消',retry:'重试'})
++ Object.assign(labels,{upgrade:'升级客户端',all:'全部',debug:'调试',info:'信息',warn:'警告',error:'错误',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'回滚',cancelled:'已取消',diagnostic:'服务探测',ok:'正常','n/a':'不适用',pause:'暂停',resume:'恢复',restart:'重启',reload:'重载',rotate:'密钥轮换',ban:'禁止接入',unban:'解除禁止',bind:'绑定',unbind:'解绑',disconnect:'断开',cancel:'取消',retry:'重试'})
+  return t(labels[s]||s,s)
+ }
+ const url='observe?id='+props.id
+diff --git a/web/frps/src/views/ReleasePanel.vue b/web/frps/src/views/ReleasePanel.vue
+index ab820ab..6a1c28b 100644
+--- a/web/frps/src/views/ReleasePanel.vue
++++ b/web/frps/src/views/ReleasePanel.vue
+@@ -13,10 +13,11 @@
+      <p>{{info.asset}} · {{Math.ceil(info.size/1048576)}} MiB</p>
+      <code>{{info.digest}}</code>
+      <div class="bar"><a :href="file">{{t('校验并下载安装包','Verify and download')}}</a></div>
++     <p v-if="device&&device.Revision!==checkedRevision" class="warning">{{t('设备已变更，请重新检查发行版。','The client changed. Check the release again.')}}</p>
+      <div v-if="device&&info.platform.Capabilities?.includes('upgrade')&&info.tag!==info.platform.Build">
+       <p class="warning">{{t('仅允许升级到更高稳定版本。升级会短暂中断本机全部映射。输入 ClientID 确认。','Only newer stable releases. All tunnels on this client will briefly disconnect. Confirm ClientID.')}} <code>{{device.ClientID}}</code></p>
+       <div class="bar"><input v-model="confirm" autocomplete="off" placeholder="ClientID">
+-      <button :disabled="busy||!device.Online||device.Drift||device.Applied!==device.Revision||!confirm||confirm!==device.ClientID" @click="upgrade">{{t('升级客户端','Upgrade client')}} · {{info.tag}}</button></div>
++      <button :disabled="busy||device.Revision!==checkedRevision||!device.Online||device.Drift||device.Applied!==device.Revision||!confirm||confirm!==device.ClientID" @click="upgrade">{{t('升级客户端','Upgrade client')}} · {{info.tag}}</button></div>
+      </div>
+     </div>
+     <p v-else>{{t('未找到兼容包，请核对平台与 ABI。','No compatible asset. Check the platform and ABI.')}}</p>
+@@ -33,8 +34,9 @@ import type {Row} from '../api/fleet'
+ const props=defineProps<{id?:string,expanded?:boolean,device?:Row}>()
+ const emit=defineEmits(['saved'])
+ const confirm=ref('')
++const checkedRevision=ref<number>()
+ async function upgrade(){
+- if(!props.device||!info.value)return
++ if(!props.device||!info.value||props.device.Revision!==checkedRevision.value)return
+  busy.value=true;error.value=''
+  try{
+   await request('fleet?id='+props.device.ID+'&op=upgrade','POST',{Revision:props.device.Revision,Confirm:confirm.value,Tag:info.value.tag,Digest:info.value.digest})
+@@ -45,7 +47,7 @@ const info=ref<Record<string,any>>(),tag=ref(''),busy=ref(false),error=ref('')
+ const path='release?id='+(props.id||'')
+ const file=computed(()=>'../admin/'+path+'&op=download&tag='+encodeURIComponent(info.value?.tag)+'&digest='+encodeURIComponent(info.value?.digest))
+ async function load(local:boolean){
+- confirm.value='';info.value=undefined
++ confirm.value='';info.value=undefined;checkedRevision.value=props.device?.Revision
+  busy.value=true;error.value=''
+  try{info.value=await request(path+(local?'&op=info':'&tag='+encodeURIComponent(tag.value)))}
+  catch(e){error.value=String(e)}finally{busy.value=false}
