@@ -80,7 +80,7 @@ case "$2" in
     mkdir "$file.lock" 2>/dev/null || fail busy
     temp="$file.next.toml"
     trap 'rm -f "$temp"; rmdir "$file.lock"' EXIT
-    [ ! -f "$file.pending" ] || fail busy
+    [ ! -f "$file.pending" ] && [ ! -f "$file.admin-pending" ] || fail busy
     [ "$revision" = "$(rev)" ] || fail conflict
     printf '%s\n' "$text" >"$temp" || fail write
     if ! report=$("$exe" verify -c "$temp" 2>&1); then
@@ -91,8 +91,9 @@ case "$2" in
     fi
     [ "$revision" = "$(rev)" ] || fail conflict
     submitted=$(sha256sum "$temp" | cut -d' ' -f1)
+    if [ "$action" = apply ] && [ "$(uci -q get "${role}_admin.main.enabled")" != 1 ]; then fail disabled; fi
     if [ "$action" != verify ];then
-        if [ "$(sha256sum "$temp" | cut -d' ' -f1)" != "$revision" ];then
+        if [ "$submitted" != "$revision" ];then
             [ ! -s "$file.2" ] || mv "$file.2" "$file.3" || fail write
             [ ! -s "$file.1" ] || mv "$file.1" "$file.2" || fail write
             cp "$file" "$file.1" && mv "$temp" "$file" || fail write
@@ -110,6 +111,7 @@ case "$2" in
  service)
     check
     [ -x "$init" ] || fail missing
+    [ ! -d "$file.lock" ] || fail busy
     case "$action" in
       start|stop)
         enable=0; [ "$action" = start ] && enable=1

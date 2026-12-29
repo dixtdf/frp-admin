@@ -249,7 +249,8 @@ function panel(role, platform, refresh) {
   if (!events.length) log.append(t('暂无运行事件','No runtime events'));
   if (operation && !pending) {
    const stop=operation.action==='stop';
-   if (stop?!up:up&&(!client||d.online)&&(!operation.managed||d.registered)) {
+   const fresh=operation.action==='start'||data.pid!==operation.pid;
+   if (stop?!up:up&&fresh&&d.online&&(!operation.managed||d.registered)) {
     message(stop?t('服务已停止','Service stopped'):d.registered?t('服务运行中，已注册','Running and registered'):t('服务运行中','Service running'));
     operation=null;
    } else if (Date.now()-operation.start>30000) {
@@ -263,11 +264,11 @@ function panel(role, platform, refresh) {
  async function control(action) {
   if (locked||operation) return;
   if (dirty() && action!=='stop' && !window.confirm(t('将使用已保存的配置启动，保留当前草稿。继续吗？','Start with saved settings and keep this draft?'))) { toggle.checked=!!data.enabled; return; }
-  operation={action,start:Date.now(),managed:d.registered};
+  operation={action,start:Date.now(),managed:d.registered,pid:data.pid};
   pending=true; display(data);
   try { checked(await service(role,action)); }
   catch(e) {operation=null; message(e.message,true);}
-  finally {pending=false; await refresh();display(data);}
+  finally {pending=false; await refresh();}
  }
  const enter=button(t('编辑原文','Edit source'),()=>edit(true),'fa-primary');
  const conceal=button(t('隐藏原文','Hide source'),()=>edit(false));
@@ -319,6 +320,7 @@ function panel(role, platform, refresh) {
  const tabs=[t('完整配置','Configuration'),t('运行日志','Events'),t('配置历史','History')].map((s,i)=>button(s,()=>select(i)));
  tabbar.append(...tabs);
  function select(i) {
+  if(i && !raw.hidden) edit(false);
   views.forEach((v,j)=>{v.hidden=i!==j;tabs[j].setAttribute('aria-pressed',i===j);});
   if (i===2) showHistory();
   if (i===0) cm?.refresh();
@@ -343,7 +345,7 @@ function panel(role, platform, refresh) {
   if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='f' && !raw.hidden){e.preventDefault();search.focus();}
  },true);
  function syncButtons() {
-  const block=locked||!loaded;
+  const block=locked||!loaded||!!operation;
   enter.disabled=block; verify.disabled=block; saveOnly.disabled=block||!!remote;
   apply.disabled=block||!!remote||!data.enabled||!!operation;
   diffBtn.disabled=block||!dirty();
@@ -361,10 +363,10 @@ function panel(role, platform, refresh) {
   changed();message('');
  }
  async function edit(on) {
-  if (!loaded || locked) return;
+  if (!loaded || (locked && on)) return;
   if (on && !cm) {
    const editor=await tools();
-   if (locked) return;
+   if (locked || !visible) return;
    raw.hidden=false;
    cm=editor.cm(raw,{value:draft,mode:'toml',lineNumbers:true,tabSize:2,indentUnit:2,
     lineWrapping:matchMedia('(max-width: 640px)').matches, inputStyle:'textarea',
@@ -386,9 +388,11 @@ function panel(role, platform, refresh) {
   compare.scrollIntoView({block:'nearest'});
  }
  async function source(which) {
+  const before=revision;
   const value=checked(await read(role,which)).text;
+  if (revision!==before) return message(labels.conflict,true);
   if (locked || !ask()) return;
-  const id=base.split(/^\s*\[/m)[0].match(/^\s*clientID\s*=\s*("[^"\n]*"|'[^'\n]*')/m);
+  const id=base.split(/^\s*\[/m)[0].match(/^\s*clientID\s*=\s*("(?:[^"\\\n]|\\.)*"|'[^'\n]*')\s*(?:#.*)?$/m);
   if (which==='default' && client && !id && /\bclientID\s*=/.test(base)) return message(t('无法安全保留身份，请手动编辑','Cannot preserve ID safely. Edit manually.'),true);
   replace(which==='default'?value.replace('"@ID@"',()=>id?.[1]||'"OpenWrt-'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16)+'"'):value);
  }
@@ -412,6 +416,7 @@ function panel(role, platform, refresh) {
      button(t('重新载入','Reload'),()=>loadCurrent(true)),
      button(t('保留草稿继续编辑','Keep draft'),()=>{
       if (!window.confirm(t('将新文件作为比较基准，保留草稿。保存时会覆盖新文件。','Keep draft against the latest file? Saving will overwrite that file.'))) return;
+      if(!remote || locked) return;
       base=remote.text; revision=remote.revision;remote=null;conflict.replaceChildren();changed();
      })));
    syncButtons();
@@ -423,19 +428,20 @@ function panel(role, platform, refresh) {
   if(wasLoaded) message(t('已重新载入磁盘配置','Reloaded configuration from disk'));
  }
  async function loadCurrent(force=false) {
-  if (locked||fetching) return;
+  if (locked||fetching||operation) return;
   fetching=true;
   const before=revision;
   try {
    const value=checked(await read(role,'current'));
    if (locked||before!==revision || (force && !ask())) return;
+   if (!force && remote && value.revision===revision) {remote=null;conflict.replaceChildren();syncButtons();return;}
    if (!force && loaded && value.revision===revision) return;
    reconcile(value,force);
   } catch(e) {message(e.message,true);}
   finally {fetching=false;}
  }
  async function save(action) {
-  if (locked||!loaded || (action!=='verify'&&remote)) return;
+  if (locked||!loaded || operation || (action!=='verify'&&remote)) return;
   locked=true; cm?.setOption('readOnly',true); display(data);
   try {
    const res=checked(await write(role,draft,revision,action));
@@ -443,7 +449,7 @@ function panel(role, platform, refresh) {
    else {
     base=draft;revision=res.revision;changed();
     if (action==='apply') {
-     operation={action,start:Date.now(),managed:d.registered};
+     operation={action,start:Date.now(),managed:d.registered,pid:data.pid};
      message(t('已保存，等待服务恢复','Saved. Waiting for service'));
     } else message(t('已写入文件，尚未重启服务','Saved to disk. Service not restarted.'));
    }
@@ -490,7 +496,7 @@ return view.extend({
   let flight;
   async function refresh() {
    // Serialize explicit reads after an existing poll so an old response cannot confirm a restart.
-   if (flight) await flight;
+   while (flight) await flight;
    flight=status().then(s=>{
     alert.textContent='';
     roles.forEach((role,i)=>panels[i].update(s[role]));
