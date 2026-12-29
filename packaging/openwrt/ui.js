@@ -140,7 +140,16 @@ function dashboard(d) {
  return link(t('打开管理面板 ↗','Dashboard ↗'),(d.tls?'https':'http')+'://'+addr+':'+d.webPort+'/static/#/');
 }
 function menu(title, ...actions) {
- const m=el('details','fa-menu',el('summary','fa-btn',title+' ▾'),box('fa-pop',...actions));
+ const pop=box('fa-pop',...actions);
+ const m=el('details','fa-menu',el('summary','fa-btn',title+' ▾'),pop);
+ m.addEventListener('toggle',()=>{
+  if (!m.open) return;
+  for (const other of m.closest('.frp-panel').querySelectorAll('details.fa-menu[open]')) if(other!==m) other.open=false;
+  pop.style.transform='';
+  const b=pop.getBoundingClientRect();
+  const x=b.left<8?8-b.left:Math.min(0,innerWidth-b.right-8);
+  pop.style.transform='translateX('+x+'px)';
+ });
  m.addEventListener('click',e=>{ if(e.target.closest('button'))m.open=false; });
  m.addEventListener('focusout',e=>{ if(e.relatedTarget && !m.contains(e.relatedTarget))m.open=false; });
  return m;
@@ -379,7 +388,7 @@ function panel(role, platform, refresh) {
   }
   raw.hidden=findBar.hidden=conceal.hidden=!on;
   maskedBox.hidden=enter.hidden=on;
-  if (on) {cm.refresh(); cm.focus();}
+  if (on) {cm.refresh(); cm.focus();requestAnimationFrame(()=>cm.refresh());}
   else {search.value='';maskedBox.replaceChildren(preview(draft));}
  }
  async function showDiff(a,b) {

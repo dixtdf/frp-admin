@@ -95,7 +95,7 @@
 .frp-app .fa-conflict {margin:0 0 10px;background:var(--warm);color:var(--amber)}
 .frp-app .fa-conflict .fa-row {margin-top:8px}
 .frp-app .fa-compare:not(:empty) {margin:12px 0}
-.frp-app .fa-footer {background:var(--paper);position:sticky;bottom:0;padding:12px 0 calc(12px + env(safe-area-inset-bottom));border-top:1px solid var(--edge);margin-top:10px;z-index:4}
+.frp-app .fa-footer {background:var(--paper);position:relative;bottom:0;padding:12px 0 calc(12px + env(safe-area-inset-bottom));border-top:1px solid var(--edge);margin-top:10px;z-index:4}
 .frp-app .fa-changed {color:var(--amber);font-weight:600}
 body.frp-zoom {overflow:hidden!important}
 .frp-app .fa-stage.fa-full {position:fixed;top:var(--fa-y,0);left:0;right:0;height:var(--fa-vh,100dvh);z-index:9999;margin:0;border-radius:0;overflow:auto;display:flex;flex-direction:column}
@@ -120,11 +120,12 @@ body.frp-zoom {overflow:hidden!important}
  .frp-app .fa-tools>.fa-spacer {display:none}
  .frp-app .fa-tools {justify-content:space-between}
  .frp-app .fa-tools .fa-menu:first-of-type .fa-pop {right:auto;left:0}
+ .frp-app .fa-masked,.frp-app .fa-raw {scroll-padding-bottom:72px}
  .frp-app .fa-tabs {justify-content:space-around;gap:2px;margin-bottom:8px}
  .frp-app .fa-tabs button {padding:4px;font-size:13px}
  .frp-app .fa-screen {height:clamp(250px,43dvh,520px)}
  .frp-app .fa-raw .CodeMirror {font-size:16px}
- .frp-app .fa-footer {padding-top:8px;margin-top:6px}
+ .frp-app .fa-footer {position:sticky;padding-top:8px;margin-top:6px}
  .frp-app .fa-footer .fa-btn {flex:1 0 auto}
  .frp-app .fa-footer .fa-spacer {display:none}
  .frp-app .fa-search input {font-size:16px}

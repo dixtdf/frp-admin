@@ -75,3 +75,4 @@ for role in frpc frps; do
  test "$(uci get ${role}_admin.main.enabled)" = 1
  /etc/init.d/$role-admin enabled
 done'
+python3 tests/router-browser.py "$v" "$(cat work/feed/version)"

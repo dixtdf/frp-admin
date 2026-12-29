@@ -30,11 +30,35 @@ with sync_playwright() as pw:
             page.wait_for_function("getComputedStyle(document.querySelector('.fa-card')).borderRadius === '12px'")
             assert page.locator(".frp-app").evaluate("""el=>el.scrollWidth <= el.clientWidth + 2"""), "horizontal overflow"
             assert page.locator('.frp-panel:visible').count()==1
-            page.screenshot(path=f"work/luci-{sys.argv[1]}-{name}.png",full_page=True)
+            page.evaluate("window.scrollTo(0,0)")
+            page.mouse.move(1,1)
+            page.screenshot(path=f"work/luci-{sys.argv[1]}-{name}.png",full_page=False)
 
         def set_text(root,value):
             root.locator('.CodeMirror').evaluate('(el,text)=>el.CodeMirror.setValue(text)',value)
 
+        if len(sys.argv)>2:
+            expected=sys.argv[2]
+            expect(page.locator('.fa-version')).to_contain_text(expected)
+            for i in [1,0]:
+                role=select(i)
+                expect(role.locator('.fa-run')).to_have_text('Running',timeout=30000)
+                role.locator('.fa-details > summary').click()
+                expect(role.locator('.fa-meta')).to_contain_text(expected)
+                role.locator('.fa-details > summary').click()
+            expect(role.locator('.fa-badges')).to_contain_text("Registered",timeout=40000)
+            expect(role.locator('.fa-masked')).to_contain_text("serverAddr")
+            check_layout('upgraded')
+            page.add_init_script("""new MutationObserver(()=>{
+              if(document.documentElement && document.documentElement.lang!=='zh-CN') document.documentElement.lang='zh-CN';
+            }).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['lang']})""")
+            page.set_viewport_size({"width":390,"height":844})
+            page.reload()
+            expect(page.locator('.frp-panel').first.locator('.fa-badges')).to_contain_text('已注册',timeout=30000)
+            expect(page.locator('.frp-panel').first.locator('.fa-masked')).to_contain_text("serverAddr")
+            check_layout('upgraded-zh')
+            print("OK: LuCI after native upgrade",expected)
+            sys.exit(0)
         for role in ["frps","frpc"]:
             root=select(int(role=="frps"))
             field=root.locator(".fa-masked")
