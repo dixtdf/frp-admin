@@ -1,0 +1,108 @@
+diff --git a/web/frps/src/router/index.ts b/web/frps/src/router/index.ts
+index 8518417..eb8d57b 100644
+--- a/web/frps/src/router/index.ts
++++ b/web/frps/src/router/index.ts
+@@ -36,7 +36,7 @@ const router = createRouter({
+     {path:'/audit',component:()=>import('../views/AccessDesk.vue'),meta:{menu:'audit',admin:true}},
+     {path:'/devices',redirect:'/clients'},
+     {path:'/clients/:id/:section('+Object.values(paths).join('|')+')',component:devices,meta:{menu:'clients'}},
+-    {path:'/templates',component:devices,meta:{menu:'templates',admin:true}},
++    {path:'/templates',component:()=>import('../views/TemplateLibrary.vue'),meta:{menu:'templates',admin:true}},
+     {path:'/tasks',component:()=>import('../views/FleetActivity.vue'),meta:{menu:'tasks',admin:true}},
+     {path:'/events',component:()=>import('../views/FleetActivity.vue'),meta:{menu:'events',edit:true}},
+     {path:'/devices/:section('+sections.join('|')+')',component:devices,meta:{menu:'clients'}},
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 9b72363..9d470a0 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -1,7 +1,7 @@
+ <template>
+  <div class="desk">
+   <div v-if="!batch" class="bar">
+-   <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="router.push({path:'/devices/editor',query:{id:device.ID,view:String(key)}})">{{label}}</button>
++   <button v-for="(label,key) in modes" :key="key" :class="{active:key===mode}" @click="router.push({path:devicePath(device.ID,'editor'),query:{view:String(key)}})">{{label}}</button>
+   </div>
+   <template v-if="mode==='source'||mode==='template'">
+    <template v-if="mode==='source'">
+@@ -109,6 +109,7 @@
+ <script setup lang="ts">
+ import {computed,ref,watch,onMounted,onUnmounted} from 'vue'
+ import {ElMessageBox} from 'element-plus'
++import {devicePath} from '../api/directory'
+ import {useRoute,useRouter,onBeforeRouteLeave,onBeforeRouteUpdate} from 'vue-router'
+ import {request,identity,t,download,stamp} from '../api/admin'
+ import { Upload } from '@element-plus/icons-vue'
+@@ -285,10 +286,7 @@ async function build(){
+  else for(const row of props.devices.filter(d=>selected.value.includes(d.ID))){
+   const d=await current(row.ID)
+   const cfg=JSON.parse(data,(_k,v)=>typeof v==='string'?v.replace(/\{(clientID|user|group|label)\}/g,(_match:string,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||'')):v)
+-  if(route.query.clone){
+-   cfg.proxies=(cfg.proxies||[]).map((p:Data)=>({...p,enabled:false,...(['tcp','udp'].includes(p.type)?{remotePort:0}:{})}))
+-   cfg.visitors=(cfg.visitors||[]).map((p:Data)=>({...p,enabled:false}))
+-  }
++  if(route.query.clone&&row.ID===props.device.ID)throw Error(t('请选择源设备以外的客户端','Select another client as the destination'))
+   if(!withCommon.value)cfg.common=d.Config.common
+   else if(cfg.common){cfg.common.clientID=d.ClientID;cfg.common.user=d.User}
+   edits.push(baseOf(d,cfg))
+@@ -326,6 +324,12 @@ async function exportSafe(){
+ async function library(action:string){
+  const options=action==='list'?undefined:{Name:templateName.value,Remove:action==='remove',Config:action==='save'?JSON.parse(await parse()):undefined}
+  templates.value=await request('tools?op=templates',options?'POST':'GET',options)
++ if(action==='list'&&typeof route.query.template==='string'){
++  const name=route.query.template
++  if(!Object.hasOwn(templates.value,name))throw Error(t('模板已不存在','Template no longer exists'))
++  await replaceSource(templates.value[name]);templateName.value=name
++ }
++ if(action==='save')dirty.value=false
+ }
+ async function preset(name:string){
+  if(!await discard())return
+diff --git a/web/frps/src/views/TemplateLibrary.vue b/web/frps/src/views/TemplateLibrary.vue
+new file mode 100644
+index 0000000..aff9fcc
+--- /dev/null
++++ b/web/frps/src/views/TemplateLibrary.vue
+@@ -0,0 +1,43 @@
++<template>
++ <section class="workspace">
++  <header class="page-head"><div><h1>{{t('模板库','Templates')}}</h1>
++   <p>{{t('模板只保留脱敏配置。应用前需选择客户端并逐台预览。','Templates are redacted. Select clients and review each change before applying.')}}</p></div></header>
++  <div class="surface desk">
++   <div class="bar"><input v-model.trim="term" :placeholder="t('查找模板','Find templates')"><button @click="load()">{{t('刷新','Refresh')}}</button>
++    <router-link to="/batch">{{t('从客户端创建模板','Create from a client')}}</router-link></div>
++   <p v-if="error" role="alert">{{error}}</p>
++   <p v-else-if="!busy&&!rows.length">{{t('没有匹配的模板','No matching templates')}}</p>
++   <article v-for="[name,cfg] in rows" :key="name">
++    <strong>{{name}}</strong>
++    <p>{{t('代理','Proxies')}} {{cfg.proxies?.length||0}} · Visitor {{cfg.visitors?.length||0}} · {{cfg.interval}} s</p>
++    <details><summary>{{t('查看配置','View settings')}}</summary><pre>{{JSON.stringify(cfg,null,2)}}</pre></details>
++    <div class="bar"><router-link :to="{path:'/batch',query:{template:name}}">{{t('使用模板','Use template')}}</router-link>
++     <button @click="download(JSON.stringify(cfg,null,2),'template.json')">{{t('导出','Export')}}</button>
++     <button :disabled="busy" @click="remove(name)">{{t('删除','Delete')}}</button></div>
++   </article>
++  </div>
++ </section>
++</template>
++<script setup lang="ts">
++import {ref,computed,onMounted} from 'vue'
++import {ElMessageBox} from 'element-plus'
++import {request,t,download} from '../api/admin'
++import type {Data} from '../api/directory'
++const templates=ref<Record<string,Data>>({}),term=ref(''),error=ref(''),busy=ref(false)
++const rows=computed(()=>Object.entries(templates.value).filter(([name])=>name.toLowerCase().includes(term.value.toLowerCase())))
++async function load(name?:string){
++ if(busy.value)return
++ busy.value=true;error.value=''
++ try{templates.value=await request('tools?op=templates',name?'POST':'GET',name?{Name:name,Remove:true}:undefined)}
++ catch(e){error.value=String(e)}finally{busy.value=false}
++}
++async function remove(name:string){
++ try{await ElMessageBox.confirm(name,t('删除这个模板？','Remove this template?'),{type:'warning'})}catch{return}
++ await load(name)
++}
++onMounted(()=>load())
++</script>
++<style scoped>
++.surface{padding:20px}article{padding:18px 0;border-top:1px solid var(--header-border);overflow-wrap:anywhere}
++pre{white-space:pre-wrap;max-height:300px;overflow:auto}summary{cursor:pointer}.bar{margin:12px 0}
++</style>
