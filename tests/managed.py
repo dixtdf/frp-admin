@@ -1166,12 +1166,19 @@ def extended(entry,peer):
             original=call("/admin/devices?id="+edit["ID"]+"&config=1")[0]["Config"]
             assert edit["Config"].get("common")==original.get("common")
         page.get_by_placeholder("批量名称",exact=False).fill("qa-{clientID}")
-        click("仅预览批量改名")
+        page.get_by_placeholder("新分组",exact=False).fill("qa-fleet")
+        page.get_by_placeholder("替换标签",exact=False).fill("east,canary")
+        page.get_by_placeholder("上报周期",exact=False).fill("12")
+        click("预览批量设置")
         page.get_by_text('qa-fallback',exact=False).first.wait_for()
         page.get_by_role("button",name="确认应用",exact=False).click()
         page.get_by_text("批量处理结果").wait_for()
         wait(lambda:device()["Label"]=="qa-fallback" and device()["Applied"]==device()["Revision"])
         wait(lambda:call("/admin/devices?id="+peer["ID"])[0]["Label"]=="qa-new-id")
+        for target in [entry["ID"],peer["ID"]]:
+            row=call("/admin/devices?id="+target)[0]
+            assert row["Interval"]==12 and row["Tags"]==["east","canary"] and row["Group"]=="qa-fleet"
+            assert call("/admin/fleet?id="+target)[target][0]["Label"]==row["Label"]
         page.locator(".manage .panel").filter(has_text="批量处理结果").get_by_role("button",name="关闭").click()
         nav=page.locator(".sidebar")
         nav.get_by_role("link",name="客户端管理").click()

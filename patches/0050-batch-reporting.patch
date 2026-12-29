@@ -1,0 +1,213 @@
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index 22365c0..c4df0f7 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -40,8 +40,8 @@ func (h *adminHub) enforce(id string, d *device) {
+ func (h *adminHub) incident(id, kind string, active bool, changes *[]incident) {
+ 	k := id + "/" + kind
+ 	v := h.Alerts[k]
+-	if d := h.items[id]; d != nil {
+-		v.Label = d.disk.Info.Label
++	if d := h.items[id]; d != nil && active && (v.First == 0 || v.Resolved != 0) {
++		v.Label = d.disk.displayName()
+ 	}
+ 	now := time.Now().Unix()
+ 	if active {
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index 5049cbb..798220c 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -22,6 +22,7 @@ type bucket struct {
+ }
+ type adminEvent struct {
+ 	Source, Level, Mapping string
++	Label                  string `json:",omitempty"`
+ 	At                     int64
+ 	Kind                   string
+ 	Value                  int
+@@ -58,7 +59,7 @@ func (d *device) event(kind string, value int) {
+ 	case "received", "validating", "applying", "reconnecting", "applied", "apply failed", "report", "mapping unavailable", "mapping ready", "mapping removed", "diagnostic":
+ 		source = "frpc"
+ 	}
+-	d.events = append(d.events, adminEvent{At: time.Now().Unix(), Kind: kind, Value: value, Source: source, Level: level})
++	d.events = append(d.events, adminEvent{Label: d.disk.displayName(), At: time.Now().Unix(), Kind: kind, Value: value, Source: source, Level: level})
+ 	if len(d.events) > 500 {
+ 		d.events = d.events[len(d.events)-500:]
+ 	}
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 5ef8f41..0b2617a 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -14,6 +14,7 @@ type task struct {
+ 	Revision              uint64
+ 	At, Updated           int64
+ 	Action, State, Reason string
++	Label                 string `json:",omitempty"`
+ 	Steps                 []string
+ 	Upgrade               *admin.Upgrade `json:",omitempty"`
+ }
+@@ -35,9 +36,14 @@ func (v *record) advance(state, reason string) bool {
+ 	t.Steps = append(slices.Clone(t.Steps[:min(15, len(t.Steps))]), state)
+ 	return true
+ }
++func (v *record) displayName() string {
++	if v.Info.Label != "" { return v.Info.Label }
++	return v.Info.ClientID
++}
++
+ func (v *record) begin(op string) {
+ 	v.advance("cancelled", "superseded")
+-	v.Tasks = append([]task{{Revision: v.Info.Revision, Action: op, At: time.Now().Unix()}}, v.Tasks[:min(99, len(v.Tasks))]...)
++	v.Tasks = append([]task{{Label: v.displayName(), Revision: v.Info.Revision, Action: op, At: time.Now().Unix()}}, v.Tasks[:min(99, len(v.Tasks))]...)
+ 	v.advance("waiting", "")
+ }
+ func (h *adminHub) progress(d *device, state, why string) {
+@@ -226,7 +232,7 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		// A temporary disconnect or access change must not consume the
+ 		// pending revision. Keep its delivery state at the head of the queue.
+ 		now := time.Now().Unix()
+-		event := task{Revision: i.Revision, Action: action, At: now, Updated: now, State: "success", Steps: []string{"success"}}
++		event := task{Label: v.displayName(), Revision: i.Revision, Action: action, At: now, Updated: now, State: "success", Steps: []string{"success"}}
+ 		v.Tasks = append([]task{v.Tasks[0], event}, v.Tasks[1:min(99, len(v.Tasks))]...)
+ 	} else {
+ 		v.begin(action)
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index e5a308b..d54fb9d 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -220,9 +220,9 @@ func (h *adminHub) applyBatch(w http.ResponseWriter, edits []editRequest, previe
+ 			targets[key] = true
+ 		}
+ 		i.Revision++
+-		v.begin("publish")
+ 		i.Interval = v.Config.Interval
+ 		i.Label, i.Group, i.Tags = q.Label, q.Group, q.Tags
++		v.begin("publish")
+ 		if !h.available(v, h.rules) {
+ 			fail(w, 409, "reserved port or domain")
+ 			return
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index 1c87db7..e27fc70 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -58,7 +58,8 @@
+     <input v-model.trim="newName" :placeholder="t('批量名称，如 路由-{clientID}','Name pattern, e.g. Router-{clientID}')">
+     <input v-model.trim="newGroup" :placeholder="t('新分组（留空不变）','New group (optional)')">
+     <input v-model.trim="newTags" :placeholder="t('替换标签（逗号分隔，留空不变）','Replace tags (comma separated)')">
+-    <button :disabled="!(newName||newGroup||newTags)||!selected.length" @click="run(rename)">{{t('仅预览批量改名','Preview names only')}}</button>
++    <input v-model.number="newInterval" type="number" min="5" max="300" :placeholder="t('上报周期（秒，留空不变）','Report interval (optional)')">
++    <button :disabled="!(newName||newGroup||newTags||newInterval)||!selected.length" @click="run(rename)">{{t('预览批量设置','Preview batch settings')}}</button>
+    </div>
+   </template>
+   <template v-if="mode==='history'">
+@@ -166,15 +167,21 @@ async function replaceSource(data:Data,rebase=false){
+  if(rebase)base.value=baseOf(props.device,props.config)
+  loadConfig(data);dirty.value=!rebase
+ }
+-const newName=ref(''),newGroup=ref(''),newTags=ref('')
++const newInterval=ref<number|string>(''),newName=ref(''),newGroup=ref(''),newTags=ref('')
+ watch([()=>props.device.Revision,()=>props.device.Digest],invalidate)
+-watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName,newGroup,newTags],invalidate,{deep:true})
++watch(()=>props.devices.map(d=>[d.ID,d.Revision,d.Digest].join('/')).sort().join(','),()=>{
++ if(pending.value.some(e=>!props.devices.some(d=>d.ID===e.ID&&d.Revision===e.Revision&&d.Digest===e.Digest))){
++  invalidate();error.value=t('目标版本已变更，请重新预览','A target changed. Preview again.')
++ }
++})
++watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName,newGroup,newTags,newInterval],invalidate,{deep:true})
+ async function rename(){
++ if(newInterval.value!==''&&(!Number.isInteger(newInterval.value)||Number(newInterval.value)<5||Number(newInterval.value)>300))throw Error(t('上报周期应为 5 到 300 秒','Report interval must be 5 to 300 seconds'))
+  const changes=[]
+  for(const id of selected.value){
+   const d=await current(id)
+   const name=newName.value.replace(/\{(clientID|label|group|user)\}/g,(_match,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||''))
+-  changes.push({...baseOf(d,d.Config),Label:name||d.Label,Group:newGroup.value||d.Group,Tags:newTags.value?newTags.value.split(',').map(s=>s.trim()).filter(Boolean):d.Tags})
++  changes.push({...baseOf(d,{...d.Config,interval:newInterval.value||d.Config.interval}),Label:name||d.Label,Group:newGroup.value||d.Group,Tags:newTags.value?newTags.value.split(',').map(s=>s.trim()).filter(Boolean):d.Tags})
+  }
+  await preview(changes)
+ }
+@@ -221,8 +228,10 @@ async function loadDraft(){
+ }
+ function parse(){return request<string>('tools?op=convert','POST',{Format:format.value,Text:source.value})}
+ function changeFormat(f:string){run(async()=>{
+- const Config=JSON.parse(await parse())
+- source.value=await request('tools?op=convert','POST',{Format:f,Config})
++ const before=source.value,Config=JSON.parse(await parse())
++ const converted=await request<string>('tools?op=convert','POST',{Format:f,Config})
++ if(source.value!==before)throw Error(t('内容已改变，请重试转换','Content changed. Retry conversion.'))
++ source.value=converted
+  format.value=f
+ })}
+ function loadFile(e:Event){
+diff --git a/web/frps/src/views/FleetActivity.vue b/web/frps/src/views/FleetActivity.vue
+index b05b34f..224ced3 100644
+--- a/web/frps/src/views/FleetActivity.vue
++++ b/web/frps/src/views/FleetActivity.vue
+@@ -39,10 +39,10 @@ const all=computed(()=>{
+  for(const d of devices.value){
+   const v=data.value[d.ID],base={id:d.ID,name:nameOf(d)}
+   if(!v)continue
+-  if(tasks)for(const e of v)out.push({...base,op:e.Action,detail:'v'+e.Revision,state:e.State,at:e.Updated,steps:[...e.Steps,e.Reason].filter(Boolean).map(word).join(' → ')})
++  if(tasks)for(const e of v)out.push({...base,name:e.Label||base.name,op:e.Action,detail:['v'+e.Revision,e.Upgrade?.Tag].filter(Boolean).join(' · '),state:e.State,at:e.Updated,steps:[...e.Steps,e.Reason].filter(Boolean).map(word).join(' → ')})
+   else{
+-   for(const e of v.Alerts||[])out.push({...base,op:e.Kind,detail:'×'+e.Count,state:e.Resolved?'resolved':'active',at:e.Resolved||e.Last})
+-   for(const e of v.Events||[])out.push({...base,op:e.Kind,detail:e.Mapping||e.Value||'',state:e.Level,at:e.At})
++   for(const e of v.Alerts||[])out.push({...base,name:e.Label||base.name,op:e.Kind,detail:'×'+e.Count,state:e.Resolved?'resolved':'active',at:e.Resolved||e.Last})
++   for(const e of v.Events||[])out.push({...base,name:e.Label||base.name,op:e.Kind,detail:e.Mapping||e.Value||'',state:e.Level,at:e.At})
+   }
+  }
+  return out.sort((a,b)=>b.at-a.at)
+@@ -50,6 +50,7 @@ const all=computed(()=>{
+ const states=computed(()=>Array.from(new Set<string>(all.value.map(x=>x.state))))
+ const rows=computed(()=>all.value.filter(x=>(!id.value||x.id===id.value)&&(!state.value||state.value===x.state)&&[x.name,x.detail,word(x.op),x.steps].join(' ').toLowerCase().includes(term.value.toLowerCase())))
+ watch([term,state,id],()=>page.value=1)
++watch(rows,v=>page.value=Math.min(page.value,Math.max(1,Math.ceil(v.length/25))))
+ let timer:number,busy=false
+ async function load(){
+  if(document.hidden||busy)return
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 5afebdb..503fd4b 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -242,6 +242,7 @@
+         <small>{{t('支持 transport、healthCheck、plugin 等官方字段。插件需在客户端 adminPlugins 允许列表内。','Supports transport, healthCheck, plugin and other official fields. Plugins require local approval in adminPlugins.')}}</small>
+       </div>
+       <p v-else>{{question}}</p>
++      <small v-if="device">{{t('变更目标','Target')}} · {{device.Label||device.ClientID}} / {{device.ClientID}} · v{{device.Revision}} → v{{device.Revision+1}} · {{device.Online?t('保存后下发','Apply after saving'):t('离线排队','Queued until online')}}</small>
+       <p v-if="warning" class="port-note" role="alert">{{warning}}</p>
+       <el-alert v-if="problem" :title="problem" type="error" :closable="false"/>
+       <template #footer>
+@@ -488,11 +489,13 @@ function show(m:string,t:string){
+ function settings(){show('settings',t('设备配置','Device settings'))}
+ function confirmChange(q:string,c?:Config,u=false){show('confirm',t('确认变更','Confirm change'));pending=c;undo=u;question.value=q}
+ function toggle(k:Kind,i:number){
++  kind.value=k
+   const c=copy(),e=c[k][i]
+   e.enabled=e.enabled===false
+   confirmChange((e.enabled?t('启用 ','Enable '):t('停用 ','Disable '))+e.name+'？',c)
+ }
+ function remove(k:Kind,i:number){
++  kind.value=k
+   const c=copy(),[e]=c[k].splice(i,1)
+   confirmChange(t('删除 ','Delete ')+e.name+t('？现有连接可能中断。','? Existing connections may be interrupted.'),c)
+ }
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index bb71999..7f3b25c 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -19,6 +19,7 @@
+   <p v-if="!rows.length">{{t('暂无任务','No tasks yet')}}</p>
+   <div v-for="(row,i) in rows" :key="i" class="row">
+    <div><strong>v{{row.Revision}} · {{word(row.Action)}} {{row.Upgrade?.Tag}} · {{word(row.State)}}</strong>
++    <small v-if="row.Label&&row.Label!==(device.Label||device.ClientID)">{{t('当时名称','Previous name')}} · {{row.Label}}</small>
+     <p>{{row.Steps.map(word).join(' → ')}}</p>
+     <small v-if="row.Reason">{{word(row.Reason)}}</small>
+    </div>
+@@ -33,7 +34,7 @@ import {status,type Row} from '../api/fleet'
+ import ReleasePanel from './ReleasePanel.vue'
+ const props=defineProps<{device:Row}>()
+ const emit=defineEmits(['saved'])
+-type Task={Upgrade?:{Tag:string},Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
++type Task={Label?:string,Upgrade?:{Tag:string},Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
+ const rows=ref<Task[]>([]),error=ref(''),busy=ref(false),pending=ref(''),revision=ref(0)
+ import {taskWord as word} from '../api/task'
+ import {useRouter,useRoute} from 'vue-router'
