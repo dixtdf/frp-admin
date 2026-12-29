@@ -3,15 +3,20 @@
  --accent:#1762cc;--tint:#eaf2ff;--green:#10774d;--good:#e5f7ef;--red:#af302c;--bad:#fff0ee;
  --amber:#905508;--warm:#fff6dd;
  max-width:1200px;min-width:0;margin:0 auto 2rem;color:var(--ink);font:14px/1.5 system-ui,sans-serif;
- text-align:left;overflow-wrap:anywhere;isolation:isolate
+ text-align:left;overflow-wrap:anywhere;position:relative
 }
 @media (prefers-color-scheme:dark) {
  .frp-app {--paper:#182332;--ink:#ebf1fa;--muted:#adbed4;--soft:#111b29;--edge:#35465b;--accent:#8fbdff;
   --tint:#1f385c;--green:#67dfaf;--good:#113d35;--red:#ffa59a;--bad:#502928;--amber:#ffd485;--warm:#45361d}
 }
-:is([data-darkmode="true"],[data-theme="dark"],.dark,.theme-dark) .frp-app {
+:is([data-darkmode="true"],[data-theme="dark"],[theme="dark"],.dark,.theme-dark) .frp-app {
  --paper:#182332;--ink:#ebf1fa;--muted:#adbed4;--soft:#111b29;--edge:#35465b;--accent:#8fbdff;
  --tint:#1f385c;--green:#67dfaf;--good:#113d35;--red:#ffa59a;--bad:#502928;--amber:#ffd485;--warm:#45361d
+}
+:is([data-darkmode="false"],[data-theme="light"],[theme="light"]) .frp-app {
+ --paper:#fff;--ink:#17283e;--muted:#586a81;--soft:#f4f7fb;--edge:#dae2ec;
+ --accent:#1762cc;--tint:#eaf2ff;--green:#10774d;--good:#e5f7ef;--red:#af302c;--bad:#fff0ee;
+ --amber:#905508;--warm:#fff6dd
 }
 .frp-app * {box-sizing:border-box}
 .frp-app [hidden],.frp-app :is(.fa-note,.fa-error,.fa-conflict,.fa-compare,.fa-message,.fa-review):empty {display:none!important}
@@ -33,7 +38,7 @@
 .frp-app .fa-run:before {content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
 .frp-app .fa-run.fa-on,.frp-app .fa-plus {color:var(--green)}
 .frp-app .fa-switch {display:flex;align-items:center;gap:7px;position:relative;margin:0;cursor:pointer;font-size:13px;color:var(--ink)}
-.frp-app .fa-switch input {position:absolute;opacity:0;width:38px;height:24px;margin:0;cursor:pointer;display:block}
+.frp-app .fa-switch input {position:absolute;top:0;left:0;opacity:0;width:38px;height:24px;margin:0;cursor:pointer;display:block;z-index:1}
 .frp-app .fa-switch span {background:#8091a6;width:38px;height:22px;border-radius:15px;padding:3px}
 .frp-app .fa-switch span:after {content:'';display:block;background:white;width:16px;height:16px;border-radius:50%;transition:transform .15s}
 .frp-app .fa-switch input:checked+span {background:#1762cc}

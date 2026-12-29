@@ -102,9 +102,9 @@ with sync_playwright() as pw:
         # Hide only the frps executable temporarily in this isolated guest.
         remote('mv /usr/bin/frps-admin /usr/bin/frps-admin.test')
         try:
-            page.add_init_script("""new MutationObserver((_,obs)=>{
-              if(document.documentElement){document.documentElement.lang="zh-CN";obs.disconnect()}
-            }).observe(document,{childList:true})""")
+            page.add_init_script("""new MutationObserver(()=>{
+              if(document.documentElement && document.documentElement.lang!=='zh-CN') document.documentElement.lang='zh-CN';
+            }).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['lang']})""")
             page.reload()
             expect(page.locator('.frp-panel')).to_have_count(1)
             expect(page.locator('.fa-roles')).to_have_count(0)

@@ -91,7 +91,7 @@ function masked(text) {
   if (/^\s*#/.test(line)) return '# …';
   const m=line.match(/^(\s*([\w.-]+)\s*=\s*)(.*)$/);
   if (!m) return hiddenValue;
-  const safe=/^(serverAddr|serverPort|bindAddr|bindPort|clientID|adminMode|adminLowPower|adminInterval|adminPortReuse|adminAutoCert|loginFailExit|localIP|localPort|remotePort|type|enabled|webServer\.(addr|port)|transport\.(protocol|tcpMux|poolCount|tls\.enable)|protocol|tcpMux|poolCount|useSystemCa|enable|level|log\.level|auth\.method)$/i;
+  const safe=/^(serverAddr|serverPort|bindAddr|bindPort|clientID|adminMode|adminLowPower|adminInterval|adminPortReuse|adminAutoCert|loginFailExit|localIP|localPort|remotePort|type|enabled|webServer\.(addr|port)|transport\.(protocol|tcpMux|poolCount|tls\.(enable|force|useSystemCa))|protocol|tcpMux|poolCount|useSystemCa|enable|level|log\.level|auth\.method)$/i;
   const scalar=/^(?:true|false|\d+|"[a-zA-Z0-9._:\[\]-]*"|'[a-zA-Z0-9._:\[\]-]*')\s*$/;
   return m[1]+(safe.test(m[2]) && scalar.test(m[3]) ? m[3] : '"'+hiddenValue+'"');
  });
@@ -162,7 +162,7 @@ function panel(role, platform, refresh) {
  const check=button(t('检查更新','Check updates'),checkVersion);
  const more=el('details','fa-details',el('summary','',t('运行信息与升级','Runtime & updates')),meta,versions);
  const toggle=E('input',{type:'checkbox','aria-label':t('启用并开机启动','Enable and start at boot')});
- const run=el('strong','fa-run');
+ const run=el('strong','fa-run'), build=el('span','fa-muted');
  const restart=button(t('重启','Restart'),()=>control('restart'));
  const toggleLabel=el('label','fa-switch',toggle,el('span',''),t('启用并开机启动','Enable and start at boot'));
  toggle.addEventListener('change',()=>control(toggle.checked?'start':'stop').catch(e=>{toggle.checked=!!data.enabled; message(e.message,true);}));
@@ -178,7 +178,7 @@ function panel(role, platform, refresh) {
  }
  function row(k,v) {return box('fa-cell',el('span','fa-muted',k),el('strong','',String(v==null||v===''?'—':v)));}
  function badge(label,ok) {return el('span','fa-badge '+(ok?'fa-good':''),label);}
- head.append(el('h3','',title+' '+role),run,el('span','fa-spacer'),toggleLabel,restart,
+ head.append(el('h3','',title+' '+role),run,build,el('span','fa-spacer'),toggleLabel,restart,
   menu(t('更多','More'),button(t('刷新','Refresh'),refresh),button(t('导出诊断','Export diagnostics'),()=>download(role+'-status.json',JSON.stringify(snapshot(),null,2)))));
  const pkgName='openwrt-'+platform.arch+'.tar';
  const guide=link(t('安装说明 ↗','Package guide ↗'),'https://github.com/dixtdf/frp-admin/blob/main/docs/openwrt.md');
@@ -210,8 +210,9 @@ function panel(role, platform, refresh) {
   const synced=d.runningDigest && d.runningDigest===data.revision;
   const state=operation ? t('正在切换','Updating') : up?t('运行中','Running'):data.enabled?t('等待启动','Waiting for startup'):t('已停止','Stopped');
   run.textContent=state;
+  build.textContent=d.build && d.build!=='development'?d.build:data.package;
   run.classList.toggle('fa-on',up);
-  toggle.checked=!!data.enabled;
+  toggle.checked=pending && operation && ['start','stop'].includes(operation.action)?operation.action==='start':!!data.enabled;
   toggle.disabled=locked||!!operation;
   restart.disabled=!data.enabled||!up||locked||!!operation;
   badges.replaceChildren(); address.replaceChildren();
@@ -225,7 +226,7 @@ function panel(role, platform, refresh) {
     row(t('内存','Memory'),data.rss?(data.rss/1024).toFixed(1)+' MiB':null),row(t('运行时间','Uptime'),duration(d.uptime)));
   } else {
    const l=d.listener||{};
-   address.append(t('控制端口 ','Control port ')+(l.bindPort||'—'),t('面板端口 ','Dashboard port ')+(l.webPort||'—')+(l.shared?t('（复用）',' (shared)'):''));
+   address.append(el('span','',t('控制端口 ','Control port ')+(l.bindPort||'—')),el('span','',t('面板端口 ','Dashboard port ')+(l.webPort||'—')+(l.shared?t('（复用）',' (shared)'):'')));
    const url=dashboard(l);
    if (url) address.append(url);
    metrics.replaceChildren(row(t('在线客户端','Online clients'),l.clients),row(t('在线托管','Managed online'),l.managed),
@@ -255,13 +256,13 @@ function panel(role, platform, refresh) {
     operation=null;
     message(t('尚未确认服务恢复，请检查状态和日志','Recovery not confirmed. Check status and logs.'),true);
    }
-   if (!operation) {toggle.disabled=locked; restart.disabled=!up||!data.enabled||locked;}
+   if (!operation) {run.textContent=up?t('运行中','Running'):t('已停止','Stopped');toggle.disabled=locked; restart.disabled=!up||!data.enabled||locked;}
   }
   syncButtons();
  }
  async function control(action) {
   if (locked||operation) return;
-  if (dirty() && action!=='stop' && !window.confirm(t('将使用已保存的配置启动，保留当前草稿。继续吗？','Start with saved settings and keep this draft?'))) return;
+  if (dirty() && action!=='stop' && !window.confirm(t('将使用已保存的配置启动，保留当前草稿。继续吗？','Start with saved settings and keep this draft?'))) { toggle.checked=!!data.enabled; return; }
   operation={action,start:Date.now(),managed:d.registered};
   pending=true; display(data);
   try { checked(await service(role,action)); }
