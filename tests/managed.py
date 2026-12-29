@@ -98,6 +98,7 @@ def browser_check():
         page.get_by_role("alert").wait_for()
         page.locator("input[type=password]").fill("integration-only")
         page.get_by_role("button", name="登录").click()
+        page.locator(".directory .client-card").filter(has_text="node0").get_by_role("link",name="概览").click()
         page.locator(".picker .el-tag").first.wait_for()
         page.get_by_role("button", name="代理映射", exact=True).click()
         page.get_by_role("button", name="添加映射").click()
@@ -195,7 +196,7 @@ def browser_check():
         button("设备概况")
         page.get_by_role("heading", name="UI node").wait_for()
         original_page=page.url
-        assert "#/devices/summary?id=" in original_page
+        assert "#/clients/" in original_page and original_page.endswith("/overview")
         page.locator(".picker .el-select").click()
         page.get_by_role("option").filter(has_text="node1").click()
         page.wait_for_function("previous => location.href !== previous",arg=original_page)
@@ -210,7 +211,7 @@ def browser_check():
             page.get_by_role("option").filter(has_text="UI node").wait_for()
             page.get_by_role("option").filter(has_text="node1").wait_for(state="hidden")
             assert page.get_by_role("option").count()==1
-            page.get_by_role("heading",name="设备管理",exact=True).click()
+            page.get_by_role("heading",name="UI node",exact=True).click()
             page.get_by_role("option").first.wait_for(state="hidden")
         print("OK: Chrome proxy and Visitor CRUD, disable/enable, advanced field round trip, group search")
         button("配置中心")
@@ -223,7 +224,7 @@ def browser_check():
             page.wait_for_timeout(250)
         assert json.loads(editor.input_value())["interval"] == 10
         button("版本历史")
-        page.wait_for_function("() => location.hash.includes('/devices/editor?') && location.hash.includes('view=history')")
+        page.wait_for_function("() => location.hash.includes('/config?') && location.hash.includes('view=history')")
         page.get_by_text("预览回滚", exact=False).first.click()
         page.get_by_role("button", name="确认应用", exact=False).wait_for()
         button("双端向导")
@@ -237,6 +238,7 @@ def browser_check():
         panel.get_by_text("目标已配置",exact=False).wait_for()
         page.get_by_role("button", name="确认应用", exact=False).click()
         wait(lambda: echo(18199))
+        button("代理映射")
         button("映射诊断")
         panel.locator("select").select_option(label="proxies/pair-demo")
         button("检查状态")
@@ -245,7 +247,7 @@ def browser_check():
         panel.get_by_text("实时状态日志").wait_for()
         assert panel.get_by_placeholder("搜索事件或映射").input_value()=="pair-demo"
         capture("monitor")
-        for tab in ["配置中心", "资源配额", "资源监控"]:
+        for tab in ["配置中心", "设置", "资源监控"]:
             button(tab)
             page.set_viewport_size({"width":390, "height":900})
             page.locator("article .desk").wait_for()
@@ -282,8 +284,14 @@ def browser_check():
         translated("查看客户端及其连接状态", "Manage connected clients and their status")
         page.get_by_placeholder("搜索客户端…").wait_for()
         page.locator(".el-pagination__total").filter(has_text="共").wait_for()
+        page.locator(".client-name-link").first.wait_for()
         capture("clients")
-        page.locator(".client-card").filter(has_text="node0").first.click()
+        page.get_by_placeholder("搜索客户端…").fill("canary")
+        assert page.locator(".client-card").count()==1
+        page.set_viewport_size({"width":390,"height":900})
+        capture("clients-mobile")
+        page.set_viewport_size({"width":1366,"height":900})
+        page.locator(".client-card").filter(has_text="node0").get_by_role("link",name="概览").click()
         translated("首次连接", "First Connected")
         capture("client-detail")
         page.goto(ROOT + "/static/#/proxies")
@@ -337,7 +345,13 @@ def browser_check():
         page.reload()
         page.get_by_label("选择备份").wait_for()
         assert page.get_by_label("frps source").is_editable() is False
-        page.locator(".sidebar").get_by_role("link",name="注册设备").click()
+        for label,route in (("任务中心","tasks"),("日志与告警","events")):
+            page.locator(".sidebar").get_by_role("link",name=label,exact=True).click()
+            page.wait_for_url("**/#/"+route)
+            page.locator(".surface .row").first.wait_for()
+            capture(route)
+        page.locator(".sidebar").get_by_role("link",name="客户端管理").click()
+        button("添加客户端")
         page.get_by_role("heading",name="新设备注册模板").wait_for()
         assert not page.locator(".picker,.server-page,.device-tabs").count()
         print("OK: scoped server navigation, legacy bookmarks, history, device switching and enrollment")
@@ -437,12 +451,15 @@ def operations(a, b):
         page.get_by_label("用户名").fill("observer")
         page.locator("input[type=password]").fill("fixture-only-secret")
         page.get_by_role("button",name="登录").click()
+        page.locator(".directory .client-card").first.wait_for()
+        assert "#/clients" in page.url
+        page.locator(".client-name-link").first.click()
         page.locator(".metrics").wait_for()
-        assert "#/devices/summary" in page.url
-        for path in ("audit","security/accounts","devices/tasks","server/history","batch"):
+        assert not page.get_by_role("button",name="添加映射").count()
+        for path in ("audit","security/accounts","devices/tasks","server/history","batch","tasks","events","templates","enroll"):
             page.goto(ROOT+"/static/#/"+path)
-            page.wait_for_function("() => location.hash.startsWith('#/devices/summary')")
-            page.locator(".metrics").wait_for()
+            page.wait_for_function("() => location.hash==='#/clients'")
+            page.locator(".directory").wait_for()
         assert not private and page.locator(".sidebar-link").count()==2
         assert not page.locator(".server-page,.enrollment").count()
         browser.close()
@@ -758,6 +775,7 @@ adminLegacyToken = "integration-previous"
         def click(text):
             page.get_by_role("button",name=text,exact=True).click()
         click("登录")
+        page.get_by_role("link",name="检查接入条件").click()
         click("资源监控")
         page.get_by_text("可用指纹配对",exact=False).wait_for()
         click("配置中心")
@@ -1105,7 +1123,7 @@ def extended(entry,peer):
             page.get_by_role("button",name="确认应用",exact=False).click()
         assert apply.value.ok
         wait(lambda:device()["Config"]["common"]["adminConflictPolicy"]=="manual" and device()["Applied"]==device()["Revision"])
-        page.locator(".sidebar").get_by_role("link",name="模板与批量").click()
+        page.locator(".sidebar").get_by_role("link",name="批量管理").click()
         for system in ("OpenWrt","Linux","Windows","Docker","HTTP","低资源","TCP"):
             click(system)
             data=json.loads(page.get_by_label("Configuration",exact=True).input_value())
@@ -1126,7 +1144,8 @@ def extended(entry,peer):
         wait(lambda:call("/admin/devices?id="+peer["ID"])[0]["Label"]=="qa-new-id")
         page.locator(".manage .panel").filter(has_text="批量处理结果").get_by_role("button",name="关闭").click()
         nav=page.locator(".sidebar")
-        nav.get_by_role("link",name="设备管理").click()
+        nav.get_by_role("link",name="客户端管理").click()
+        page.locator(".client-name-link").first.click()
         click("资源监控")
         click("30 天")
         click("日志与告警")
@@ -1140,10 +1159,11 @@ def extended(entry,peer):
         click("订阅审计")
         click("暂停订阅")
         click("EN")
-        nav.get_by_role("link",name="Devices",exact=True).click()
+        nav.get_by_role("link",name="Clients",exact=True).click()
+        page.locator(".client-name-link").first.click()
         page.locator(".metrics").wait_for()
         page.set_viewport_size({"width":390,"height":920})
-        for tab in ("Tasks","Configuration","Monitoring","Logs & alerts","Quotas"):
+        for tab in ("Tasks","Configuration","Monitoring","Logs & alerts","Settings"):
             click(tab)
             page.locator("article .desk").wait_for()
             assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"),tab

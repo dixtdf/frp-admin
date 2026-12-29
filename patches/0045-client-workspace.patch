@@ -1,0 +1,1278 @@
+diff --git a/web/frps/src/AdminRoot.vue b/web/frps/src/AdminRoot.vue
+index 6cca040..b714627 100644
+--- a/web/frps/src/AdminRoot.vue
++++ b/web/frps/src/AdminRoot.vue
+@@ -41,7 +41,7 @@ async function enter(){
+  await router.isReady()
+  const current=router.currentRoute.value
+  if(identity.value.role==='admin'&&sessionStorage.getItem('frp.server.trial'))await router.replace('/server/config')
+- else if(!allowedPage(current))await router.replace('/devices/summary')
++ else if(!allowedPage(current))await router.replace('/clients')
+  signedIn.value=true
+ }
+ onMounted(async()=>{
+diff --git a/web/frps/src/App.vue b/web/frps/src/App.vue
+index ee493af..158a88c 100644
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -11,7 +11,7 @@
+           >
+             <span class="hamburger-icon">&#9776;</span>
+           </button>
+-          <router-link :to="identity.role==='viewer'?'/devices/summary':'/'" class="brand" @click="closeSidebar">
++          <router-link :to="identity.role==='viewer'?'/clients':'/'" class="brand" @click="closeSidebar">
+             <LogoIcon class="logo-icon" aria-hidden="true"/>
+             <span>frp <b>Admin</b></span>
+           </router-link>
+@@ -100,12 +100,13 @@ const groups=computed(()=>{
+    {key:'proxies',path:'/proxies',icon:Connection,label:t('全局映射','All proxies'),show:edit},
+   ]},
+   {title:t('客户端','Clients'),items:[
+-   {key:'clients',path:'/clients',icon:User,label:t('客户端列表','All clients'),show:edit},
+-   {key:'devices',path:'/devices/summary',icon:Monitor,label:t('设备管理','Devices'),show:true},
+-   {key:'enroll',path:'/enroll',icon:Plus,label:t('注册设备','Enrollment'),show:edit},
+-   {key:'batch',path:'/batch',icon:Files,label:t('模板与批量','Templates & batch'),show:edit},
++   {key:'clients',path:'/clients',icon:User,label:t('客户端管理','Clients'),show:true},
++   {key:'batch',path:'/batch',icon:Files,label:t('批量管理','Batch actions'),show:edit},
++   {key:'templates',path:'/templates',icon:Plus,label:t('配置模板','Templates'),show:admin},
+   ]},
+   {title:t('系统','System'),items:[
++   {key:'tasks',path:'/tasks',icon:Operation,label:t('任务中心','Tasks'),show:admin},
++   {key:'events',path:'/events',icon:Monitor,label:t('日志与告警','Events & alerts'),show:edit},
+    {key:'security',path:'/security/profile',icon:Lock,label:t('账号与安全','Access'),show:true},
+    {key:'audit',path:'/audit',icon:Document,label:t('操作审计','Audit log'),show:admin},
+   ]}
+diff --git a/web/frps/src/api/admin.ts b/web/frps/src/api/admin.ts
+index d7a26a3..4a7618f 100644
+--- a/web/frps/src/api/admin.ts
++++ b/web/frps/src/api/admin.ts
+@@ -27,6 +27,7 @@ export async function logout(){
+ export const english=ref(localStorage.getItem('frp.language')==='en')
+ export function t(zh:string,en:string){return english.value?en:zh}
+ const messages:Record<string,string>={
++ 'stop and unbind client before removal':'请先停用 frpc，解除绑定和禁止状态并核对 ClientID','clear device reservations first':'请先清除端口、域名和配额预留','visitor dependency exists':'仍有 Visitor 依赖此设备',
+  'client identity already reserved':'目标身份已被占用，请检查其他设备或待迁移记录','mapping name, port or domain conflict':'映射名、端口或域名冲突，请检查其他设备和服务端端口限制','local configuration changed; reload before replacing':'本地配置已变更，重新加载并核对差异后再提交','configuration changed or duplicate device':'版本已变更或设备重复，请刷新列表','configuration changed':'版本已变更，请刷新','reserved port or domain':'端口或域名已预留','reserved port':'端口已预留','reserved domain':'域名已预留','configuration too large':'配置超出容量限制','no previous revision':'没有可恢复的版本','unknown device':'设备不存在','unknown mapping':'映射不存在','invalid or oversized request':'请求字段有误或超出大小限制','secret required for new or renamed entry':'新增或改名时需重新输入凭据','missing local secret':'找不到原有本地凭据，请重新填写','invalid document or secret placeholder':'配置内容或凭据占位符无效','invalid format or fields':'格式或字段有误','standalone TOML, YAML or JSON required':'需要独立的 TOML、YAML 或 JSON 文件','full mode required':'请启用 full 完全托管模式','missing runtime settings':'缺少运行参数','configuration directory must be writable and support atomic replacement':'配置目录需要支持写入与原子替换，请检查容器目录挂载','confirm or revert pending trial':'请先确认或回滚正在试运行的配置','trial is not active':'试运行已结束或尚未启动','disk differs from running configuration':'磁盘与运行配置不一致，请先核对外部变更','configuration rolled back; publish a new revision':'已自动回滚，请修正配置后发布新版本','local configuration changed; reload and reconcile':'本地配置已变更，请重新加载并核对','file or privilege requires local approval':'文件路径或权限需本地授权','destination not approved locally':'迁移目标尚未在客户端授权','file busy':'文件正在被修改','invalid server settings':'服务端配置未通过校验','invalid server fields':'服务端字段或字段类型错误','dashboard and authentication must remain enabled':'必须保留面板和认证配置','file location requires local provisioning':'文件路径需要在本机预置','invalid certificate paths':'无效的证书文件路径','invalid identity or conflict policy':'身份或冲突策略无效',
+  'device unavailable':'设备暂不可操作','device unbound':'设备已解绑','identity change pending':'等待设备完成密钥轮换','diagnostic busy':'正在诊断，请稍后重试','diagnostic timeout':'诊断超时','online synchronized device required':'请等待设备上线并完成配置同步','only unsent changes can be cancelled':'只有未发送的变更可以取消','upgrade client first':'请先升级客户端','review drift or task status':'请核对本地变更与任务状态','release metadata unavailable':'无法获取发行信息','unverified release metadata':'无法核验发行信息','release digest mismatch':'发行包摘要不匹配','invalid release tag':'发行版本格式错误','no matching release asset':'未找到兼容发行包','insufficient privileges':'权限不足','administrator required':'需要管理员权限','administrator required for client settings':'修改客户端全局设置需要管理员权限','invalid credentials':'账号或凭据有误','invalid code':'验证码错误','password must be 12..72 bytes':'密码长度应为 12 到 72 字节','management disabled':'管理功能未启用','configure dashboard credentials and frp authentication':'请设置面板凭据和 FRP 认证',
+  running:'运行中',new:'启动中',offline:'离线','start error':'启动失败','wait start':'等待注册','check failed':'健康检查失败','port already used':'端口已占用','port not allowed':'端口未授权','port unavailable':'端口不可用','already exists':'名称已存在','reserved resource or quota reached':'资源已预留或达到配额','connection refused':'连接被拒绝',timeout:'超时','health check':'健康检查','proxy failed':'映射失败',
+diff --git a/web/frps/src/api/directory.ts b/web/frps/src/api/directory.ts
+new file mode 100644
+index 0000000..b476810
+--- /dev/null
++++ b/web/frps/src/api/directory.ts
+@@ -0,0 +1,28 @@
++import {t} from './admin'
++
++export type Data=Record<string,any>
++export const sections:Record<string,string>={summary:'overview',mappings:'proxies',visitors:'visitors',editor:'config',monitor:'monitor',logs:'logs',tasks:'tasks',settings:'settings',diagnostics:'diagnostics',policy:'policy'}
++export const sectionKey=(value:string)=>Object.keys(sections).find(k=>sections[k]===value)||value
++export function devicePath(id:string,key='summary'){
++ return '/clients/'+encodeURIComponent(id)+'/'+sections[key]
++}
++export const nameOf=(d:Data)=>d.Label||d.Host||d.ClientID
++export function delayed(d:Data){
++ return !!d.Online&&!!d.Last&&Date.now()/1000-d.Last>3*Math.max(d.Interval||15,d.Directory?.LowPower?60:15)
++}
++export function facets(d:Data){
++ const a=d.Directory||{}, stale=delayed(d)
++ const transport=d.Online?(stale?t('上报延迟','Delayed'):t('在线','Online')):a.Task==='reconnecting'?t('重连中','Reconnecting'):t('离线','Offline')
++ const mode=d.Banned?t('禁止接入','Banned'):d.Unbound?t('已解绑','Unbound'):d.Platform?.Mode==='full'?t('完全托管','Full'):t('合并托管','Merge')
++ const drift=d.Drift||(d.Digest&&d.RunningDigest&&d.Digest!==d.RunningDigest)
++ const failed=d.Error||['failed','rollback'].includes(a.Task)
++ const pending=d.Revision!==d.Applied||['waiting','sent','received','validating','applying','reconnecting'].includes(a.Task)
++ const stages:Record<string,string>={waiting:t('等待下发','Queued'),sent:t('已发送','Sent'),received:t('已接收','Received'),validating:t('校验中','Validating'),applying:t('正在应用','Applying'),reconnecting:t('等待重连','Reconnecting')}
++ const sync=a.Task==='rollback'?t('已回滚','Rolled back'):failed?t('应用失败','Apply failed'):drift?t('配置有差异','Config differs'):pending?(stages[a.Task]||t('待同步','Pending')):!d.Online?t('离线待核对','Offline · unverified'):t('配置已同步','Synced')
++ const service=d.Paused?t('已暂停','Paused'):!a.Proxies?t('无映射','No proxies'):!a.Enabled?t('全部停用','All disabled'):!d.Online||stale?t('待上报','Unverified'):a.Running+'/'+a.Enabled+' '+(a.Failed?(a.Running?t('部分异常','Partial failure'):t('异常','Failure')):a.Running===a.Enabled?t('正常','Running'):t('启动中','Starting'))
++ return {transport,mode,sync,service,pending,stale,drift,failed,issue:!!(failed||stale||drift||a.Failed||d.Banned||d.Unbound)}
++}
++export function progress(d:Data){
++ const f=facets(d)
++ return f.pending&&!f.failed&&!f.drift?t('已保存 · ','Saved · ')+f.sync:f.sync
++}
+diff --git a/web/frps/src/api/fleet.ts b/web/frps/src/api/fleet.ts
+index 112d39a..c017d7c 100644
+--- a/web/frps/src/api/fleet.ts
++++ b/web/frps/src/api/fleet.ts
+@@ -1,3 +1,4 @@
++import {devicePath} from './directory'
+ import {ref,onMounted,onUnmounted} from 'vue'
+ import {request,t} from './admin'
+ 
+@@ -26,7 +27,7 @@ export async function syncFleet(){
+  if(loading || document.hidden)return
+  loading=true
+  try{[devices.value,registrations.value]=await Promise.all([request<Row[]>('devices','GET',undefined,true),request<Registration[]>('registration','GET',undefined,true).catch(()=>[])])}
+- catch{devices.value=[]}
++ catch{ /* Keep last good data during a transient outage. */ }
+  finally{loading=false}
+ }
+ export function useFleet(){
+@@ -41,7 +42,9 @@ export function manageLink(c:{user:string,clientID:string,key?:string,name?:stri
+  const match=managed(c)
+  const key=c.key||[c.user,c.clientID].filter(Boolean).join('.')
+  const name=c.user && c.name?.startsWith(c.user+'.') ? c.name.slice(c.user.length+1):c.name
+- return {path:action==='edit'||action==='add'?'/devices/mappings':'/devices/summary',query:{...(match?{id:match.ID}:{key}),action,name,state:reg(c)}}
++ const section=action==='edit'||action==='add'?'mappings':'summary'
++ if(match)return {path:devicePath(match.ID,section),query:{action,name}}
++ return {path:'/devices/summary',query:{key,state:reg(c)}}
+ }
+ export function status(d?:Row|null){
+  if(!d)return t('未受管 · 查看注册条件','Unmanaged · Registration')
+diff --git a/web/frps/src/api/task.ts b/web/frps/src/api/task.ts
+new file mode 100644
+index 0000000..d17ca52
+--- /dev/null
++++ b/web/frps/src/api/task.ts
+@@ -0,0 +1,3 @@
++import {t} from './admin'
++const words:Record<string,string>={forget:'删除设备记录',upgrade:'升级客户端',publish:'下发配置',reconcile:'处理漂移',quota:'配额',restore:'恢复',restart:'重启客户端',reload:'重新加载',rotate:'轮换设备密钥',disconnect:'断开连接',pause:'暂停映射',resume:'恢复映射',ban:'禁止接入',unban:'解除禁止',bind:'重新绑定',unbind:'解绑',retry:'重试',cancel:'取消下发',waiting:'等待',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'已回滚',cancelled:'已取消',superseded:'已被新版本替代','client rejected change':'客户端拒绝变更','rolled back':'连接验证失败，已回滚','local configuration changed':'本地配置已变更','not approved':'未授权','requires local':'需要本地授权',invalid:'参数无效','file busy':'文件占用',cannot:'无法应用','missing local secret':'缺少本地密钥','trial pending':'等待验证',conflict:'冲突',registration:'注册失败',blocked:'受策略限制'}
++export const taskWord=(s:string)=>t(s==='rolled back'?'验证失败，已回滚':words[s]||s,s)
+diff --git a/web/frps/src/router/index.ts b/web/frps/src/router/index.ts
+index c979337..8518417 100644
+--- a/web/frps/src/router/index.ts
++++ b/web/frps/src/router/index.ts
+@@ -7,7 +7,8 @@ import ClientDetail from '../views/ClientDetail.vue'
+ import Proxies from '../views/Proxies.vue'
+ import ProxyDetail from '../views/ProxyDetail.vue'
+ 
+-const sections=['summary','mappings','visitors','monitor','diagnostics','logs','editor','tasks','policy']
++import {devicePath,sectionKey,sections as paths} from '../api/directory'
++const sections=['settings','summary','mappings','visitors','monitor','diagnostics','logs','editor','tasks','policy']
+ const devices=()=>import('../views/Manage.vue')
+ const router = createRouter({
+   history: createWebHashHistory(),
+@@ -22,6 +23,7 @@ const router = createRouter({
+         if(tab==='server')return {path:'/server/config',query:{}}
+         if(tab==='access')return {path:'/security/profile',query:{}}
+         if(tab==='audit')return {path:'/audit',query:{}}
++        if(!context.id&&!context.key&&!tab&&!batch)return '/clients'
+         if(batch==='1')return {path:'/batch',query:context}
+         const section=tab||(['add','edit'].includes(String(context.action))?'mappings':'summary')
+         return {path:'/devices/'+(sections.includes(String(section))?section:'summary'),query:context}
+@@ -32,10 +34,14 @@ const router = createRouter({
+     {path:'/security',redirect:'/security/profile'},
+     {path:'/security/:section(profile|accounts)',component:()=>import('../views/AccessDesk.vue'),meta:{menu:'security'}},
+     {path:'/audit',component:()=>import('../views/AccessDesk.vue'),meta:{menu:'audit',admin:true}},
+-    {path:'/devices',redirect:'/devices/summary'},
+-    {path:'/devices/:section('+sections.join('|')+')',component:devices,meta:{menu:'devices'}},
++    {path:'/devices',redirect:'/clients'},
++    {path:'/clients/:id/:section('+Object.values(paths).join('|')+')',component:devices,meta:{menu:'clients'}},
++    {path:'/templates',component:devices,meta:{menu:'templates',admin:true}},
++    {path:'/tasks',component:()=>import('../views/FleetActivity.vue'),meta:{menu:'tasks',admin:true}},
++    {path:'/events',component:()=>import('../views/FleetActivity.vue'),meta:{menu:'events',edit:true}},
++    {path:'/devices/:section('+sections.join('|')+')',component:devices,meta:{menu:'clients'}},
+     {path:'/batch',component:devices,meta:{menu:'batch',edit:true}},
+-    {path:'/enroll',component:devices,meta:{menu:'enroll',edit:true}},
++    {path:'/enroll',component:devices,meta:{menu:'clients',edit:true}},
+     {path:'/:pathMatch(.*)*',redirect:'/'},
+     {
+       path: '/',
+@@ -67,11 +73,18 @@ const router = createRouter({
+ 
+ export function allowedPage(to:RouteLocationNormalized){
+   const role=identity.value.role
+-  const section=String(to.params.section)
++  const section=sectionKey(String(to.params.section))
+   if(role!=='admin' && (to.meta.admin || ['accounts','policy','tasks'].includes(section) || to.query.view==='backup'))return false
+-  if(role==='viewer')return to.meta.menu==='security'||(to.meta.menu==='devices'&&['summary','monitor','diagnostics','logs'].includes(section))
++  if(role==='viewer')return to.meta.menu==='security'||to.name==='Clients'||(to.meta.menu==='clients'&&['summary','monitor','diagnostics','logs'].includes(section))
+   return true
+ }
+-router.beforeEach(to=>!signedIn.value||allowedPage(to)||'/devices/summary')
++router.beforeEach(to=>{
++ if(signedIn.value&&!allowedPage(to))return '/clients'
++ if(to.path.startsWith('/devices/')&&typeof to.query.id==='string'&&to.query.id){
++  const {id,...query}=to.query
++  return {path:devicePath(id,String(to.params.section)),query,replace:true}
++ }
++ return true
++})
+ 
+ export default router
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index bcdcc90..5d066a8 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -1,391 +1,181 @@
+ <template>
+-  <div class="clients-page">
+-    <div class="page-header">
+-      <div class="header-top">
+-        <div class="title-section">
+-          <h1 class="page-title">{{ tr('客户端', 'Clients') }}</h1>
+-          <p class="page-subtitle">{{ tr('查看客户端及其连接状态', 'Manage connected clients and their status') }}</p>
+-        </div>
+-        <div class="status-tabs">
+-          <button
+-            v-for="tab in statusTabs"
+-            :key="tab.value"
+-            class="status-tab"
+-            :class="{ active: statusFilter === tab.value }"
+-            @click="statusFilter = tab.value"
+-          >
+-            <span class="status-dot" :class="tab.value"></span>
+-            <span class="tab-label">{{ tab.label }}</span>
+-            <span v-if="tab.count !== null" class="tab-count">{{
+-              tab.count
+-            }}</span>
+-          </button>
+-        </div>
+-      </div>
+-
+-      <div class="search-section">
+-        <router-link to="/devices/summary">{{tr('设备管理','Devices')}} · {{devices.length}}</router-link>
+-        <router-link to="/enroll">{{tr('注册设备','Enrollment')}}</router-link>
+-        <el-input
+-          v-model="searchText"
+-          :placeholder="tr('搜索客户端…', 'Search clients...')"
+-          :prefix-icon="Search"
+-          clearable
+-          class="search-input"
+-        />
+-      </div>
++ <section class="workspace directory">
++  <header class="page-head">
++   <div><h1>{{t('客户端管理','Clients')}}</h1><p>{{t('查看客户端及其连接状态','Manage connected clients and their status')}}</p></div>
++   <div class="desk tools">
++    <button @click="load" :disabled="busy"><Refresh/>{{t('刷新','Refresh')}}</button>
++    <button v-if="edit" class="active" @click="router.push('/enroll')"><Plus/>{{t('添加客户端','Add client')}}</button>
++   </div>
++  </header>
++  <el-alert v-if="failure" type="error" :closable="false" :title="failure"/>
++  <div class="counts">
++   <button v-for="(label,k) in filters" :key="k" :class="{chosen:filter===k}" :aria-pressed="filter===k" @click="filter=k">
++    <span>{{label}}</span><b>{{rows.filter(x=>matches(x,String(k))).length}}</b>
++   </button>
++  </div>
++  <div class="bar desk tools">
++   <el-input v-model="search" clearable :prefix-icon="Search" :placeholder="t('搜索客户端…','Search clients...')"/>
++   <select v-model="group" :aria-label="t('分组','Group')"><option value="">{{t('全部分组','All groups')}}</option><option v-for="g in groups" :key="g">{{g}}</option></select>
++   <select v-model="system" :aria-label="t('系统','OS')"><option value="">{{t('全部系统','All platforms')}}</option><option v-for="s in systems" :key="s">{{s}}</option></select>
++   <button @click="cards=!cards" :aria-pressed="cards">{{cards?t('列表','List'):t('卡片','Cards')}}</button>
++   <button v-if="edit" :disabled="!picked.length" @click="router.push({path:'/batch',query:{id:picked[0],selected:picked.join(',')}})">{{t('批量管理','Batch')}} · {{picked.length}}</button>
++  </div>
++  <div class="results" :class="{cards}">
++   <article v-for="x in visible" :key="x.key" class="client-card" :class="{selected:picked.includes(x.d?.ID)}">
++    <div class="who">
++     <input v-if="edit&&x.d&&!x.d.Unbound" v-model="picked" type="checkbox" :value="x.d.ID" :aria-label="t('选择 ','Select ')+x.name">
++     <div><router-link class="client-name-link" :to="x.href">{{x.name}}</router-link>
++      <small v-if="x.d&&x.d.ClientID!==x.name">{{x.d.ClientID}}</small>
++      <small>{{[x.d?.Host!==x.name?x.d?.Host:'',x.d?.IP||x.c?.ip,x.d?.Group,...(x.d?.Tags||[])].filter(Boolean).join(' · ')}}</small>
++     </div>
++    </div>
++    <div class="platform">
++     <b>{{[x.os,x.d?.Arch,x.d?.Directory?.Transport||x.c?.wireProtocol].filter(Boolean).join(' · ')||'—'}}</b>
++     <small>{{x.d?.Platform?.Build||x.c?.version||x.d?.Version||'—'}}</small>
++     <small v-if="x.d">{{t('上报','Report')}} {{x.d.Last?stamp(x.d.Last):'—'}}</small>
+     </div>
+-
+-    <div v-loading="loading" class="clients-content">
+-      <div v-if="savedOnly.length" class="saved-list">
+-       <router-link v-for="d in savedOnly" :key="d.ID" :to="{path:'/devices/summary',query:{id:d.ID}}">
+-        {{d.Label||d.ClientID}} · {{d.Group}} · {{status(d)}}
+-       </router-link>
+-      </div>
+-      <div v-if="clients.length > 0" class="clients-list">
+-        <ClientCard
+-          v-for="client in clients"
+-          :key="client.key"
+-          :client="client"
+-        />
+-      </div>
+-      <div v-else-if="!loading&&!savedOnly.length" class="empty-state">
+-        <el-empty :description="tr('未找到客户端', 'No clients found')" />
+-      </div>
++    <div class="conditions" v-if="x.d">
++     <span class="phase" :class="x.f.stale?'pending':x.online?'good':''">{{x.f.transport}}</span>
++     <span class="protocol">{{x.f.mode}}</span>
++     <small :class="{warn:x.f.issue}">{{x.f.sync}} · {{x.f.service}}</small>
++     <small>{{t('映射','Proxies')}} {{x.d.Directory?.Proxies||0}} · Visitor {{x.d.Directory?.Visitors||0}} <span v-if="x.d.Directory?.Draft">· {{t('有草稿','Draft')}}</span></small>
+     </div>
+-
+-    <div v-if="total > 0" class="pagination-section">
+-      <ElPagination
+-        :current-page="page"
+-        :page-size="pageSize"
+-        :page-sizes="[10, 20, 50, 100]"
+-        :total="total"
+-        layout="total, sizes, prev, pager, next"
+-        @current-change="onPageChange"
+-        @size-change="onPageSizeChange"
+-      />
++    <div v-else><span class="phase" :class="{good:x.online}">{{x.online?t('在线','Online'):t('离线','Offline')}}</span><small>{{x.registration}}</small></div>
++    <div class="resources" v-if="x.d">
++     <span>{{t('连接','Connections')}} {{x.d.Connections}} · {{t('今日','Today')}} {{formatFileSize(x.d.TodayIn+x.d.TodayOut)}}</span>
++     <small>CPU {{percent(x.d.Directory?.CPU)}} · RAM {{memory(x.d)}} · {{x.d.RTT?x.d.RTT.toFixed(0)+' ms':'—'}}</small>
++     <small>{{x.d.Endpoint}} · {{x.d.Connected?stamp(x.d.Connected):'—'}}</small>
+     </div>
++    <div v-else>{{t('连接','Connections')}} {{x.c?.status.curConns||0}}</div>
++    <div class="links">
++     <template v-if="x.d">
++      <router-link :to="x.href">{{t('概览','Overview')}}</router-link>
++      <template v-if="edit&&!x.d.Unbound&&!x.d.Banned">
++       <router-link :to="devicePath(x.d.ID,'mappings')">{{t('映射','Proxies')}}</router-link>
++       <router-link :to="{path:devicePath(x.d.ID,'mappings'),query:{action:'add'}}">{{t('添加映射','Add proxy')}}</router-link>
++       <router-link :to="devicePath(x.d.ID,'editor')">{{t('配置','Config')}}</router-link>
++       <router-link :to="{path:x.href,query:{action:'settings'}}">{{t('改名','Rename')}}</router-link>
++      </template>
++      <router-link :to="devicePath(x.d.ID,'monitor')">{{t('监控','Monitor')}}</router-link>
++      <router-link :to="devicePath(x.d.ID,'logs')">{{t('日志','Logs')}}</router-link>
++      <router-link v-if="admin" :to="devicePath(x.d.ID,'tasks')">{{t('更多','More')}}</router-link>
++     </template>
++     <router-link v-else :to="{path:'/enroll',query:{method:'takeover',key:x.c?.key}}">{{t('接管指引','Enrollment')}}</router-link>
++    </div>
++   </article>
++  </div>
++  <div v-if="!visible.length&&!busy&&!failure" class="surface empty">
++   <h2>{{rows.length?t('没有匹配项','No matches'):t('等待客户端注册','Waiting for a client')}}</h2>
++   <router-link v-if="!rows.length&&edit" to="/devices/monitor">{{t('检查接入条件','Check prerequisites')}}</router-link>
+   </div>
++  <div class="pagination-section"><el-pagination small v-model:current-page="page" :page-size="10" layout="total,prev,pager,next" :pager-count="5" :total="filtered.length"/></div>
++ </section>
+ </template>
+-
+ <script setup lang="ts">
+-import { t as tr } from '../api/admin'
+-import {useFleet,devices,managed,status} from '../api/fleet'
+-useFleet()
+-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+-import { ElMessage, ElPagination } from 'element-plus'
+-import { Search } from '@element-plus/icons-vue'
+-import { Client } from '../utils/client'
+-import ClientCard from '../components/ClientCard.vue'
+-import { getClientsV2 } from '../api/client'
+-
+-const clients = ref<Client[]>([])
+-const loading = ref(false)
+-const searchText = ref('')
+-const statusFilter = ref<'all' | 'online' | 'offline'>('all')
+-const page = ref(1)
+-const pageSize = ref(10)
+-const total = ref(0)
+-const savedOnly=computed(()=>devices.value.filter(d=>
+- !clients.value.some(c=>managed(c)?.ID===d.ID)&&
+- (statusFilter.value==='all'||d.Online===(statusFilter.value==='online'))&&
+- [d.ClientID,d.Label,d.Group,...(d.Tags||[])].join(' ').toLowerCase().includes(searchText.value.trim().toLowerCase())&&
+- (!d.Online||searchText.value.trim()!=='')
+-))
+-
+-let refreshTimer: number | null = null
+-let searchDebounceTimer: number | null = null
+-let requestSeq = 0
+-
+-const statusTabs = computed(() => [
+-  {
+-    value: 'all' as const,
+-    label: tr('全部', 'All'),
+-    count: statusFilter.value === 'all' ? total.value : null,
+-  },
+-  {
+-    value: 'online' as const,
+-    label: tr('在线', 'Online'),
+-    count: statusFilter.value === 'online' ? total.value : null,
+-  },
+-  {
+-    value: 'offline' as const,
+-    label: tr('离线', 'Offline'),
+-    count: statusFilter.value === 'offline' ? total.value : null,
+-  },
+-])
+-
+-const fetchData = async (silent = false) => {
+-  const seq = ++requestSeq
+-  if (!silent) loading.value = true
+-  try {
+-    const term=searchText.value.trim()
+-    const matches=term && devices.value.filter(d=>[d.Label,d.Group,...(d.Tags||[])].join(' ').toLowerCase().includes(term.toLowerCase()))
+-    const data = await getClientsV2({
+-      page: page.value,
+-      pageSize: pageSize.value,
+-      status: statusFilter.value,
+-      q: matches && matches.length===1 ? matches[0].ClientID : term,
+-    })
+-    if (seq !== requestSeq) return
+-
+-    const maxPage = Math.max(1, Math.ceil(data.total / data.pageSize))
+-    if (data.items.length === 0 && data.total > 0 && data.page > maxPage) {
+-      page.value = maxPage
+-      await fetchData(silent)
+-      return
+-    }
+-
+-    clients.value = data.items.map((item) => new Client(item))
+-    total.value = data.total
+-    page.value = data.page
+-    pageSize.value = data.pageSize
+-  } catch (error: any) {
+-    if (seq !== requestSeq) return
+-    ElMessage({
+-      showClose: true,
+-      message: tr('获取客户端列表失败，', 'Failed to fetch clients: ') + error.message,
+-      type: 'error',
+-    })
+-  } finally {
+-    if (seq === requestSeq) {
+-      loading.value = false
+-    }
+-  }
+-}
+-
+-const clearSearchDebounce = () => {
+-  if (searchDebounceTimer !== null) {
+-    window.clearTimeout(searchDebounceTimer)
+-    searchDebounceTimer = null
+-  }
+-}
+-
+-const resetPageAndFetch = () => {
+-  clearSearchDebounce()
+-  page.value = 1
+-  fetchData()
+-}
+-
+-const onPageChange = (value: number) => {
+-  clearSearchDebounce()
+-  page.value = value
+-  fetchData()
+-}
+-
+-const onPageSizeChange = (value: number) => {
+-  pageSize.value = value
+-  resetPageAndFetch()
+-}
+-
+-const startAutoRefresh = () => {
+-  refreshTimer = window.setInterval(() => {
+-    fetchData(true)
+-  }, 5000)
+-}
+-
+-const stopAutoRefresh = () => {
+-  if (refreshTimer !== null) {
+-    window.clearInterval(refreshTimer)
+-    refreshTimer = null
+-  }
+-}
+-
+-watch(statusFilter, () => {
+-  resetPageAndFetch()
+-})
+-
+-watch(searchText, () => {
+-  clearSearchDebounce()
+-  page.value = 1
+-  searchDebounceTimer = window.setTimeout(() => {
+-    searchDebounceTimer = null
+-    fetchData()
+-  }, 300)
+-})
+-
+-onMounted(() => {
+-  fetchData()
+-  startAutoRefresh()
+-})
+-
+-onUnmounted(() => {
+-  stopAutoRefresh()
+-  clearSearchDebounce()
++import {computed,ref,onMounted,onUnmounted,watch} from 'vue'
++import {useRouter} from 'vue-router'
++import {Plus,Refresh,Search} from '@element-plus/icons-vue'
++import {request,t,identity,stamp} from '../api/admin'
++import {reason} from '../api/fleet'
++import {devicePath,facets,nameOf,type Data} from '../api/directory'
++import {getClientsV2} from '../api/client'
++import {Client} from '../utils/client'
++import {formatFileSize} from '../utils/format'
++const router=useRouter()
++const edit=identity.value.role!=='viewer',admin=identity.value.role==='admin'
++const devices=ref<Data[]>([]),connections=ref<Client[]>([]),registrations=ref<Data[]>([])
++const group=ref(''),system=ref(''),search=ref(''),page=ref(1),filter=ref('all')
++const picked=ref<string[]>([]),cards=ref(matchMedia('(max-width:767px)').matches)
++const failure=ref(''),busy=ref(false)
++const filters=computed<Record<string,string>>(()=>({all:t('全部','All'),online:t('在线','Online'),offline:t('离线','Offline'),issues:t('异常','Issues'),...(edit?{unmanaged:t('未受管','Unmanaged')}:{})}))
++const percent=(n?:number)=>n==null?'—':Math.round(n)+'%'
++function memory(d:Data){const a=d.Directory;return a?.Total?percent(100*(1-a.Available/a.Total)):'—'}
++function key(user:string,id:string){return JSON.stringify([user||'',id||''])}
++function entry(d?:Data,c?:Client){
++ const reg=c&&registrations.value.find(r=>r.User===c.user&&r.ClientID===c.clientID)
++ const os=d?.Platform?.Distribution||d?.OS||''
++ const name=d?nameOf(d):c?.displayName
++ return {d,c,name,os,key:d?.ID||'session:'+c?.key,online:d?d.Online:c?.online,f:d?facets(d):facets({}),
++ registration:reason(reg?.State)||t('未受管','Unmanaged'),
++ href:d?devicePath(d.ID):'/clients/'+encodeURIComponent(c!.key),
++ text:[name,d?.ID,d?.ClientID,d?.User,d?.Host,d?.IP,d?.OS,d?.Arch,os,d?.Group,...(d?.Tags||[]),c?.key,c?.hostname,c?.ip].filter(Boolean).join(' ').toLowerCase()}
++}
++const rows=computed(()=>{
++ const sessions=new Map(connections.value.map(c=>[key(c.user,c.clientID),c]))
++ const out=devices.value.map(d=>{
++  const k=key(d.User,d.ClientID),c=sessions.get(k)
++  sessions.delete(k)
++  return entry(d,c)
++ })
++ for(const c of sessions.values())out.push(entry(undefined,c))
++ return out
+ })
++const systems=computed(()=>[...new Set(rows.value.map(x=>x.os).filter(Boolean))])
++const groups=computed(()=>[...new Set(rows.value.map(x=>x.d?.Group).filter(Boolean))])
++function matches(x:ReturnType<typeof entry>,k:string){
++ return k==='all'||(k==='online'&&x.online)||(k==='offline'&&!x.online)||(k==='issues'&&x.d&&x.f.issue)||(k==='unmanaged'&&(!x.d||x.d.Unbound))
++}
++const filtered=computed(()=>rows.value.filter(x=>matches(x,filter.value)&&(!group.value||group.value===x.d?.Group)&&(!system.value||x.os===system.value)&&x.text.includes(search.value.trim().toLowerCase())))
++watch([search,group,filter,system],()=>page.value=1)
++watch(filtered,v=>page.value=Math.min(page.value,Math.max(1,Math.ceil(v.length/10))))
++const visible=computed(()=>filtered.value.slice((page.value-1)*10,page.value*10))
++async function sessions(){
++ const out:Client[]=[]
++ if(edit)for(let p=1;;p++){
++  const result=await getClientsV2({page:p,pageSize:100})
++  out.push(...result.items.map(x=>new Client(x)))
++  if(!result.items.length||p*result.pageSize>=result.total)break
++ }
++ return out
++}
++async function load(){
++ if(busy.value||document.hidden)return
++ busy.value=true
++ try{
++  const [ds,cs,rs]=await Promise.all([request<Data[]>('devices','GET',undefined,true),sessions(),edit?request<Data[]>('registration','GET',undefined,true):Promise.resolve([])])
++  devices.value=ds;connections.value=cs;registrations.value=rs
++  picked.value=picked.value.filter(id=>ds.some(d=>d.ID===id&&!d.Unbound))
++  failure.value=''
++ }catch(e){failure.value=t('刷新失败，保留上次结果。','Refresh failed. Showing previous results. ')+String(e)}
++ finally{busy.value=false}
++}
++let timer:number
++onMounted(()=>{load();timer=window.setInterval(load,8000)})
++onUnmounted(()=>clearInterval(timer))
+ </script>
+-
+ <style scoped>
+-.saved-list{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0}
+-.saved-list a{background:var(--header-bg);padding:10px;border-radius:8px;overflow-wrap:anywhere}
+-.search-section a{color:var(--el-color-primary);text-decoration:none;font-size:14px}
+-.search-section .search-input{flex:1 1 240px;min-width:0}
+-.search-section{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+-.clients-page {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 24px;
+-}
+-
+-.page-header {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 24px;
+-}
+-
+-.header-top {
+-  display: flex;
+-  justify-content: space-between;
+-  align-items: flex-end;
+-  gap: 20px;
+-  flex-wrap: wrap;
+-}
+-
+-.title-section {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 8px;
+-}
+-
+-.page-title {
+-  font-size: 28px;
+-  font-weight: 600;
+-  color: var(--el-text-color-primary);
+-  margin: 0;
+-  line-height: 1.2;
+-}
+-
+-.page-subtitle {
+-  font-size: 14px;
+-  color: var(--el-text-color-secondary);
+-  margin: 0;
+-}
+-
+-.status-tabs {
+-  display: flex;
+-  gap: 12px;
+-}
+-
+-.status-tab {
+-  display: flex;
+-  align-items: center;
+-  gap: 8px;
+-  padding: 8px 16px;
+-  border: 1px solid var(--el-border-color);
+-  border-radius: 20px;
+-  background: var(--el-bg-color);
+-  color: var(--el-text-color-regular);
+-  font-size: 14px;
+-  font-weight: 500;
+-  cursor: pointer;
+-  transition: all 0.2s;
+-}
+-
+-.status-tab:hover {
+-  border-color: var(--el-border-color-darker);
+-  background: var(--el-fill-color-light);
+-}
+-
+-.status-tab.active {
+-  background: var(--el-fill-color-dark);
+-  border-color: var(--el-text-color-primary);
+-  color: var(--el-text-color-primary);
+-}
+-
+-.status-dot {
+-  width: 8px;
+-  height: 8px;
+-  border-radius: 50%;
+-  background-color: var(--el-text-color-secondary);
+-}
+-
+-.status-dot.online {
+-  background-color: var(--el-color-success);
+-}
+-
+-.status-dot.offline {
+-  background-color: var(--el-text-color-placeholder);
+-}
+-
+-.status-dot.all {
+-  background-color: var(--el-text-color-regular);
+-}
+-
+-.tab-count {
+-  font-weight: 500;
+-  opacity: 0.8;
+-}
+-
+-.search-section {
+-  width: 100%;
+-}
+-
+-.search-input :deep(.el-input__wrapper) {
+-  border-radius: 12px;
+-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+-  padding: 8px 16px;
+-  border: 1px solid var(--el-border-color);
+-  transition: all 0.2s;
+-  height: 48px;
+-  font-size: 15px;
+-}
+-
+-.search-input :deep(.el-input__wrapper:hover) {
+-  border-color: var(--el-border-color-darker);
+-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.06);
+-}
+-
+-.search-input :deep(.el-input__wrapper.is-focus) {
+-  border-color: var(--el-color-primary);
+-  box-shadow: 0 0 0 1px var(--el-color-primary);
+-}
+-
+-.clients-content {
+-  min-height: 200px;
+-}
+-
+-.clients-list {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 16px;
+-}
+-
+-.empty-state {
+-  padding: 60px 0;
+-}
+-
+-.pagination-section {
+-  display: flex;
+-  justify-content: flex-end;
+-}
+-
+-/* Dark mode adjustments */
+-html.dark .status-tab {
+-  background: var(--el-bg-color-overlay);
+-}
+-
+-html.dark .status-tab.active {
+-  background: var(--el-fill-color);
+-}
+-
+-@media (max-width: 640px) {
+-  .header-top {
+-    flex-direction: column;
+-    align-items: flex-start;
+-  }
+-
+-  .status-tabs {
+-    width: 100%;
+-    overflow-x: auto;
+-    padding-bottom: 4px;
+-  }
+-
+-  .status-tab {
+-    flex-shrink: 0;
+-  }
+-
+-  .pagination-section {
+-    justify-content: center;
+-  }
++.tools,.links,.conditions,.counts button,.who{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
++.counts,.results{display:grid;gap:12px}
++.counts{grid-template-columns:repeat(auto-fit,minmax(110px,1fr));margin-bottom:16px}
++.counts button{justify-content:space-between;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);color:var(--sub);padding:12px 16px;cursor:pointer;font-size:14px}
++.counts button.chosen{color:var(--accent);border-color:var(--accent);background:var(--tint)}
++.counts b{font-size:21px}
++.tools .el-input{flex:1 1 200px}
++.results{margin:16px 0}
++.client-card{display:grid;grid-template-columns:1.05fr .92fr 1.1fr 1.24fr 1fr;gap:16px;align-items:center;font-size:13px}
++.client-card>*{min-width:0}
++.client-card.selected{outline:2px solid var(--accent)}
++.client-name-link{font-size:16px}
++.who{flex-wrap:nowrap}
++.who>div{min-width:0}
++small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
++.conditions{gap:4px}
++.conditions small{width:100%}
++.warn{color:var(--danger)}
++.links{gap:5px 12px}
++.cards{grid-template-columns:repeat(auto-fit,minmax(min(345px,100%),1fr))}
++.cards .client-card{grid-template-columns:repeat(2,minmax(0,1fr))}
++.cards .links{grid-column:1/-1;border-top:1px solid var(--line);padding-top:10px}
++@media(max-width:1100px){
++ .client-card{grid-template-columns:repeat(2,minmax(0,1fr))}
++ .links{grid-column:1/-1}
++}
++@media(max-width:600px){
++ .counts{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
++ .counts button{font-size:12px;padding:7px 10px}
++ .counts b{font-size:16px}
++ .client-card{gap:12px}
++ .tools .el-input{flex-basis:100%}
++ .tools select{flex:1}
+ }
+ </style>
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index bea6a1e..d462e18 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -29,11 +29,12 @@
+     <pre v-if="device.Local&&device.Drift">{{t('本地变更','Local changes')}}{{'\n'+diff(config,device.Local).join('\n')}}</pre>
+    </template>
+    <template v-if="mode==='template'">
++    <p v-if="route.query.clone" class="warning">{{t('复制模板已移除公共身份，停用条目并重置转发端口。请重填密钥和 Visitor 端口，核对域名，选择新设备后预览。','Identity removed, entries disabled and ports reset. Enter secrets and Visitor ports, check domains and select the new device.')}}</p>
+     <p>{{t('替换选中设备的映射。变量支持 {clientID}、{user}、{group}、{label}。默认沿用各设备连接设置。','Replace mappings on selected devices. Use {clientID}, {user}, {group}, {label}. Keep per-device connection settings by default.')}}</p>
+     <div class="bar">
+      <button v-for="name in ['OpenWrt','Linux','Windows','Docker','TCP','HTTP']" :key="name" @click="preset(name)">{{name}}</button>
+      <button @click="preset('low')">{{t('低资源','Low power')}}</button>
+-     <label><input v-model="withCommon" type="checkbox">{{t('同时替换公共配置','Replace common settings')}}</label>
++     <label v-if="!route.query.clone&&identity.role==='admin'"><input v-model="withCommon" type="checkbox">{{t('同时替换公共配置','Replace common settings')}}</label>
+     </div>
+     <div class="bar" v-if="identity.role==='admin'">
+      <input v-model.trim="templateName" :placeholder="t('模板名称','Template name')">
+@@ -52,7 +53,9 @@
+    <div v-if="mode==='template'" class="bar">
+     <label v-for="d in devices" :key="d.ID"><input type="checkbox" v-model="selected" :value="d.ID">{{d.Label||d.ClientID}} · {{d.ClientID}}</label>
+     <input v-model.trim="newName" :placeholder="t('批量名称，如 路由-{clientID}','Name pattern, e.g. Router-{clientID}')">
+-    <button :disabled="!newName||!selected.length" @click="run(rename)">{{t('仅预览批量改名','Preview names only')}}</button>
++    <input v-model.trim="newGroup" :placeholder="t('新分组（留空不变）','New group (optional)')">
++    <input v-model.trim="newTags" :placeholder="t('替换标签（逗号分隔，留空不变）','Replace tags (comma separated)')">
++    <button :disabled="!(newName||newGroup||newTags)||!selected.length" @click="run(rename)">{{t('仅预览批量改名','Preview names only')}}</button>
+    </div>
+   </template>
+   <template v-if="mode==='history'">
+@@ -108,11 +111,11 @@ import { Upload } from '@element-plus/icons-vue'
+ import SourceEditor from './SourceEditor.vue'
+ import OptionFields from './OptionFields.vue'
+ type Data=Record<string,any>
+-const route=useRoute(),router=useRouter(),batch=route.path==='/batch'
++const route=useRoute(),router=useRouter(),batch=['/batch','/templates'].includes(route.path)
+ const props=defineProps<{device:Data,config:Data,devices:Data[]}>()
+ const emit=defineEmits(['saved'])
+ const mode=ref('source'),format=ref('json'),error=ref(''),busy=ref(false)
+-const source=ref(''),history=ref<Data[]>([]),selected=ref<string[]>([]),peer=ref('')
++const source=ref(''),history=ref<Data[]>([]),selected=ref<string[]>(String(route.query.selected||'').split(',').filter(Boolean)),peer=ref('')
+ const link=ref({type:'stcp',name:'',localIP:'127.0.0.1',localPort:80,secretKey:''}),bindAddr=ref('127.0.0.1'),bindPort=ref(6000)
+ const pending=ref<Data[]>([]),changes=ref<{id:string,name:string,rev:number,diff:string,restart:boolean}[]>([])
+ const visual=ref<Data>(),commonFields=ref<Data>({}),templates=ref<Record<string,Data>>({}),templateName=ref(''),withCommon=ref(false)
+@@ -124,14 +127,14 @@ const base=ref<Data>(baseOf(props.device,props.config))
+ const links=ref<Data[]>([])
+ function display(id:string){const d=props.devices.find(d=>d.ID===id);return d?.Label||d?.ClientID||id}
+ function invalidate(){pending.value=[];changes.value=[];links.value=[]}
+-const newName=ref('')
+-watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName],invalidate,{deep:true})
++const newName=ref(''),newGroup=ref(''),newTags=ref('')
++watch([source,link,selected,peer,bindAddr,bindPort,withCommon,newName,newGroup,newTags],invalidate,{deep:true})
+ async function rename(){
+  const changes=[]
+  for(const id of selected.value){
+   const d=await current(id)
+   const name=newName.value.replace(/\{(clientID|label|group|user)\}/g,(_match,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||''))
+-  changes.push({...baseOf(d,d.Config),Label:name})
++  changes.push({...baseOf(d,d.Config),Label:name||d.Label,Group:newGroup||d.Group,Tags:newTags?newTags.split(',').map(s=>s.trim()).filter(Boolean):d.Tags})
+  }
+  await preview(changes)
+ }
+@@ -146,6 +149,16 @@ function choose(next:string){
+  mode.value=next;format.value='json';error.value='';invalidate()
+  base.value=baseOf(props.device,props.config)
+  source.value=next==='backup'?'':JSON.stringify(base.value.Config,null,2)
++ if(next==='template'&&route.query.clone){
++  const cfg=JSON.parse(source.value)
++  delete cfg.common
++  for(const p of [...(cfg.proxies||[]),...(cfg.visitors||[])]){
++   p.enabled=false
++   if(['tcp','udp'].includes(p.type))p.remotePort=0
++   if('bindPort' in p)delete p.bindPort
++  }
++  source.value=JSON.stringify(cfg,(k,v)=>typeof v==='string'&&(/__FRP_(KEEP|LOCAL)_SECRET__/.test(v)||/password|token|secret|key/i.test(k))?'':v,2)
++ }
+  if(next==='history')run(async()=>{history.value=await request<Data[]>('tools?op=history&id='+props.device.ID)||[]})
+ }
+ const view=String(route.query.view||'')
+@@ -229,7 +242,11 @@ async function build(){
+  else for(const row of props.devices.filter(d=>selected.value.includes(d.ID))){
+   const d=await current(row.ID)
+   const cfg=JSON.parse(data,(_k,v)=>typeof v==='string'?v.replace(/\{(clientID|user|group|label)\}/g,(_match:string,k:string)=>String(d[k[0].toUpperCase()+k.slice(1)]||'')):v)
+-  if(!withCommon)cfg.common=d.Config.common
++  if(route.query.clone){
++   cfg.proxies=(cfg.proxies||[]).map((p:Data)=>({...p,enabled:false,...(['tcp','udp'].includes(p.type)?{remotePort:0}:{})}))
++   cfg.visitors=(cfg.visitors||[]).map((p:Data)=>({...p,enabled:false}))
++  }
++  if(!withCommon.value)cfg.common=d.Config.common
+   else if(cfg.common){cfg.common.clientID=d.ClientID;cfg.common.user=d.User}
+   edits.push(baseOf(d,cfg))
+  }
+diff --git a/web/frps/src/views/FleetActivity.vue b/web/frps/src/views/FleetActivity.vue
+new file mode 100644
+index 0000000..b05b34f
+--- /dev/null
++++ b/web/frps/src/views/FleetActivity.vue
+@@ -0,0 +1,65 @@
++<template>
++ <section class="workspace">
++  <header class="page-head"><div><h1>{{tasks?t('任务中心','Tasks'):t('日志与告警','Events & alerts')}}</h1>
++   <p>{{tasks?t('每台设备最近 100 个任务，按更新时间排序','Latest 100 tasks per device by update time'):t('每台设备最近 50 条事件和告警','Latest 50 events per device and alerts')}}</p></div></header>
++  <div class="surface desk">
++   <div class="bar">
++    <select v-model="id" :aria-label="t('设备','Device')"><option value="">{{t('全部设备','All devices')}}</option><option v-for="d in devices" :key="d.ID" :value="d.ID">{{nameOf(d)}} · {{d.ClientID}}</option></select>
++    <select v-model="state" :aria-label="t('状态','Status')"><option value="">{{t('全部状态','All states')}}</option><option v-for="s in states" :value="s" :key="s">{{word(s)}}</option></select>
++    <input v-model.trim="term" :placeholder="t('搜索设备、事件或映射','Search devices, events or proxies')">
++    <button @click="load">{{t('刷新','Refresh')}}</button>
++    <button :disabled="!rows.length" @click="download(JSON.stringify(rows,null,2),'frp-events.json')">{{t('导出结果','Export results')}}</button>
++   </div>
++   <p v-if="error" role="alert">{{error}}</p>
++   <p v-if="!rows.length">{{t('暂无记录','No records')}}</p>
++   <div v-for="(row,i) in rows.slice((page-1)*25,page*25)" :key="i" class="row">
++    <div><router-link :to="devicePath(row.id,tasks?'tasks':'logs')">{{row.name}}</router-link>
++     <b> {{word(row.op)}} {{row.detail}}</b>
++     <small v-if="row.steps">{{row.steps}}</small>
++    </div>
++    <span class="phase" :class="['error','failed','rollback','active'].includes(row.state)?'failed':['success','resolved'].includes(row.state)?'good':''">{{word(row.state)}}</span>
++    <time>{{stamp(row.at)}}</time>
++   </div>
++   <el-pagination small v-if="rows.length>25" v-model:current-page="page" :page-size="25" :total="rows.length" layout="prev,pager,next"/>
++  </div>
++ </section>
++</template>
++<script setup lang="ts">
++import {ref,computed,onMounted,onUnmounted,watch} from 'vue'
++import {useRoute} from 'vue-router'
++import {devicePath,nameOf,type Data} from '../api/directory'
++import {request,t,stamp,download,message} from '../api/admin'
++import {taskWord} from '../api/task'
++const tasks=useRoute().path==='/tasks'
++const devices=ref<Data[]>([]),data=ref<Data>({}),id=ref(''),state=ref(''),term=ref(''),page=ref(1),error=ref('')
++const words:Record<string,string>={active:'未恢复',resolved:'已恢复',error:'错误',warn:'警告',info:'信息',debug:'调试',connected:'已连接',desired:'目标版本',applied:'已应用',quota:'配额',registration:'注册',configuration:'配置异常',mapping:'映射异常',report:'上报','mapping ready':'映射就绪','mapping unavailable':'映射异常','mapping removed':'映射移除',stale:'延迟'}
++function word(s:string){return t(words[s]||message(taskWord(s)),s)}
++const all=computed(()=>{
++ const out:Data[]=[]
++ for(const d of devices.value){
++  const v=data.value[d.ID],base={id:d.ID,name:nameOf(d)}
++  if(!v)continue
++  if(tasks)for(const e of v)out.push({...base,op:e.Action,detail:'v'+e.Revision,state:e.State,at:e.Updated,steps:[...e.Steps,e.Reason].filter(Boolean).map(word).join(' → ')})
++  else{
++   for(const e of v.Alerts||[])out.push({...base,op:e.Kind,detail:'×'+e.Count,state:e.Resolved?'resolved':'active',at:e.Resolved||e.Last})
++   for(const e of v.Events||[])out.push({...base,op:e.Kind,detail:e.Mapping||e.Value||'',state:e.Level,at:e.At})
++  }
++ }
++ return out.sort((a,b)=>b.at-a.at)
++})
++const states=computed(()=>Array.from(new Set<string>(all.value.map(x=>x.state))))
++const rows=computed(()=>all.value.filter(x=>(!id.value||x.id===id.value)&&(!state.value||state.value===x.state)&&[x.name,x.detail,word(x.op),x.steps].join(' ').toLowerCase().includes(term.value.toLowerCase())))
++watch([term,state,id],()=>page.value=1)
++let timer:number,busy=false
++async function load(){
++ if(document.hidden||busy)return
++ busy=true
++ try{[devices.value,data.value]=await Promise.all([request<Data[]>('devices','GET',undefined,true),request<Data>(tasks?'fleet':'observe?op=all','GET',undefined,true)]);error.value=''}
++ catch(e){error.value=String(e)}finally{busy=false}
++}
++onMounted(()=>{load();timer=window.setInterval(load,5000)})
++onUnmounted(()=>clearInterval(timer))
++</script>
++<style scoped>
++.row div{flex:1 1 270px}small{display:block;color:var(--muted);margin-top:4px}
++</style>
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 2173794..f80798c 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -1,12 +1,17 @@
+ <template>
+   <section class="manage workspace">
+     <header class="page-head">
+-     <div><h1>{{enroll?t('注册设备','Enrollment'):batch?t('模板与批量','Templates & batch'):t('设备管理','Devices')}}</h1>
++     <div><h1>{{enroll?t('添加客户端','Add client'):templates?t('配置模板','Templates'):batch?t('批量管理','Batch actions'):device?nameOf(device):t('客户端管理','Clients')}}</h1>
+       <p v-if="enroll">{{t('在新设备上配置 frpc 并连接当前服务端','Connect a new frpc to this server')}}</p>
++      <p v-else-if="device&&!batch">{{device.OS}} / {{device.Arch}} · {{device.Platform?.Build||device.Version}} · {{device.Endpoint}} · {{facets(device).mode}}</p>
+       <p v-else>frpc · {{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</p>
+      </div>
+      <div class="page-actions">
+-      <router-link v-if="canEdit" to="/clients">{{t('全部客户端','All clients')}}</router-link>
++      <router-link to="/clients">{{t('全部客户端','All clients')}}</router-link>
++      <template v-if="device&&!batch&&!enroll&&canEdit">
++       <el-button v-if="tab!=='mappings'&&!device.Banned&&!device.Unbound" type="primary" @click="router.push({path:devicePath(id,'mappings'),query:{action:'add'}})">{{t('添加映射','Add proxy')}}</el-button>
++       <el-button v-if="identity.role==='admin'&&tab!=='tasks'&&!device.Unbound" @click="router.push({path:devicePath(id,'tasks'),query:{action:'reload'}})">{{t('重载','Reload')}}</el-button>
++      </template>
+       <el-button v-if="!enroll" :loading="loading" @click="refresh(true)">{{t('刷新状态','Refresh')}}</el-button>
+      </div>
+     </header>
+@@ -18,12 +23,31 @@
+       <span>v{{r.expected}} · {{r.Revision>r.expected?t('已被新版本替代','Superseded'):status(r)}} · {{message(r.Error)}}</span>
+      </div>
+     </div>
+-    <div v-if="enroll" class="panel enrollment">
++    <div v-if="enroll" class="panel enrollment desk">
++ <div class="bar">
++  <button v-for="(label,key) in methods" :key="key" :class="{active:method===key}" @click="method=String(key)">{{label}}</button>
++ </div>
++ <div v-if="method==='clone'">
++  <p>{{t('先注册一台拥有独立身份的新客户端，再选择源设备复制映射。不要复制设备密钥、令牌、固定端口或证书。','Enroll a separate device before copying mappings. Never duplicate keys, tokens, fixed ports or certificates.')}}</p>
++  <div class="bar"><select v-model="cloneID"><option value="">{{t('选择源设备','Choose source')}}</option><option v-for="d in list" :value="d.ID" :key="d.ID">{{deviceText(d)}}</option></select>
++  <button :disabled="!cloneID" @click="router.push({path:'/batch',query:{id:cloneID,clone:'1'}})">{{t('创建脱敏副本','Create sanitized copy')}}</button></div>
++ </div>
++ <template v-else>
++ <p v-if="method==='takeover'">{{route.query.key}} · {{t('备份当前文件和程序，安装增强版，在原配置中合并下方连接字段。保留现有代理和 Visitor，去除重复键，校验后重启并核对首次上报。','Back up the client and install the enhanced build. Merge connection fields, keep proxies and Visitors, remove duplicate keys, validate and restart.')}}</p>
++ <div class="bar">
++  <select v-model="platform"><option v-for="p in Object.keys(platforms)" :key="p">{{p}}</option></select>
++  <input v-model.trim="endpoint" :aria-label="t('接入地址','Endpoint')">
++  <input v-model.number="port" type="number" min="1" max="65535" :aria-label="t('控制端口','Port')">
++  <a href="https://github.com/dixtdf/frp-admin/releases/latest" target="_blank" rel="noopener">{{t('下载增强版','Download')}}</a>
++ </div>
++ <p>{{platforms[platform]}}</p>
++ <p>{{t('核对客户端实际可达的地址、端口与信任材料。默认不启用 frpc 本地管理端口。','Verify the reachable endpoint and trust material. No local admin listener is enabled.')}}</p>
+  <h2>{{t('新设备注册模板','New device template')}}</h2>
+  <p>{{t('核对地址和指纹，填写 Token。首次启动自动保存独立身份，请勿复制设备密钥。','Verify the endpoint and fingerprint, then enter the token. Identity persists on first start. Never clone the device key.') }}</p>
+  <textarea readonly ref="bootstrap" :value="example"></textarea>
+  <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
+- <router-link to="/devices/summary">{{t('查看注册状态','View enrollment status')}}</router-link>
++ <router-link to="/clients">{{t('查看注册状态','View enrollment status')}}</router-link>
++ </template>
+  </div>
+  <template v-else>
+  <div v-if="list.length" class="picker">
+@@ -35,18 +59,19 @@
+    </el-option>
+   </el-select>
+   <template v-if="device">
+-   <el-tag :type="device.Online?'success':'info'">{{device.Online?t('在线','Online'):t('离线','Offline')}}</el-tag>
+-   <el-tag :type="device.Error||device.Revision!==device.Applied?'warning':'success'">{{sync}}</el-tag>
++   <el-tag :type="device.Online?'success':'info'">{{facets(device).transport}}</el-tag>
++   <el-tag :type="facets(device).issue||facets(device).pending||!device.Online?'warning':'success'">{{progress(device)}}</el-tag>
++   <span class="revision">{{facets(device).service}}</span>
+    <span class="revision">v{{device.Applied}} / v{{device.Revision}}</span>
+    <el-button v-if="canEdit&&!batch" link type="primary" @click="settings()">{{t('配置与备注','Settings and labels')}}</el-button>
+   </template>
+  </div>
+  <nav v-if="!batch" class="tabs device-tabs" :aria-label="t('设备功能','Device sections')">
+-  <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key}" :aria-current="tab===key?'page':undefined" @click="go(String(key))">{{label}}</button>
++  <button v-for="(label,key) in tabs" :key="key" :class="{active:tab===key||key==='settings'&&tab==='policy'||key==='mappings'&&tab==='diagnostics'}" :aria-current="tab===key?'page':undefined" @click="go(String(key))">{{label}}</button>
+  </nav>
+  <div v-if="batch&&device" class="page-actions batch-device"><router-link :to="{path:'/devices/summary',query:{id}}">{{t('查看来源设备','View source device')}} →</router-link></div>
+- <div v-if="!device&&!loading" class="panel empty">
+-      <strong>{{route.query.key||route.query.id||locationHost}}</strong>
++ <div v-if="!device&&!loading&&!error" class="panel empty">
++      <strong>{{route.params.id||route.query.key||route.query.id||locationHost}}</strong>
+       <h2>{{t('等待客户端注册','Waiting for a client')}}</h2>
+       <p class="warning">{{reason(String(route.query.state||''))}}</p>
+       <a href="https://github.com/dixtdf/frp-admin/releases" rel="noopener" target="_blank">{{t('下载增强版 frpc','Download enhanced frpc')}}</a>
+@@ -64,13 +89,24 @@
+    <MonitorDesk v-if="['monitor','diagnostics','logs'].includes(tab)" :section="tab" :key="id" :id="id" :config="config" :mapping="mapping"/>
+    <TaskDesk v-if="tab==='tasks'&&identity.role==='admin'" :key="id" :device="device" @saved="refresh(true)"/>
+    <ConfigDesk v-if="tab==='editor'&&canEdit" :key="id+editorKey" :device="device" :config="config" :devices="list" @saved="afterBatch"/>
+-   <PolicyDesk v-if="tab==='policy'" :key="id" :id="id" :config="config"/>
++   <template v-if="tab==='settings'||tab==='policy'">
++    <div class="desk">
++     <h3>{{t('设备设置','Device settings')}}</h3>
++     <p>{{device.Label||device.ClientID}} · {{device.Group||t('未分组','No group')}} · {{device.Tags?.join(' · ')}}</p>
++     <div class="bar"><button @click="settings()">{{t('编辑名称与上报策略','Name and reporting')}}</button>
++      <button @click="go('editor')">{{t('编辑配置','Edit configuration')}}</button>
++      <button v-if="identity.role==='admin'" @click="go('tasks')">{{t('服务操作与升级','Service actions and upgrades')}}</button>
++     </div>
++     <h3 v-if="identity.role==='admin'">{{t('资源配额','Quotas')}}</h3>
++    </div>
++   </template>
++   <PolicyDesk v-if="['settings','policy'].includes(tab)&&identity.role==='admin'" :key="id" :id="id" :config="config"/>
+   </div>
+  </template>
+  <template v-else>
+         <div class="panel" v-if="tab==='summary'">
+           <div class="top">
+-            <h2>{{device.Label||device.Host||device.ClientID}}</h2>
++            <h2>{{t('运行健康','Health')}}</h2>
+             <el-tag v-if="stale" type="warning">{{t('上报延迟','Report delayed')}}</el-tag>
+             <router-link v-if="canEdit" :to="'/clients/'+encodeURIComponent(clientKey(device))">{{t('连接与流量 ↗','Connections and traffic ↗')}}</router-link>
+           </div>
+@@ -78,6 +114,13 @@
+           <p v-if="device.Platform">{{[device.Platform.Distribution,device.Platform.Firmware,device.Platform.Model,device.Platform.Target,device.Platform.Architecture,device.Platform.Manager,device.Platform.Package,device.Platform.LuCI?'LuCI '+device.Platform.LuCI:'',device.Platform.Mode==='full'?t('完全托管','Full'):t('合并模式','Merge')].filter(Boolean).join(' · ')}}</p>
+           <el-alert v-if="device.Drift" :title="t('设备本地配置已变更，请在配置中心核对后同步。','Local changes detected. Review the snapshot before synchronizing.')" type="warning" :closable="false"/>
+           <el-tag v-if="serverVersion&&device.Version!==serverVersion" type="warning">{{t('版本与服务端不同','Version differs from server')}} · {{serverVersion}}</el-tag>
++          <div class="health">
++           <span class="phase" :class="{good:device.Online&&!stale}">{{facets(device).transport}}</span>
++           <span class="phase" :class="{good:stats?.Verified}">{{stats?.Verified?t('TLS 已验证','Verified TLS'):t('未报告 TLS 验证','TLS verification not reported')}}</span>
++           <span class="phase" :class="facets(device).issue?'failed':facets(device).pending?'pending':'good'">{{progress(device)}}</span>
++           <span class="phase" :class="{failed:device.Directory?.Failed}">{{facets(device).service}}</span>
++           <span><span>{{t('首次连接','First Connected')}}</span> · {{stamp(device.Registered)}}</span>
++          </div>
+           <div class="metrics">
+             <div><small>{{t('连接（客户端上报）','Transport (client)')}}</small>{{stats?.Transport||'—'}} {{stats?.Verified?t('· TLS 已验证','· Verified TLS'):''}}</div>
+             <div><small>{{t('CPU 使用率（/proc）','CPU usage (/proc)')}}</small>{{stats?.CPUPercent==null?'—':stats.CPUPercent.toFixed(1)+'%'}}</div>
+@@ -87,7 +130,7 @@
+             <div><small>{{t('今日中转流入 / 流出','Relay in / out today')}}</small>{{(device.TodayIn/1048576).toFixed(2)}} / {{(device.TodayOut/1048576).toFixed(2)}} MiB</div>
+             <div><small>{{t('Go 堆 / Goroutines','Go heap / goroutines')}}</small>{{bytes(stats?.Heap)}} / {{stats?.Goroutines||'—'}}</div>
+           </div>
+-          <p>{{t('上报 ','Report ')}}{{stamp(device.Last)}} · {{device.Online?t('当前','Current'):t('离线前','Last')}}{{t('运行状态 ',' states ')}}{{device.States?.length||0}}{{t(' 条 · 已应用 v',' · Applied v')}}{{device.Applied}}{{t(' / 目标 v',' / Desired v')}}{{device.Revision}}</p>
++          <p>{{device.Online?t('上报 ','Report '):t('已离线，最后上报 ','Offline, last report ')}}{{stamp(device.Last)}} · {{device.Online?t('当前','Current'):t('离线前','Last')}}{{t('运行状态 ',' states ')}}{{device.States?.length||0}}{{t(' 条 · 已应用 v',' · Applied v')}}{{device.Applied}}{{t(' / 目标 v',' / Desired v')}}{{device.Revision}}</p>
+           <el-alert v-if="device.Error" :title="message(device.Error)" type="error" :closable="false"/>
+           <details>
+             <summary>{{t('系统、网络与注册信息','System, network and registration')}}</summary>
+@@ -124,12 +167,15 @@
+             <p v-if="!device.Online">{{t('设备离线，修改将在重连后下发。','Offline. Changes will be sent on reconnect.')}}</p>
+             <div class="top">
+               <strong>{{kind==='proxies'?t('代理映射','Proxies'):'Visitor'}} · {{config[kind]?.length||0}}</strong>
++              <el-button @click="go('diagnostics')">{{t('映射诊断','Diagnostics')}}</el-button>
++              <el-button v-if="kind==='visitors'" @click="router.push({path:devicePath(id,'editor'),query:{view:'pair'}})">{{t('双端向导','Visitor wizard')}}</el-button>
+               <el-button type="primary" @click="edit(kind,-1)">{{t('添加','Add ')}}{{kind==='proxies'?t('映射','proxy'):' Visitor'}}</el-button>
+             </div>
+             <div v-if="!config[kind].length" class="placeholder">{{kind==='proxies'?t('暂无代理映射','No proxies configured'):t('暂无 Visitor','No visitors configured')}}</div>
+             <div class="line mapping-row" v-for="(entry,index) in config[kind]" :key="entry.name">
+               <div><b>{{entry.name}}</b> <span class="protocol">{{entry.type.toUpperCase()}}</span>
+                 <small>{{address(entry,kind)}}</small>
++                <small v-if="kind==='proxies'&&device.Traffic?.[entry.name]">{{t('连接','Connections')}} {{device.Traffic[entry.name].Connections}} · ↓ {{bytes(device.Traffic[entry.name].In)}} ↑ {{bytes(device.Traffic[entry.name].Out)}}</small>
+               </div>
+               <span class="phase" :class="phase(entry,kind).tone">{{phase(entry,kind).label}}</span>
+               <div>
+@@ -203,6 +249,7 @@
+ import {ref,computed,onMounted,onUnmounted} from 'vue'
+ import {useRoute,useRouter} from 'vue-router'
+ import {request,t,identity,message} from '../api/admin'
++import {devicePath,sectionKey,progress,nameOf,facets,delayed} from '../api/directory'
+ import {status,reason} from '../api/fleet'
+ import TaskDesk from './TaskDesk.vue'
+ const locationHost=location.host
+@@ -212,21 +259,23 @@ import PolicyDesk from './PolicyDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+ const route=useRoute(),router=useRouter()
+-const batch=route.path==='/batch',enroll=route.path==='/enroll'
+-const tab=batch?'editor':String(route.params.section)
++const templates=route.path==='/templates'
++const batch=route.path==='/batch'||templates,enroll=route.path==='/enroll'
++const tab=batch?'editor':sectionKey(String(route.params.section))
+ const tags=ref('')
+ const mapping=typeof route.query.mapping==='string'?route.query.mapping:''
+ const tabs=computed<Record<string,string>>(()=>{
+  const out:Record<string,string>={summary:t('设备概况','Summary')}
+  if(canEdit.value){out.mappings=t('代理映射','Proxies');out.visitors='Visitor'}
+  out.monitor=t('资源监控','Monitoring')
+- out.diagnostics=t('映射诊断','Diagnostics')
++ if(!canEdit.value||!device.value)out.diagnostics=t('映射诊断','Diagnostics')
+  out.logs=t('日志与告警','Logs & alerts')
+  if(canEdit.value)out.editor=t('配置中心','Configuration')
+  if(identity.value.role==='admin'){
+    out.tasks=t('任务与操作','Tasks')
+-   out.policy=t('资源配额','Quotas')
++   out.settings=t('设置','Settings')
+  }
++ if(identity.value.role==='operator')out.settings=t('设置','Settings')
+  return out
+ })
+ const schema=ref<Record<string,any>>({})
+@@ -248,6 +297,7 @@ const kinds:Kind[]=[tab==='visitors'?'visitors':'proxies']
+ type Entry={name:string,type:string,enabled?:boolean,localIP?:string,localPort?:number,remotePort?:number,bindAddr?:string,bindPort?:number,serverName?:string,secretKey?:string,customDomains?:string[],multiplexer?:string,subdomain?:string}
+ type Config={common?:Record<string,unknown>,proxies:Entry[],visitors:Entry[],interval:number}
+ interface Device {
++ Directory?:Record<string,any>; RunningDigest?:string; Traffic?:Record<string,{Connections:number;In:number;Out:number}>
+  Endpoint?:string
+  Banned?:boolean;Paused?:boolean;Unbound?:boolean
+  Tags?:string[]; RTT:number; Platform?:Record<string,any>; Local?:Config; Drift?:boolean; Digest?:string
+@@ -268,8 +318,18 @@ onMounted(async()=>{
+  }catch{ /* CA template for older controllers */ }
+ })
+ onMounted(async()=>{if(canEdit.value&&(enroll||['summary','monitor','editor'].includes(tab)))try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
++const methods=computed<Record<string,string>>(()=>({fresh:t('全新安装','New installation'),takeover:t('接管已有客户端','Take over'),clone:t('复制配置','Copy settings')}))
++const method=ref(route.query.method==='takeover'?'takeover':'fresh'),platform=ref('Linux'),endpoint=ref(location.hostname),cloneID=ref('')
++const platforms=computed<Record<string,string>>(()=>({
++ Linux:t('按 uname -m 选择 Linux 归档，使用 systemd 管理 frpc。','Select the Linux archive for uname -m and manage frpc with systemd.'),
++ OpenWrt:t('按 opkg 或 apk 架构安装 frpc-admin 与 LuCI，在服务中启用。','Match the opkg or apk architecture, install frpc-admin and LuCI, then enable the service.'),
++ Debian:t('按 dpkg --print-architecture 选择 frpc-admin 的 DEB 包。','Match the frpc-admin DEB to dpkg --print-architecture.'),
++ Windows:t('选择 Windows amd64 或 arm64，解压并运行 frpc.exe -c frpc.toml。','Extract Windows amd64 or arm64 and run frpc.exe -c frpc.toml.'),
++ macOS:t('按处理器选择 darwin_arm64 或 darwin_amd64，运行 ./frpc -c frpc.toml。','Use darwin_arm64 or darwin_amd64 and run ./frpc -c frpc.toml.'),
++ Docker:t('使用 ghcr.io/dixtdf/frpc，挂载独立可写配置目录并持久保存身份。','Use ghcr.io/dixtdf/frpc with a dedicated writable configuration volume.')
++}))
+ const example=computed(()=>[
+- 'serverAddr = '+JSON.stringify(location.hostname),'serverPort = '+port.value,
++ 'serverAddr = '+JSON.stringify(endpoint.value),'serverPort = '+port.value,
+  'loginFailExit = false','adminMode = "full"','adminLowPower = true',
+  'auth.token = ""','transport.tls.enable = true',pin.value?'adminServerPin = '+JSON.stringify(pin.value):'transport.tls.useSystemCa = true',
+  '# transport.tls.trustedCaFile = "/etc/frp-admin/ca.crt"'
+@@ -292,32 +352,36 @@ function filter(value:string){search.value=value.toLowerCase()}
+ function resetFilter(open:boolean){if(!open)search.value=''}
+ const choices=computed(()=>list.value.filter(d=>[deviceText(d),d.Host,d.IP,d.OS,d.Arch,...(d.Tags||[])].join(' ').toLowerCase().includes(search.value)))
+ const clientKey=(d:Device)=>[d.User,d.ClientID].filter(Boolean).join('.')
+-const stale=computed(()=>device.value?.Online&&Date.now()/1000-device.value.Last>Math.max(device.value.Interval||15,stats.value?.LowPower?60:15)*3)
+-const sync=computed(()=>device.value?.Error?t('应用失败','Apply failed'):device.value?.Revision!==device.value?.Applied?t('待同步','Pending'):t('配置已同步','Synced'))
++const stale=computed(()=>!!device.value&&delayed(device.value))
+ const bytes=(v?:number)=>v===undefined||!v?'—':(v/1048576).toFixed(1)+' MiB'
+ const stamp=(v:number)=>v?new Date(v*1000).toLocaleString(t('zh-CN','en')):'—'
+ const duration=(v?:number)=>v?Math.floor(v/3600)+'h '+Math.floor(v%3600/60)+'m':'—'
+ function address(e:Entry,k:Kind){
+   if(k==='visitors')return (e.bindAddr||'127.0.0.1')+':'+e.bindPort+' → '+e.serverName
+-  return (e.localIP||'127.0.0.1')+':'+(e.localPort||t('插件','Plugin'))+' → '+(e.customDomains?.join(', ')||e.subdomain||e.remotePort||t('自动','Auto'))
++  return (e.localIP||'127.0.0.1')+':'+(e.localPort||t('插件','Plugin'))+' → '+(e.customDomains?.join(', ')||e.subdomain||e.remotePort||runtime(e,k)?.Remote||t('自动','Auto'))
++}
++function runtime(e:Entry,k:Kind){
++ const d=device.value
++ return d?.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&(s.Name===e.name||!!d.User&&s.Name===d.User+'.'+e.name))
+ }
+ function phase(e:Entry,k:Kind){
+   const d=device.value
+   if(!d?.Online)return {label:t('离线','Offline'),tone:''}
+   if(d.Revision!==d.Applied)return d.Error?{label:t('未应用','Not applied'),tone:'failed'}:{label:t('待同步','Pending'),tone:'pending'}
+   if(e.enabled===false)return {label:t('已停用','Disabled'),tone:''}
+-  const state=d.States?.find(s=>s.Type===(k==='visitors'?'visitor/':'')+e.type&&s.Name===e.name)
++  if(d.Paused)return {label:t('已暂停','Paused'),tone:'pending'}
++  const state=runtime(e,k)
+   const phases:Record<string,string>={new:t('启动中','Starting'),running:t('运行中','Running'),'start error':t('启动失败','Start failed'),'wait start':t('等待注册','Registering'),'check failed':t('健康检查失败','Health check failed')}
+   const tone=state?.Error||['start error','check failed'].includes(state?.Phase||'')?'failed':state?.Phase==='running'?'good':'pending'
+   return {tone,label:message(state?.Error)||(state&&(phases[state.Phase]||state.Phase))||t('等待上报','Awaiting report')}
+ }
+ let generation=0,timer:number|undefined
+ function go(section:string,target=mapping){
+- const context=id.value?{id:id.value}:{key:route.query.key,state:route.query.state,id:route.query.id}
+- router.push({path:'/devices/'+section,query:{...context,mapping:['diagnostics','logs'].includes(section)&&target?target:undefined}})
++ const context=id.value?{}:{key:route.query.key,state:route.query.state,id:route.query.id}
++ router.push({path:id.value?devicePath(id.value,section):'/devices/'+section,query:{...context,mapping:['diagnostics','logs'].includes(section)&&target?target:undefined}})
+ }
+ function select(key:string,section=batch?'batch':tab){
+- router.push({path:section==='batch'?'/batch':'/devices/'+section,query:{id:key,view:section===tab?route.query.view:undefined}})
++ router.push(section==='batch'?{path:route.path,query:{...route.query,id:key}}:{path:devicePath(key,section),query:{view:section===tab?route.query.view:undefined}})
+ }
+ async function refresh(force=false){
+   if(!force&&(loading.value||document.hidden||saving.value||open.value))return
+@@ -329,11 +393,12 @@ async function refresh(force=false){
+     list.value=rows
+     published.value=published.value.map(d=>({...d,...rows.find(row=>d.ID===row.ID)}))
+     if(!id.value){
+-      const {id:target,key}=route.query
++      const {key}=route.query
++      const target=route.params.id||route.query.id
+       const choices=rows.filter(d=>target?d.ID===target:key?clientKey(d)===key:true)
+-      id.value=(target||key)&&choices.length!==1?'':choices[0]?.ID||''
++      id.value=target||key?choices.length===1?choices[0].ID:'':batch?choices[0]?.ID||'':''
+       if(id.value&&!target&&n===generation){
+-       await router.replace({path:route.path,query:{...route.query,id:id.value,key:undefined,state:undefined}})
++       await router.replace({path:batch?route.path:devicePath(id.value,tab),query:{...route.query,id:batch?id.value:undefined,key:undefined,state:undefined}})
+        return
+       }
+     }
+@@ -365,7 +430,7 @@ async function refresh(force=false){
+   finally{if(n===generation)loading.value=false}
+ }
+ onMounted(()=>{
+- if(enroll)return
++ if(enroll){request<Device[]>('devices').then(v=>list.value=v).catch(e=>error.value=String(e));return}
+  if(canEdit.value&&['mappings','visitors'].includes(tab))request<Record<string,any>>('tools?op=schema').then(v=>schema.value=v).catch(e=>error.value=String(e))
+  refresh(true);timer=window.setInterval(()=>refresh(),4000)})
+ onUnmounted(()=>{generation++;clearInterval(timer)})
+@@ -470,14 +535,15 @@ small,p{display:block;color:var(--text-secondary);font-size:13px}
+  .workspace .device-tabs button{font-size:12px;padding:8px 0;border:none;border-radius:6px;white-space:normal;line-height:1.35}
+  .workspace .device-tabs button.active{background:var(--el-color-primary-light-9)}
+ }
++.health{display:flex;flex-wrap:wrap;gap:8px;align-items:center;color:var(--muted);font-size:13px}
+ .page-actions,.picker{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+ .page-actions a,.enrollment a{color:var(--el-color-primary);text-decoration:none}
+ .picker{padding:12px 16px;border:1px solid var(--header-border);border-radius:12px;background:var(--header-bg);margin-bottom:10px}
+ .picker label,.revision{font-size:13px;color:var(--text-secondary)}
+-.picker .el-select{width:clamp(210px,36%,450px);min-width:0;margin-right:auto}
++.picker .el-select{width:clamp(180px,30%,380px);min-width:0;margin-right:auto}
+ .picker :deep(.el-select__selected-item){max-width:100%}
+ .enrollment textarea{min-height:240px;line-height:1.6}
+-.enrollment button{cursor:pointer;padding:9px 14px;border:0;border-radius:7px;color:white;background:var(--solid);margin:12px 16px 0 0}
++.enrollment>button{cursor:pointer;padding:9px 14px;border:0;border-radius:7px;color:white;background:var(--solid);margin:12px 16px 0 0}
+ .placeholder{padding:44px 12px;text-align:center;background:var(--content-bg);border-radius:8px;color:var(--text-secondary)}
+ .panel{padding:18px;background:var(--header-bg);border-radius:14px;border:1px solid var(--header-border);margin-bottom:16px}
+ .empty{padding:50px 24px;text-align:center}
+@@ -498,7 +564,7 @@ dl{display:grid;grid-template-columns:110px 1fr;gap:6px}dd{margin:0}dt{color:var
+ @media(max-width:1020px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+ input,textarea,select{width:100%;box-sizing:border-box;border-radius:6px;border:1px solid var(--header-border);background:var(--content-bg);color:inherit;padding:10px;margin-top:6px}
+ textarea{min-height:130px;resize:vertical;font-family:monospace}
+-@media(max-width:850px){.panel{padding:12px}.line span{max-width:100%}.picker .el-select{width:100%}.picker label{display:none}.picker{gap:7px;padding:10px}.picker .el-button{margin-left:auto}.line .el-button{margin:4px 10px 4px 0}}
++@media(max-width:850px){.page-actions{gap:6px}.page-actions .el-button{margin:0}.panel{padding:12px}.line span{max-width:100%}.picker .el-select{width:100%}.picker label{display:none}.picker{gap:7px;padding:10px}.picker .el-button{margin-left:auto}.line .el-button{margin:4px 10px 4px 0}}
+ .mapping-row b{margin-right:5px}
+ .mapping-row small{margin-top:5px;font:13px/1.5 var(--mono);color:var(--muted)}
+ .mapping-row div:last-child{margin-left:auto}
+diff --git a/web/frps/src/views/TaskDesk.vue b/web/frps/src/views/TaskDesk.vue
+index f60d911..32be361 100644
+--- a/web/frps/src/views/TaskDesk.vue
++++ b/web/frps/src/views/TaskDesk.vue
+@@ -10,7 +10,8 @@
+   <p>{{t('重载会重新应用目标配置。重启会重新创建 frpc 服务。解绑保留原密钥和历史，重新绑定时自动请求重连。轮换密钥会重置设备凭据并保留设备 ID。','Reload reapplies the desired configuration. Restart recreates the frpc service. Binding requests a reconnect with the existing key. Rotation resets the credential while preserving device ID.')}}</p>
+   <div v-if="pending" class="bar">
+    <span class="warning">{{device.Label||device.ClientID}} · {{word(pending)}} · {{t('可能中断连接，确认继续？','Connections may be interrupted. Continue?')}}</span>
+-   <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy" @click="execute">{{t('确认操作','Confirm action')}}</button>
++   <template v-if="pending==='forget'"><p>{{t('先停止客户端。永久删除管理记录、配置历史及绑定，重新接入将作为新设备。输入 ClientID 确认。','Stop the client first. This deletes the binding, settings and history. Enter ClientID to confirm.')}}</p><code>{{device.ClientID}}</code><input v-model="confirm" autocomplete="off"></template>
++   <button @click="pending=''">{{t('取消','Cancel')}}</button><button class="active" :disabled="busy||(pending==='forget'&&confirm!==device.ClientID)" @click="execute">{{t('确认操作','Confirm action')}}</button>
+   </div>
+   <p v-if="error" role="alert">{{error}}</p>
+   <ReleasePanel :id="device.ID"/>
+@@ -34,18 +35,21 @@ const props=defineProps<{device:Row}>()
+ const emit=defineEmits(['saved'])
+ type Task={Revision:number,Updated:number,State:string,Action:string,Steps:string[],Reason:string}
+ const rows=ref<Task[]>([]),error=ref(''),busy=ref(false),pending=ref(''),revision=ref(0)
+-const words:Record<string,string>={publish:'下发配置',reconcile:'处理漂移',quota:'配额',restore:'恢复',restart:'重启客户端',reload:'重新加载',rotate:'轮换设备密钥',disconnect:'断开连接',pause:'暂停映射',resume:'恢复映射',ban:'禁止接入',unban:'解除禁止',bind:'重新绑定',unbind:'解绑',retry:'重试',cancel:'取消下发',waiting:'等待',sent:'已发送',received:'已接收',validating:'校验中',applying:'应用中',reconnecting:'重连中',success:'成功',failed:'失败',rollback:'已回滚',cancelled:'已取消',superseded:'已被新版本替代','client rejected change':'客户端拒绝变更','rolled back':'连接验证失败，已回滚','local configuration changed':'本地配置已变更','not approved':'未授权','requires local':'需要本地授权',invalid:'参数无效','file busy':'文件占用',cannot:'无法应用','missing local secret':'缺少本地密钥','trial pending':'等待验证',conflict:'冲突',registration:'注册失败',blocked:'受策略限制'}
+-const word=(s:string)=>t(s==='rolled back'?'验证失败，已回滚':words[s]||s,s)
++import {taskWord as word} from '../api/task'
++import {useRouter,useRoute} from 'vue-router'
++const router=useRouter(),route=useRoute()
++const confirm=ref('')
+ const actions=computed(()=>{
+  const d=props.device
+  const ops=d.Unbound?['bind']:['reload','restart',d.Paused?'resume':'pause','rotate',...(d.Online?['disconnect']:[]),'unbind']
+  ops.push(d.Banned?'unban':'ban')
++ if(d.Unbound&&!d.Online&&!d.Banned)ops.push('forget')
+  const last=rows.value[0]
+  if(last?.State==='waiting'&&last.Action==='publish')ops.unshift('cancel')
+  if(['failed','rollback'].includes(last?.State))ops.unshift('retry')
+  return ops
+ })
+-function choose(op:string){pending.value=op;revision.value=props.device.Revision}
++function choose(op:string){confirm.value='';pending.value=op;revision.value=props.device.Revision}
+ const url='fleet?id='+props.device.ID
+ async function refresh(){
+  if(document.hidden)return
+@@ -54,10 +58,10 @@ async function refresh(){
+ }
+ async function execute(){
+  busy.value=true;error.value=''
+- try{await request(url+'&op='+pending.value,'POST',{Revision:revision.value});pending.value='';emit('saved');await refresh()}
++ try{await request(url+'&op='+pending.value,'POST',{Revision:revision.value,Confirm:confirm.value});if(pending.value==='forget'){await router.replace('/clients');return};pending.value='';emit('saved');await refresh()}
+  catch(e){error.value=String(e)}finally{busy.value=false}
+ }
+ let timer:number
+-onMounted(()=>{refresh();timer=window.setInterval(refresh,3500)})
++onMounted(()=>{if(route.query.action==='reload')choose('reload');refresh();timer=window.setInterval(refresh,3500)})
+ onUnmounted(()=>clearInterval(timer))
+ </script>
