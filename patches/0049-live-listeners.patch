@@ -1,0 +1,232 @@
+diff --git a/server/admin.go b/server/admin.go
+index 3f23b0c..c6f7e45 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -76,6 +76,7 @@ type device struct {
+ 	viewed    time.Time
+ }
+ type adminHub struct {
++	livePort func(string) (int,string)
+ 	cfg       *v1.ServerConfig
+ 	serverPin string
+ 	stablePin bool
+diff --git a/server/admin_directory.go b/server/admin_directory.go
+index 6821244..8b6da69 100644
+--- a/server/admin_directory.go
++++ b/server/admin_directory.go
+@@ -7,6 +7,8 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++
++	"github.com/fatedier/frp/pkg/metrics/mem"
+ )
+ 
+ type mappingTraffic struct { Connections, In, Out int64 }
+@@ -60,7 +62,9 @@ func (h *adminHub) portInventory(w http.ResponseWriter) {
+ 	h.mu.Lock()
+ 	cfg:=h.cfg
+ 	owners:=[]portOwner{}
++	ids:=map[loginBinding]string{}
+ 	for id,d:=range h.items {
++		ids[loginBinding{d.disk.Info.User,d.disk.Info.ClientID}] = id
+ 		for _,raw:=range d.disk.Config.Proxies {
+ 			var m mappingClaim
+ 			if json.Unmarshal(raw,&m)==nil && m.RemotePort>0 && (m.Enabled==nil||*m.Enabled) {
+@@ -72,6 +76,23 @@ func (h *adminHub) portInventory(w http.ResponseWriter) {
+ 		for _,p:=range r.Ports {owners=append(owners,portOwner{ID:id,Port:p})}
+ 	}
+ 	h.mu.Unlock()
++	// Include automatic allocations, the previous live configuration after
++	// rollback, and proxies belonging to ordinary (unmanaged) sessions.
++	if h.livePort != nil {
++		seen := map[portOwner]bool{}
++		for _, owner := range owners { seen[owner]=true }
++		for _, typ := range []string{"tcp","udp"} {
++			for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++				port, group := h.livePort(p.Name)
++				if port == 0 { continue }
++				id := ids[loginBinding{p.User,p.ClientID}]
++				name := localName(p.User,p.Name)
++				if id == "" { name = p.Name }
++				owner := portOwner{id,name,typ,group,port,true}
++				if !seen[owner] { owners=append(owners,owner) }
++			}
++		}
++	}
+ 	allowed:=[][2]int{}
+ 	for _,r:=range cfg.AllowPorts {
+ 		if r.Single>0 {allowed=append(allowed,[2]int{r.Single,r.Single})} else {allowed=append(allowed,[2]int{r.Start,r.End})}
+@@ -119,5 +140,6 @@ func (h *adminHub) forget(w http.ResponseWriter,d *device,confirm string) {
+ 	delete(h.previous,i.ID)
+ 	delete(h.blocked,i.ID)
+ 	for k,a:=range h.Alerts {if a.ID==i.ID {delete(h.Alerts,k)}}
++	h.checkpointLocked()
+ 	reply(w,200,true)
+ }
+diff --git a/server/admin_monitor.go b/server/admin_monitor.go
+index bc2bd9a..22365c0 100644
+--- a/server/admin_monitor.go
++++ b/server/admin_monitor.go
+@@ -111,6 +111,11 @@ func (h *adminHub) monitor(ctx context.Context) {
+ }
+ func (h *adminHub) checkpoint() {
+ 	h.mu.Lock()
++	h.checkpointLocked()
++	h.mu.Unlock()
++}
++
++func (h *adminHub) checkpointLocked() {
+ 	h.Series = map[string][]bucket{}
+ 	h.Logs = map[string][]adminEvent{}
+ 	for id, d := range h.items {
+@@ -122,7 +127,6 @@ func (h *adminHub) checkpoint() {
+ 	b, e := json.Marshal(h.snapshot)
+ 	h.Series = nil
+ 	h.Logs = nil
+-	h.mu.Unlock()
+ 	if e == nil {
+ 		_ = h.write("measurements.json", json.RawMessage(b))
+ 	}
+diff --git a/server/admin_reservations.go b/server/admin_reservations.go
+index f85eca8..e70b3e2 100644
+--- a/server/admin_reservations.go
++++ b/server/admin_reservations.go
+@@ -80,7 +80,7 @@ func (h *adminHub) conflicts(staged []record) bool {
+ 							allowed = true
+ 						}
+ 					}
+-					if !allowed {
++					if !allowed || p.Type=="udp" && (p.RemotePort==h.cfg.KCPBindPort || p.RemotePort==h.cfg.QUICBindPort) {
+ 						return true
+ 					}
+ 					if !owned[key] && p.LoadBalancer.Group == "" {
+diff --git a/server/service.go b/server/service.go
+index b7b78c7..55e390a 100644
+--- a/server/service.go
++++ b/server/service.go
+@@ -420,6 +420,17 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		svr.admin.livePort = func(name string) (int, string) {
++			if p, ok := svr.pxyManager.GetByName(name); ok {
++				switch c := p.GetConfigurer().(type) {
++				case *v1.TCPProxyConfig:
++					return c.RemotePort, c.LoadBalancer.Group
++				case *v1.UDPProxyConfig:
++					return c.RemotePort, c.LoadBalancer.Group
++				}
++			}
++			return 0, ""
++		}
+ 		svr.admin.serverPin = pin
+ 		svr.admin.stablePin = cfg.AdminAutoCert || cfg.Transport.TLS.CertFile != ""
+ 		var shared net.Listener
+diff --git a/web/frps/src/views/Clients.vue b/web/frps/src/views/Clients.vue
+index 5d066a8..fda99d6 100644
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -31,7 +31,7 @@
+     </div>
+     <div class="platform">
+      <b>{{[x.os,x.d?.Arch,x.d?.Directory?.Transport||x.c?.wireProtocol].filter(Boolean).join(' · ')||'—'}}</b>
+-     <small>{{x.d?.Platform?.Build||x.c?.version||x.d?.Version||'—'}}</small>
++     <small>{{[x.d?.Version||x.c?.version,x.d?.Platform?.Build].filter(Boolean).join(' · ')||'—'}}</small>
+      <small v-if="x.d">{{t('上报','Report')}} {{x.d.Last?stamp(x.d.Last):'—'}}</small>
+     </div>
+     <div class="conditions" v-if="x.d">
+@@ -101,7 +101,7 @@ function entry(d?:Data,c?:Client){
+  text:[name,d?.ID,d?.ClientID,d?.User,d?.Host,d?.IP,d?.OS,d?.Arch,os,d?.Group,...(d?.Tags||[]),c?.key,c?.hostname,c?.ip].filter(Boolean).join(' ').toLowerCase()}
+ }
+ const rows=computed(()=>{
+- const sessions=new Map(connections.value.map(c=>[key(c.user,c.clientID),c]))
++ const sessions=new Map(connections.value.map(c=>[c.clientID?key(c.user,c.clientID):'session:'+c.key,c]))
+  const out=devices.value.map(d=>{
+   const k=key(d.User,d.ClientID),c=sessions.get(k)
+   sessions.delete(k)
+diff --git a/web/frps/src/views/ConfigDesk.vue b/web/frps/src/views/ConfigDesk.vue
+index f7a6d78..1c87db7 100644
+--- a/web/frps/src/views/ConfigDesk.vue
++++ b/web/frps/src/views/ConfigDesk.vue
+@@ -327,9 +327,9 @@ async function library(action:string){
+  if(action==='list'&&typeof route.query.template==='string'){
+   const name=route.query.template
+   if(!Object.prototype.hasOwnProperty.call(templates.value,name))throw Error(t('模板已不存在','Template no longer exists'))
+-  await replaceSource(templates.value[name]);templateName.value=name
++  if(!dirty.value){loadConfig(templates.value[name]);templateName.value=name}
+  }
+- if(action==='save')dirty.value=false
++ if(action==='save')notice.value=t('已保存脱敏模板','Redacted template saved')
+ }
+ async function preset(name:string){
+  if(!await discard())return
+diff --git a/web/frps/src/views/Manage.vue b/web/frps/src/views/Manage.vue
+index 87e649b..5afebdb 100644
+--- a/web/frps/src/views/Manage.vue
++++ b/web/frps/src/views/Manage.vue
+@@ -1,7 +1,7 @@
+ <template>
+   <section class="manage workspace">
+     <header class="page-head">
+-     <div><h1>{{enroll?t('添加客户端','Add client'):templates?t('配置模板','Templates'):batch?t('批量管理','Batch actions'):device?nameOf(device):t('客户端管理','Clients')}}</h1>
++     <div><h1>{{enroll?t('添加客户端','Add client'):batch?t('批量管理','Batch actions'):device?nameOf(device):t('客户端管理','Clients')}}</h1>
+       <p v-if="enroll">{{t('在新设备上配置 frpc 并连接当前服务端','Connect a new frpc to this server')}}</p>
+       <p v-else-if="device&&!batch">{{device.OS}} / {{device.Arch}} · {{device.Platform?.Build||device.Version}} · {{device.Endpoint}} · {{facets(device).mode}}</p>
+       <p v-else>frpc · {{list.filter(d=>d.Online).length}}{{t(' 台在线 · ',' online · ')}}{{list.length}}{{t(' 台已注册',' registered')}}</p>
+@@ -45,7 +45,9 @@
+  <h2>{{t('新设备注册模板','New device template')}}</h2>
+  <p>{{t('核对地址和指纹，填写 Token。首次启动自动保存独立身份，请勿复制设备密钥。','Verify the endpoint and fingerprint, then enter the token. Identity persists on first start. Never clone the device key.') }}</p>
+  <textarea readonly ref="bootstrap" :value="example"></textarea>
+- <button @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
++ <p v-if="!ready" class="warning">{{t('正在核对接入信息。若无法读取，请手动填写地址和控制端口。','Checking enrollment details. If unavailable, enter the endpoint and port manually.')}}</p>
++ <p v-else-if="!pin" class="warning">{{t('未获取固定指纹，请核实系统 CA 或配置私有 CA。','No stable pin. Verify system trust or configure a private CA.')}}</p>
++ <button :disabled="!ready" @click="copyTemplate">{{t('复制注册配置','Copy template')}}</button>
+  <router-link to="/clients">{{t('查看注册状态','View enrollment status')}}</router-link>
+  </template>
+  </div>
+@@ -266,8 +268,7 @@ import PolicyDesk from './PolicyDesk.vue'
+ import OptionFields from './OptionFields.vue'
+ const canEdit=computed(()=>identity.value.role!=='viewer')
+ const route=useRoute(),router=useRouter()
+-const templates=route.path==='/templates'
+-const batch=route.path==='/batch'||templates,enroll=route.path==='/enroll'
++const batch=route.path==='/batch',enroll=route.path==='/enroll'
+ const tab=batch?'editor':sectionKey(String(route.params.section))
+ const tags=ref('')
+ const mapping=typeof route.query.mapping==='string'?route.query.mapping:''
+@@ -316,13 +317,13 @@ interface Device {
+   Stats?:{DiskTotal:number;DiskFree:number;Temperature:number;LowPower:boolean;CPULimit:string;CPUPercent?:number; CPUModel:string; CPUs:number; Go:string; Kernel:string; Release:string; Total:number; Available:number; MemoryScope:string; Load:number; Goroutines:number; Heap:number; Transport:string; Pool:number; Mux:boolean; Verified:boolean; Uptime:number; HostUptime:number; Addresses:string[]}
+ }
+ import { getServerInfo } from '../api/server'
+-const serverVersion=ref(''),port=ref(7000),bootstrap=ref<HTMLTextAreaElement>(),pin=ref('')
++const serverVersion=ref(''),port=ref(0),paired=ref(false),bootstrap=ref<HTMLTextAreaElement>(),pin=ref('')
+ onMounted(async()=>{
+  if(!canEdit.value||(!enroll&&!['monitor','editor'].includes(tab)))return
+  try{
+   const pair=await request<{pin:string;stable:boolean}>('tools?op=pair')
+   if(pair.stable)pin.value=pair.pin
+- }catch{ /* CA template for older controllers */ }
++ }catch{ /* The CA fallback still requires operator verification. */ }finally{paired.value=true}
+ })
+ onMounted(async()=>{if(canEdit.value&&(enroll||['summary','monitor','editor'].includes(tab)))try{const info=await getServerInfo();serverVersion.value=info.version;port.value=info.config.bindPort}catch{ /* template remains editable */ }})
+ const methods=computed<Record<string,string>>(()=>({fresh:t('全新安装','New installation'),takeover:t('接管已有客户端','Take over'),clone:t('复制配置','Copy settings')}))
+@@ -335,7 +336,8 @@ const platforms=computed<Record<string,string>>(()=>({
+  macOS:t('按处理器选择 darwin_arm64 或 darwin_amd64，运行 ./frpc -c frpc.toml。','Use darwin_arm64 or darwin_amd64 and run ./frpc -c frpc.toml.'),
+  Docker:t('使用 ghcr.io/dixtdf/frpc，挂载独立可写配置目录并持久保存身份。','Use ghcr.io/dixtdf/frpc with a dedicated writable configuration volume.')
+ }))
+-const example=computed(()=>[
++const ready=computed(()=>paired.value&&!!endpoint.value&&Number.isInteger(port.value)&&port.value>0&&port.value<=65535)
++const example=computed(()=>!ready.value?'': [
+  'serverAddr = '+JSON.stringify(endpoint.value),'serverPort = '+port.value,
+  'loginFailExit = false','adminMode = "full"','adminLowPower = true',
+  'auth.token = ""','transport.tls.enable = true',pin.value?'adminServerPin = '+JSON.stringify(pin.value):'transport.tls.useSystemCa = true',
+@@ -464,7 +466,7 @@ const portNote=computed(()=>{
+  const holders=v.owners.filter((x:Record<string,any>)=>x.Port===port&&(x.Type===f.type||!x.Type)&&!(x.ID===id.value&&(!x.Type||x.Name===config.value.proxies[index.value]?.name)))
+  if(holders.length)return t('已占用或预留 · ','Claimed or reserved · ')+holders.map((x:Record<string,any>)=>{
+   const d=list.value.find(d=>d.ID===x.ID)
+-  return [d?nameOf(d):x.ID,x.Name,d&&!d.Online?t('离线','Offline'):'',x.Group].filter(Boolean).join(' / ')
++  return [d?nameOf(d):x.ID||t('未受管','Unmanaged'),x.Name,d&&!d.Online?t('离线','Offline'):'',x.Group].filter(Boolean).join(' / ')
+  }).join(', ')
+  return t('未发现受管配置冲突，保存时复核监听和配额。','No managed conflict. Listeners and limits are checked at save time.')
+ })

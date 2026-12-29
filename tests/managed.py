@@ -363,6 +363,10 @@ def browser_check():
         page.locator(".sidebar").get_by_role("link",name="客户端管理").click()
         button("添加客户端")
         page.get_by_role("heading",name="新设备注册模板").wait_for()
+        page.get_by_role("button",name="复制注册配置").wait_for()
+        page.wait_for_function("() => document.querySelector('.enrollment textarea')?.value.includes('serverPort = 17000')")
+        template=page.locator(".enrollment textarea").input_value()
+        assert "7400" not in template and "webServer" not in template and "integration" not in template
         assert not page.locator(".picker,.server-page,.device-tabs").count()
         print("OK: scoped server navigation, legacy bookmarks, history, device switching and enrollment")
         page.goto(ROOT + "/static/#/clients")
@@ -1248,7 +1252,8 @@ def transfer_acceptance(src,dst):
                  transport=dict(useEncryption=True,useCompression=True,bandwidthLimit="1MB"))
     src_edit["Config"]["proxies"].append(mapping)
     batch(src_edit)
-    auto(src,"auto-port")
+    assigned = auto(src,"auto-port")
+    assert any(p["Name"]=="auto-port" and p["Port"]==assigned and p["ID"]==src for p in call("/admin/tools?op=ports")["owners"])
     diag=call("/admin/check?id="+src,dict(Name="auto-port"))
     assert diag["TCP"]=="ok" and diag["HTTP"]=="200" and diag["DNS"]=="ok"
     src_edit,dst_edit=payload(row(src)),payload(row(dst))
