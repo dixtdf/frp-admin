@@ -1,0 +1,314 @@
+diff --git a/server/admin.go b/server/admin.go
+index 605e3b5..99ca7c9 100644
+--- a/server/admin.go
++++ b/server/admin.go
+@@ -402,6 +402,8 @@ func (h *adminHub) serveControl(c *Control) {
+ }
+ 
+ type deviceView struct {
++	Directory directoryInfo
++	Traffic map[string]mappingTraffic `json:",omitempty"`
+ 	Local                          *admin.Config `json:",omitempty"`
+ 	Connections, TodayIn, TodayOut int64
+ 	deviceInfo
+@@ -424,6 +426,7 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 				continue
+ 			}
+ 			view := deviceView{deviceInfo: d.disk.Info, runtimeInfo: d.live, CanUndo: d.disk.Previous != nil}
++			view.Directory = d.summary()
+ 			if id != "" {
+ 				d.viewed = time.Now()
+ 				if r.URL.Query().Get("config") == "1" && actor(r).Role != "viewer" {
+@@ -441,14 +444,22 @@ func (h *adminHub) devices(w http.ResponseWriter, r *http.Request) {
+ 			items = append(items, view)
+ 		}
+ 		h.mu.Unlock()
+-		if id != "" && len(items) == 1 {
+-			v := &items[0]
+-			for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
+-				for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
+-					if p.User == v.User && p.ClientID == v.ClientID {
+-						v.Connections += p.CurConns
+-						v.TodayIn += p.TodayTrafficIn
+-						v.TodayOut += p.TodayTrafficOut
++		index := map[loginBinding]*deviceView{}
++		for j := range items {
++			v := &items[j]
++			index[loginBinding{v.User, v.ClientID}] = v
++			if id != "" {
++				v.Traffic = map[string]mappingTraffic{}
++			}
++		}
++		for _, typ := range []string{"tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp"} {
++			for _, p := range mem.StatsCollector.GetProxiesByType(typ) {
++				if v := index[loginBinding{p.User, p.ClientID}]; v != nil {
++					v.Connections += p.CurConns
++					v.TodayIn += p.TodayTrafficIn
++					v.TodayOut += p.TodayTrafficOut
++					if v.Traffic != nil {
++						v.Traffic[localName(p.User,p.Name)] = mappingTraffic{p.CurConns,p.TodayTrafficIn,p.TodayTrafficOut}
+ 					}
+ 				}
+ 			}
+diff --git a/server/admin_access.go b/server/admin_access.go
+index 0ef9914..8bea9b3 100644
+--- a/server/admin_access.go
++++ b/server/admin_access.go
+@@ -104,7 +104,7 @@ func (g *adminGate) log(user string, r *http.Request, status int) {
+ 	}
+ 	op := r.URL.Query().Get("op")
+ 	switch op {
+-	case "cancel", "retry", "reload", "restart", "pause", "resume", "rotate", "disconnect", "ban", "unban", "bind", "unbind":
++	case "forget", "upgrade", "cancel", "retry", "reload", "restart", "pause", "resume", "rotate", "disconnect", "ban", "unban", "bind", "unbind":
+ 	case "backup", "apply", "preview", "convert", "user", "token", "otp", "remove", "revoke", "server", "policy", "reset":
+ 	default:
+ 		op = ""
+diff --git a/server/admin_directory.go b/server/admin_directory.go
+new file mode 100644
+index 0000000..6821244
+--- /dev/null
++++ b/server/admin_directory.go
+@@ -0,0 +1,123 @@
++// frp-admin extensions, Apache-2.0
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++type mappingTraffic struct { Connections, In, Out int64 }
++type directoryInfo struct {
++	Proxies, Visitors, Enabled, Running, Failed int
++	CPU *float64
++	Total, Available uint64
++	LowPower, Verified, Draft bool
++	Task, Reason string
++	Transport string
++}
++
++// No full configs, secret fields, interface addresses or extra client polls.
++func (d *device) summary() directoryInfo {
++	c := d.disk.Config
++	info := directoryInfo{Proxies:len(c.Proxies), Visitors:len(c.Visitors), Draft:d.disk.Draft!=nil}
++	if s:=d.live.Stats; s!=nil {
++		info.CPU,info.Total,info.Available = s.CPUPercent,s.Total,s.Available
++		info.LowPower,info.Verified,info.Transport = s.LowPower,s.Verified,s.Transport
++	}
++	if len(d.disk.Tasks)>0 {
++		info.Task,info.Reason = d.disk.Tasks[0].State,d.disk.Tasks[0].Reason
++	}
++	live := map[string]string{}
++	for _,s:=range d.live.States {
++		if !strings.HasPrefix(s.Type,"visitor/") {
++			name:=localName(d.disk.Info.User,s.Name)
++			live[s.Type+"/"+name]=s.Phase
++			if s.Error!="" {live[s.Type+"/"+name]="error"}
++		}
++	}
++	for _,raw:=range c.Proxies {
++		var m mappingClaim
++		if json.Unmarshal(raw,&m)!=nil || (m.Enabled!=nil && !*m.Enabled) {continue}
++		info.Enabled++
++		switch live[m.Type+"/"+m.Name] {
++		case "running": info.Running++
++		case "error","start error","check failed": info.Failed++
++		}
++	}
++	return info
++}
++
++type portOwner struct {
++	ID, Name, Type, Group string
++	Port int
++	Online bool
++}
++
++func (h *adminHub) portInventory(w http.ResponseWriter) {
++	h.mu.Lock()
++	cfg:=h.cfg
++	owners:=[]portOwner{}
++	for id,d:=range h.items {
++		for _,raw:=range d.disk.Config.Proxies {
++			var m mappingClaim
++			if json.Unmarshal(raw,&m)==nil && m.RemotePort>0 && (m.Enabled==nil||*m.Enabled) {
++				owners=append(owners,portOwner{id,m.Name,m.Type,m.LoadBalancer.Group,m.RemotePort,d.live.Online})
++			}
++		}
++	}
++	for id,r:=range h.rules {
++		for _,p:=range r.Ports {owners=append(owners,portOwner{ID:id,Port:p})}
++	}
++	h.mu.Unlock()
++	allowed:=[][2]int{}
++	for _,r:=range cfg.AllowPorts {
++		if r.Single>0 {allowed=append(allowed,[2]int{r.Single,r.Single})} else {allowed=append(allowed,[2]int{r.Start,r.End})}
++	}
++	reply(w,200,map[string]any{"owners":owners,"allowed":allowed,
++		"tcp":[]int{cfg.BindPort,cfg.AdminLegacyPort,cfg.WebServer.Port,cfg.VhostHTTPPort,cfg.VhostHTTPSPort,cfg.TCPMuxHTTPConnectPort},
++		"udp":[]int{cfg.KCPBindPort,cfg.QUICBindPort}})
++}
++
++// Never remove an active binding, an access ban, a reservation or a target
++// of a visitor. Unbinding alone deliberately keeps the historical record.
++func (h *adminHub) forget(w http.ResponseWriter,d *device,confirm string) {
++	i:=d.disk.Info
++	if !validID(i.ID)||confirm!=i.ClientID||!i.Unbound||i.Banned||d.owner!=nil||d.live.Online||d.unmanaged!=nil||d.disk.PendingKey!="" {
++		fail(w,409,"stop and unbind client before removal")
++		return
++	}
++	rule:=h.rules[i.ID]
++	if len(rule.Ports)+len(rule.Domains)+len(rule.Proxies)>0 || rule.Bytes!=0 {
++		fail(w,409,"clear device reservations first")
++		return
++	}
++	for id,other:=range h.items {
++		if id==i.ID {continue}
++		for _,raw:=range other.disk.Config.Visitors {
++			var v struct{ServerName,ServerUser string}
++			if json.Unmarshal(raw,&v)!=nil {continue}
++			if v.ServerUser=="" {v.ServerUser=other.disk.Info.User}
++			if v.ServerUser!=i.User {continue}
++			for _,proxy:=range d.disk.Config.Proxies {
++				var p mappingClaim
++				if json.Unmarshal(proxy,&p)==nil && p.Name==v.ServerName {
++					fail(w,409,"visitor dependency exists")
++					return
++				}
++			}
++		}
++	}
++	if h.flush()!=nil || os.Remove(filepath.Join(h.dir,i.ID+".device.json"))!=nil {
++		fail(w,500,"cannot remove device")
++		return
++	}
++	delete(h.items,i.ID)
++	delete(h.Usage,i.ID)
++	delete(h.previous,i.ID)
++	delete(h.blocked,i.ID)
++	for k,a:=range h.Alerts {if a.ID==i.ID {delete(h.Alerts,k)}}
++	reply(w,200,true)
++}
+diff --git a/server/admin_directory_test.go b/server/admin_directory_test.go
+new file mode 100644
+index 0000000..cb67492
+--- /dev/null
++++ b/server/admin_directory_test.go
+@@ -0,0 +1,42 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/fatedier/frp/pkg/admin"
++)
++
++func TestFleetSummaryAndRemoval(t *testing.T) {
++	id := identity("lab", "alpha")
++	h := &adminHub{dir:t.TempDir(), items:map[string]*device{}}
++	d := &device{}
++	d.disk.Info = deviceInfo{ID:id, User:"lab", ClientID:"alpha"}
++	d.disk.Config.Proxies = []json.RawMessage{
++		[]byte(`{"name":"web","type":"tcp"}`),
++		[]byte(`{"name":"api","type":"http"}`),
++		[]byte(`{"name":"test","type":"udp","enabled":false}`),
++	}
++	d.live.States = []admin.Status{{Name:"lab.web",Type:"tcp",Phase:"running"},{Name:"api",Type:"http",Phase:"start error"}}
++	v := d.summary()
++	if v.Enabled!=2 || v.Running!=1 || v.Failed!=1 || v.Proxies!=3 { t.Fatal(v) }
++	h.items[id]=d
++	if err:=h.store(d.disk);err!=nil {t.Fatal(err)}
++	remove:=func(want int) {
++		t.Helper()
++		w:=httptest.NewRecorder()
++		h.forget(w,d,"alpha")
++		if w.Code!=want {t.Fatal(w.Code)}
++	}
++	remove(409)
++	d.disk.Info.Unbound=true
++	d.live.Online=true
++	remove(409)
++	d.live.Online=false
++	d.disk.Info.Banned=true
++	remove(409)
++	d.disk.Info.Banned=false
++	remove(200)
++	if h.items[id]!=nil { t.Fatal("binding retained") }
++}
+diff --git a/server/admin_observe.go b/server/admin_observe.go
+index 333e629..5049cbb 100644
+--- a/server/admin_observe.go
++++ b/server/admin_observe.go
+@@ -163,6 +163,26 @@ func (d *device) diagnose(kind, name string) map[string]any {
+ func (h *adminHub) observe(w http.ResponseWriter, r *http.Request) {
+ 	q := r.URL.Query()
+ 	h.mu.Lock()
++	if q.Get("op") == "all" {
++		if actor(r).Role == "viewer" {
++			h.mu.Unlock()
++			fail(w,403,"insufficient privileges")
++			return
++		}
++		rows := make(map[string]observation,len(h.items))
++		for id,d := range h.items {
++			rows[id] = observation{Events:append([]adminEvent{},d.events[max(0,len(d.events)-50):]...)}
++		}
++		for _,a := range h.Alerts {
++			if row,ok := rows[a.ID]; ok {
++				row.Alerts = append(row.Alerts,a)
++				rows[a.ID] = row
++			}
++		}
++		h.mu.Unlock()
++		reply(w,200,rows)
++		return
++	}
+ 	d := h.items[q.Get("id")]
+ 	if d == nil {
+ 		h.mu.Unlock()
+diff --git a/server/admin_tasks.go b/server/admin_tasks.go
+index 3c9ad95..9720128 100644
+--- a/server/admin_tasks.go
++++ b/server/admin_tasks.go
+@@ -96,7 +96,10 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	id, op := r.URL.Query().Get("id"), r.URL.Query().Get("op")
+-	var req struct{ Revision uint64 }
++	var req struct{
++		Revision uint64
++		Confirm string
++	}
+ 	if r.Method != "GET" && !parseBody(w, r, &req, 2048) {
+ 		return
+ 	}
+@@ -123,6 +126,10 @@ func (h *adminHub) fleet(w http.ResponseWriter, r *http.Request) {
+ 		fail(w, 409, "configuration changed")
+ 		return
+ 	}
++	if op == "forget" {
++		h.forget(w, d, req.Confirm)
++		return
++	}
+ 	if i.Unbound && op != "bind" && op != "ban" && op != "unban" {
+ 		fail(w, 409, "device unbound")
+ 		return
+diff --git a/server/admin_tools.go b/server/admin_tools.go
+index f7b0d3c..a346584 100644
+--- a/server/admin_tools.go
++++ b/server/admin_tools.go
+@@ -329,6 +329,9 @@ func (h *adminHub) tools(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	q := r.URL.Query()
+ 	switch q.Get("op") {
++	case "ports":
++		h.portInventory(w)
++		return
+ 	case "pair":
+ 		reply(w, 200, map[string]any{"pin": h.serverPin, "stable": h.stablePin, "protocol": 2, "build": admin.BuildRevision})
+ 		return
