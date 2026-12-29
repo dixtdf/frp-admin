@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify, install and check a stable frpc release
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=420
+ExecStart=/usr/bin/python3 -I /usr/local/lib/frpc-upgrade/supervisor.py
+ProtectSystem=strict
+ReadWritePaths=/var/lib/frpc-upgrade /usr/local/bin
+PrivateTmp=true
+NoNewPrivileges=true

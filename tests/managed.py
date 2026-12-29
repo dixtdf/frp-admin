@@ -260,7 +260,7 @@ def browser_check():
         for tab in ["配置中心", "设置", "资源监控"]:
             button(tab)
             page.set_viewport_size({"width":390, "height":900})
-            page.locator("article .desk").wait_for()
+            page.locator("article .desk").first.wait_for()
             assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"), tab
         button("EN")
         button("Summary")
@@ -905,6 +905,12 @@ auth.token = "integration{'-previous' if name=='legacy' else ''}"
     print("OK: tasks, pause/resume, key rotation, restart, reload, access control, offline cancel")
     endpoint = "/admin/server"
     initial = call(endpoint)
+    d = details()
+    assert d["Directory"]["Verified"] and d["Directory"]["Proxies"] == len(d["Config"].get("proxies") or [])
+    assert {17620,17621}.issubset(call("/admin/tools?op=ports")["tcp"])
+    for op in ("forget","upgrade"):
+        call("/admin/fleet?id="+d["ID"]+"&op="+op,dict(Revision=d["Revision"],Confirm=d["ClientID"]),status=409)
+    assert details()["Revision"]==d["Revision"]
     assert call("/admin/release?op=info")["role"]=="frps"
     assert call("/admin/release?op=info&id="+device["ID"])["role"]=="frpc"
     if os.getenv("AUDIT_RELEASE"):
@@ -1141,6 +1147,11 @@ def extended(entry,peer):
         page.get_by_placeholder("模板名称",exact=True).fill("qa")
         click("保存脱敏模板")
         page.get_by_role("button",name="qa",exact=True).wait_for()
+        page.locator(".sidebar").get_by_role("link",name="配置模板").click()
+        page.get_by_placeholder("查找模板").fill("qa")
+        page.get_by_role("link",name="使用模板").click()
+        page.get_by_role("button",name="qa",exact=True).wait_for()
+        page.wait_for_function("() => document.querySelector('.desk textarea')?.value.includes('service-{clientID}')")
         click("删除指定模板")
         page.get_by_role("button",name="qa",exact=True).wait_for(state="detached")
         for text in ("fallback","new-id"):
@@ -1180,7 +1191,7 @@ def extended(entry,peer):
         page.set_viewport_size({"width":390,"height":920})
         for tab in ("Tasks","Configuration","Monitoring","Logs & alerts","Settings"):
             click(tab)
-            page.locator("article .desk").wait_for()
+            page.locator("article .desk").first.wait_for()
             assert page.evaluate("document.querySelector('#content').scrollWidth <= innerWidth"),tab
         for label in ("Access","Server management"):
             click("Toggle menu")

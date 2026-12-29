@@ -39,6 +39,8 @@ jobs:
           make build
           ./bin/frps --version
           ./bin/frpc --version
+      - name: Verify standalone upgrade, digest, drift and rollback
+        run: python3 tests/upgrade.py
       - name: Verify interoperation with unmodified upstream binaries
         if: inputs.tag != ''
         env:

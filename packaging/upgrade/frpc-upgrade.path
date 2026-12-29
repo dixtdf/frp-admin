@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for locally approved frpc upgrade requests
+After=frpc.service
+
+[Path]
+PathExists=/var/lib/frpc-upgrade/request.json
+
+[Install]
+WantedBy=multi-user.target
