@@ -39,13 +39,24 @@ def copy(path,src,mode=0o644):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+pin='4ef2852cf0c7993d1c07e92ebfa46f5cdc2d9d748e49b7bf17e270a55a387a14'
+reference=base/'frp-admin.pub'
+private=Path(os.environ.get('OPENWRT_APK_KEY_FILE',keys/'apk.pem')).resolve()
+def check_key(path,public):
+    flags=['-pubin'] if public else ['-passin','pass:']
+    if not path.is_file():
+        sys.exit('Set OPENWRT_APK_KEY_FILE to the shared OpenWrt signing key')
+    der=sp.check_output(['openssl','pkey',*flags,'-in',path,'-pubout','-outform','DER'],stdin=sp.DEVNULL)
+    if hashlib.sha256(der).hexdigest()!=pin:
+        sys.exit('Shared OpenWrt signing key mismatch')
+check_key(reference,True)
+check_key(private,False)
+copy(out/'keys/frp-admin.pem',reference)
 if (keys/'usign').exists():
     copy(out/'keys/usign.pub',keys/'usign.pub')
 else:
     run(usign,'-G','-s',keys/'usign','-p',out/'keys/usign.pub','-c','frp-admin '+version)
     copy(keys/'usign.pub',out/'keys/usign.pub')
-    run('openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',keys/'apk.pem')
-run('openssl','ec','-in',keys/'apk.pem','-pubout','-out',out/'keys/frp-admin.pem')
 keyid=sp.check_output([usign,'-F','-p',out/'keys/usign.pub'],text=True).strip()
 write(out/'keys/keyid',keyid+'\n')
 
@@ -146,8 +157,9 @@ fi
             for k,v in [('post-install','postinst'),('post-upgrade','postinst'),('pre-deinstall','prerm')]:
                 args+=['--script',k+':'+str(tmp/v)]
             run('sudo','chown','-R','0:0',root)
-            run('sudo',apk,'mkpkg',*args,'--files',root,'--sign',keys/'apk.pem','--output',dest)
+            run('sudo',apk,'mkpkg',*args,'--files',root,'--sign',private,'--output',dest)
             run('sudo','chown','-R',f'{os.getuid()}:{os.getgid()}',root,dest)
+            run(apk,'verify','--keys-dir',out/'keys',dest)
             return
         ver=version.replace('-r','-') if kind=='deb' else version
         control=f"""Package: {name}
@@ -201,7 +213,7 @@ for kind in ['apk','ipk']:
             for role in ['frpc','frps']:
                 headers[role]=package(folder,kind,arch,role,target)
             if kind=='apk':
-                run(apk,'mkndx','--keys-dir',out/'keys','--sign',keys/'apk.pem','--output','packages.adb',*[p.name for p in folder.glob('*.apk')],cwd=folder)
+                run(apk,'mkndx','--keys-dir',out/'keys','--sign',private,'--output','packages.adb',*[p.name for p in folder.glob('*.apk')],cwd=folder)
             else:
                 index=''
                 for file in sorted(folder.glob('*.ipk')):

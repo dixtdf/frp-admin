@@ -2,6 +2,9 @@ name: Router packages
 on:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      OPENWRT_APK_PRIVATE_KEY:
+        required: true
     inputs:
       tag:
         required: true
@@ -28,6 +31,15 @@ jobs:
           merge-multiple: true
       - run: python3 -m pip install --quiet playwright==1.56.0
       - run: python3 packaging/openwrt/editor.py
+      - name: Prepare shared OpenWrt APK key
+        env:
+          SIGNING_KEY: ${{ secrets.OPENWRT_APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SIGNING_KEY" || { echo 'Missing OPENWRT_APK_PRIVATE_KEY'; exit 1; }
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/shared-openwrt.pem"
+          echo "OPENWRT_APK_KEY_FILE=$RUNNER_TEMP/shared-openwrt.pem" >> "$GITHUB_ENV"
       - name: Smoke test native packages
         if: inputs.tag == ''
         run: |
@@ -49,6 +61,9 @@ jobs:
       - name: Prepare lower package revision for upgrade tests
         run: |
           ADMIN_FEED=work/previous SMOKE=1 python3 packaging/openwrt/build.py work/bin v0.0.1-admin.1
+      - name: Remove temporary signing file
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/shared-openwrt.pem"
       - name: Install both Debian services
         run: |
           sudo dpkg -i work/feed/deb/*_amd64.deb
@@ -57,7 +72,7 @@ jobs:
           sudo dpkg -r frpc-admin frps-admin
       - run: bash tests/router-vm.sh 24.10.0
       - run: bash tests/router-vm.sh 25.12.0
-      - if: inputs.tag != ''
+      - if: inputs.tag != '' || github.event_name == 'workflow_dispatch'
         run: |
           mkdir router-assets
           cp work/feed/deb/*.deb router-assets/
@@ -69,7 +84,7 @@ jobs:
           cd router-assets
           sha256sum *.tar *.deb > router-sha256.txt
       - uses: actions/upload-artifact@v6
-        if: inputs.tag != ''
+        if: inputs.tag != '' || github.event_name == 'workflow_dispatch'
         with:
           name: router-assets
           path: router-assets/

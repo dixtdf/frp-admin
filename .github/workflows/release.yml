@@ -114,6 +114,8 @@ jobs:
   routers:
     needs: [resolve, cross]
     uses: ./.github/workflows/openwrt.yml
+    secrets:
+      OPENWRT_APK_PRIVATE_KEY: ${{ secrets.OPENWRT_APK_PRIVATE_KEY }}
     with:
       tag: ${{ needs.resolve.outputs.publish_tag }}
 

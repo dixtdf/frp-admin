@@ -30,7 +30,7 @@ grep '  openwrt-x86_64.tar$' router-sha256.txt | sha256sum -c -
 tar xf openwrt-x86_64.tar
 ```
 
-每个归档含独立签名的 APK、IPK 软件源和本次构建公钥。签名密钥按构建生成，升级时重新核对发行包摘要和公钥。可将解包目录发布到自己的 HTTPS 静态站点。不要向系统导入未经核验的公钥。下面从已核验的目录安装双端，单端安装时去掉另一端的文件参数。LuCI 依赖 luci-base 和 rpcd，无界面设备可省略插件。
+每个归档含独立签名的 APK、IPK 软件源和本次构建公钥。APK 和 Hayate 共用固定签名密钥，IPK 的 usign 另行生成。首次从旧版迁移时须核对新公钥。可将解包目录发布到自己的 HTTPS 静态站点。不要向系统导入未经核验的公钥。下面从已核验的目录安装双端，单端安装时去掉另一端的文件参数。LuCI 依赖 luci-base 和 rpcd，无界面设备可省略插件。
 
 ```sh
 # OpenWrt 24.10
@@ -59,7 +59,7 @@ Debian 使用 `dpkg --print-architecture` 选包，核对摘要后用 `apt insta
 sh /tmp/upgrade.sh frpc /tmp/new.tar "$NEW_SHA256" /tmp/old.tar "$OLD_SHA256"
 ```
 
-脚本同时验证新包与回退包，按已安装情况升级 LuCI，用签名索引解除本地 APK 文件的摘要锁定。它不会导入系统公钥。手动安装 APK 时，LuCI 使用系统信任目录，遇到 UNTRUSTED signature 请先核对构建公钥。按上方命令使用本次发行目录的 keys，避免关闭验签。每次发行仍可能使用不同公钥。
+脚本同时验证新包与回退包，按已安装情况升级 LuCI，用签名索引解除本地 APK 文件的摘要锁定。它不会导入系统公钥。手动安装 APK 时，LuCI 使用系统信任目录，遇到 UNTRUSTED signature 请先核对构建公钥。按上方命令使用本次发行目录的 keys，避免关闭验签。新 APK 公钥 SPKI DER 的 SHA-256 为 `4ef2852cf0c7993d1c07e92ebfa46f5cdc2d9d748e49b7bf17e270a55a387a14`。Actions 读取仓库 Secret `OPENWRT_APK_PRIVATE_KEY`，本地构建用 `OPENWRT_APK_KEY_FILE` 指定仓库外私钥。缺失或不匹配将停止构建。保留原钥以便验证历史包。
 
 ## 实测范围
 

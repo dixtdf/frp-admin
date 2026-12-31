@@ -1,4 +1,6 @@
 /upstream/
+/work/
+*.pem
 /dist/
 /node_modules/
 *.log

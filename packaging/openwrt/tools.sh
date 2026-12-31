@@ -4,7 +4,10 @@ mkdir -p work
 fetch(){
  local v=$1 name=$2 sha=$3 file=work/$2
  if ! test -s "$file"; then
-   curl -fLsS --retry 4 "https://downloads.openwrt.org/releases/$v/targets/x86/64/$name" -o "$file"
+   for attempt in 1 2 3 4 5; do
+     curl --http1.1 -fLsS --connect-timeout 15 --max-time 120 -C - "https://downloads.openwrt.org/releases/$v/targets/x86/64/$name" -o "$file" && break
+     sleep "$attempt"
+   done
  fi
  echo "$sha  $file"|sha256sum -c -
 }
